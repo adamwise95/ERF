@@ -289,7 +289,7 @@ through the wall. Fully immersed cells and partial cells below the wall cell kee
 has none. The solver differences the face above the wall cell over :math:`\Delta z`, although the wall cell's
 fluid centroid and the centre of the cell above are :math:`d_2 - d_1 = (1 - \beta/2)\Delta z` apart; left alone
 this acts like a smaller roughness (a constant speed offset aloft, 1.5 to 3 % in the neutral ABL). The diffusive
-coupling through that face (momentum, strain, :math:`\theta`, TKE) is therefore scaled by
+coupling through that face (momentum, strain, :math:`\theta`, TKE, scalars, moisture) is therefore scaled by
 :math:`\Delta z / \Delta z_{eff}` with, by default (``erf.if_wall_face_spacing = log``),
 :math:`\Delta z_{eff} = (d_1 + d_2) \ln(d_2/d_1) / (2 \ln 3)`, the spacing that gives the face flux, with the
 face viscosity the mean of the two cells' :math:`\kappa u_* z`, the same relative error for a log profile as the
@@ -298,7 +298,8 @@ for :math:`\beta = 0`); ``physical`` uses :math:`d_2 - d_1` and ``grid`` leaves 
 bounded only while :math:`z_0 < \Delta z/4`, which the inputs require. With a RANS closure
 the wall distance is measured from :math:`h`, with the wall cell at :math:`d_1` (see :ref:`RANS <RANS>`).
 
-Stratification enters through the MOST stability functions of the flat surface layer (Dyer),
+Stratification enters through the MOST stability functions of the flat surface layer (Dyer,
+or QNSE on the stable side with ``erf.most.stable_functions = qnse``),
 :math:`\ln(d/z_0) \to \ln(d/z_0) - \psi_{m,h}(d/L)`, with one surface condition:
 ``erf.if_surf_temp_flux`` (a kinematic heat flux :math:`q`, :math:`\theta_* = -q/u_*`),
 ``erf.if_init_surf_temp`` (a surface temperature :math:`\theta_s`, changing at
@@ -311,9 +312,28 @@ With a flux or a surface temperature :math:`L = u_*^2 \theta / (\kappa g \theta_
 (about 3 m/s at :math:`q = -0.02` K m/s, :math:`d_1 = 10` m, :math:`z_0 = 0.1` m), where :math:`u_*` falls to
 its floor and the wall carries almost no stress; a surface temperature avoids that. The wall heat flux :math:`-u_*\theta_*` is spread over the cell height
 (integrated exactly toward :math:`\theta_s` when a surface temperature is given), the diffusive
-:math:`\theta` and TKE fluxes through the wall face are switched off, the TKE buoyancy on that face
+fluxes of every scalar (:math:`\theta`, TKE, the passive scalars and the moisture species) through
+the wall face are switched off, the TKE buoyancy on that face
 takes the wall heat flux, and the strain and :math:`\partial\theta/\partial z` of the wall cell use the
 stencils of the flat surface (the strain of the face above; the wall cell itself below it), so a
+surface on a cell face reproduces flat ground. With a moisture model the microphysics species the host
+transports keep their initial value in fully immersed cells, as :math:`\rho` and :math:`\theta` do (the
+lateral faces of a slope stay open to diffusion, as for :math:`\theta`), and the wall law carries a
+surface moisture condition for the water vapour, as the flat surface layer does: ``erf.if_surf_moist_flux``
+(a kinematic moisture flux :math:`F_q` [kg/kg m/s], :math:`q_* = -F_q/u_*`, as ``erf.most.surf_moist_flux``) or
+``erf.if_surf_moist`` (a surface mixing ratio :math:`q_s` [kg/kg], as ``erf.most.surf_moist``, with
+:math:`q_* = (1-\beta)\kappa(q - q_s)/\phi_h(d_1) + \beta\kappa(q_{ref} - q_s)/\phi_h(d_2)`, mixed as
+:math:`\theta_*`); without either :math:`q_* = 0` (no evaporation or deposition). The wall moisture flux
+:math:`-u_* q_*` is spread over the cell height of the wall cell (integrated exactly toward :math:`q_s` when
+a surface mixing ratio is given), written on the wall face as the water-vapour flux the TKE buoyancy and the
+output read, and the Obukhov length is formed from the virtual potential temperature, as the flat surface layer
+forms it: :math:`L = u_*^2 \theta_v / (\kappa g \theta_{v*})` with :math:`\theta_v = \theta(1 + \epsilon_v q)` and
+:math:`\theta_{v*} = \theta_*(1 + \epsilon_v q) + \epsilon_v \theta q_*` (water vapour only; the flat surface
+layer's :math:`\theta_v` subtracts rain water too), iterated with :math:`u_*` also when only
+a moisture condition is given; a given ``erf.if_Olen`` sets :math:`\theta_{v*}`, and
+:math:`\theta_* = (\theta_{v*} - \epsilon_v \theta q_*)/(1 + \epsilon_v q)`. Under ``erf.rans_moist_buoyancy`` the wall TKE below uses
+:math:`B = -g u_* \theta_{v*}/\theta_v`, as ``erf.dirichlet_k`` does on flat ground. With the k-equation closure, ``erf.rans_moist_buoyancy`` makes the
+TKE buoyancy production read the water-vapour flux too (see :ref:`RANS <RANS>`), so a heated, evaporating
 surface on a cell face reproduces flat ground. The option needs ``erf.if_use_most = true``, a
 constant-:math:`\Delta z` mesh and the anelastic model (the compressible fast substep does not carry the wall
 heat flux and the wall TKE); ``erf.if_stability_correction`` belongs to the legacy law. With a RANS closure the
@@ -352,8 +372,9 @@ equation is solved with GMRES, preconditioned by the FFT Poisson solve, so it ne
 constant-:math:`\Delta z` mesh with map factors of one and a build with FFT. The source term then drops
 its drag, and the solid faces are not zeroed after the projection: the projected momenta are
 divergence free in every cell, the solid included. The pressure gradient kept for the next step is
-:math:`\nabla\phi / \Delta t` itself. This option is available for terrain immersed forcing only, not
-for buildings.
+:math:`\nabla\phi / \Delta t` itself. The same option applies to immersed-forcing buildings (see
+:ref:`below <sec:IFBuildingsImplicitProjection>`), but not to terrain and buildings immersed forcing
+together.
 
 Temperature forcing is also available to represent the temperature of the 'surface'.
 The user can specify either a surface temperature and heating rate, a surface flux, or an Obukhov length.
@@ -363,7 +384,18 @@ The temperature forcing is then formulated as follows:
 
     F_{\rho\theta} = -C_{d,s} \beta_r \left(\sqrt[3]{\Delta x_1 \Delta x_2 \Delta x_3}\right)^{-1} |U_s| (\rho \theta_{target} - \rho\theta)
 
-The target temperature :math:`\theta_{target}`` is straightforward when using a surface temperature and heating rate; when specifying a surface flux or Obukhov length, the target temperature is determined using MOST.
+The target temperature :math:`\theta_{target}` is straightforward when using a surface temperature and heating rate; when specifying a surface flux or Obukhov length, the target temperature is determined using MOST.
+``erf.if_stability_correction`` governs the temperature kernels as it does the momentum kernels
+(`erf-model/ERF#4931 <https://github.com/erf-model/ERF/issues/4931>`_): off (the default), :math:`\psi_m = \psi_h = 0`
+on every branch, so :math:`u_* = \kappa U / \ln(1.5\,\Delta/z_0)` and the target is
+:math:`\theta_{target} = \theta_{above} - (\theta_*/\kappa) \ln 3`, with :math:`\theta_* = -q/u_*` from a prescribed
+flux :math:`q` (through the bounded Obukhov length below, so exactly while neither the bound on :math:`L` nor the clamp on
+:math:`u_*` binds) and :math:`\theta_* = \theta u_*^2/(\kappa g L)` from a prescribed Obukhov length :math:`L`; the given
+flux or length still sets the wall heat, only the stratification of the profile is dropped (:math:`u_*` is held in
+:math:`[0, 2]` m/s on every branch; with a prescribed length the wall heat flux is then :math:`q = -\theta u_*^3/(\kappa g L)`
+with the neutral :math:`u_*`, so :math:`L` sets the flux and no longer the shape of the profile). Before #4931 the
+temperature kernels applied the similarity functions whatever the flag said, so a deck with a flux and the default
+flag ran the log law for momentum and the stability-corrected profile for :math:`\theta`.
 
 The stability estimate of the wall law is bounded as on flat ground (:ref:`sec:surface_layer`):
 
@@ -392,7 +424,7 @@ Two bounds of WRF's revised surface layer are available as options, both off by 
   strongly unstable air keeps a positive :math:`u_*` and a nonzero target (a cap of :math:`\ln(z/z_0)` makes
   the target zero, and a :math:`\psi_m` past :math:`\ln(1.5\,\Delta/z_0)` sets :math:`u_* = 0`).
 
-The temperature forcing keeps caps of :math:`\ln(z/z_0)` on :math:`\psi_h` on every branch: its surface-flux branch forms
+With the flag on, the temperature forcing keeps caps of :math:`\ln(z/z_0)` on :math:`\psi_h` on every branch: its surface-flux branch forms
 :math:`\theta_*` from an Obukhov length that is not consistent with :math:`u_*`, which those caps keep from
 reaching the target in strongly unstable air. The legacy law is kept as it is; the fraction-stress law of
 `erf-model/ERF#4134 <https://github.com/erf-model/ERF/issues/4134>`_ forms :math:`u_*`, :math:`\theta_*` and
@@ -410,6 +442,8 @@ The following inputs are available when representing terrain using immersed forc
         erf.if_init_surf_temp          = FLOAT
         erf.if_surf_heating_rate       = FLOAT
         erf.if_Olen                    = FLOAT
+        erf.if_surf_moist_flux         = FLOAT
+        erf.if_surf_moist              = FLOAT
         erf.if_use_most                = BOOL
         erf.if_wall_form               = STRING
         erf.if_wall_face_spacing       = STRING
@@ -505,7 +539,8 @@ with
           u_{\*,i+1} = U_{i+1, \textrm{tangent}} \frac{\kappa}{\log \left[\frac{1.5 \Delta x_i}{z_{0,\textrm{w}}} \right]}
 
 This formulation is used for all three direction and we assume walls are orthogonal to cell faces.
-If ``erf.if_stability_correction = false`` (which is the default), then MOST simply becomes the log law.
+If ``erf.if_stability_correction = false`` (which is the default), then MOST simply becomes the log law, for the
+momentum and the temperature forcing alike (see the terrain section above).
 The stability corrections are available for the similarity functions ``erf.if_stability_correction = true``; however, they should only be used with extreme caution as their validity for horizontal walls is questionable.
 For additional details on this formulation, please see see `Wise et al. (2025) <https://essopenarchive.org/doi/full/10.22541/essoar.176659709.97467775/v1>`_.
 
@@ -529,7 +564,45 @@ Inputs that can be used with immersed forcing for buildings are as follows:
         erf.if_use_most                = BOOL
         erf.if_stability_correction    = BOOL
         erf.if_implicit_drag           = BOOL
+        erf.if_implicit_projection     = BOOL
         erf.immersed_forcing_substep   = BOOL
+
+.. _sec:IFBuildingsImplicitProjection:
+
+With the anelastic solver the building faces are held by the projection as the terrain faces are
+(see above). By default the drag is a source term and the faces between two solid cells are set to
+zero after the projection, so the partial cells at the walls and the roof (and, when a box edge is
+not on a cell mid-plane, the solid cells next to them) keep a divergence that advects a uniform
+:math:`\theta` into a spurious source.
+``erf.if_implicit_projection = true`` applies the linear drag of the building kernels inside the
+projection instead: :math:`r = w\, C_{d,m} / \sqrt[3]{\Delta x_1 \Delta x_2 \Delta x_3}` on each
+face, without the cap :math:`\min(1, U)` the source term applies, with :math:`w` the weight of the
+kernel's drag toward zero on that face: the blanking :math:`\beta_f` on a partial face without a
+wall law (a partial wall face of :math:`u` or :math:`v` not under the MOST law, or the roof face of
+:math:`w`), one on an interior face, and one on every face between two solid cells, which the
+explicit treatment zeroes after the projection. The MOST wall law itself adds no weight: a
+horizontal wall-law face has :math:`w = 0`, and a :math:`w`-face on the roof row that carries a side
+wall law keeps the roof weight :math:`\beta_f`. The kernels then apply the wall law only, on the
+partial faces that carry it, and the solid faces are not zeroed afterwards. The requirements are
+those of the terrain case: a constant-:math:`\Delta z` mesh, map factors of one, ``erf.anelastic = 1``
+on every level and a build with FFT. A level coarser than the 50 m cutoff of the building forcing
+(:math:`\sqrt{\Delta x \Delta y} > 50` m) has no building blanking, and its faces keep
+:math:`\sigma = 1`. As for terrain, the faces on a non-periodic lateral domain boundary and on a
+coarse/fine boundary keep :math:`\sigma = 1` and take their data from the boundary condition or the
+coarse level. The ``ImmersedBuildingHeatBalance`` test (a box building whose walls and roof are
+half-solid cells, uniform :math:`\theta`, four unequal boxes, 20 steps) requires the fluid-mass-weighted
+mean :math:`\theta` of the domain to stay within 1e-6 K of its start with the implicit projection,
+with and without ``erf.if_snap_partial_cells``, and checks that the explicit treatment exceeds that
+(0.012 K measured). Two limits of the option, shared with the terrain case: a partial face of
+:math:`w` on the roof row that carries a side wall law takes that law from the source term and the
+roof drag from the projection, so its equilibrium velocity is lower than with both in one term
+(by a factor :math:`1/(1 + \mu\,\Delta t)` with :math:`\mu` the law's rate); and the fully
+solid cells still hold their :math:`\rho` and :math:`\rho\theta` while the small flow through them
+(about :math:`0.5` m/s at :math:`C_{d,m} = 50` on 20 m cells) carries :math:`\rho\theta` in and
+out of them, so with a non-uniform :math:`\theta` the building acts as a reservoir at its initial
+value. Dropping the cap also makes the drag on a partial face in a slow wake (:math:`U < 1` m/s)
+stronger than the source term's. See
+`erf-model/ERF#4887 <https://github.com/erf-model/ERF/issues/4887>`_.
 
 The default drag coefficients are different when using the fully compressible solver compared to the anelastic solver.
 This is because the timestep used for the anelastic solver is typically much coarser compared to the substep timestep for the fully compressible solver.

@@ -557,9 +557,6 @@ List of Parameters
 |                                                  |                                                          |                    | erf.zlo.most.z0      |
 |                                                  |                                                          |                    | (0.1 if neither)     |
 +--------------------------------------------------+----------------------------------------------------------+--------------------+----------------------+
-| **erf.interpolation_type**                       | what is interpolated when filling a fine level from the  | FullState,         | FullState            |
-|                                                  | coarse one                                               | Perturbational     |                      |
-+--------------------------------------------------+----------------------------------------------------------+--------------------+----------------------+
 | **erf.refinement_indicators**                    | names of the refinement indicators to apply; each name   | List of Strings    | None                 |
 |                                                  | becomes the prefix of its own group of options below     |                    |                      |
 +--------------------------------------------------+----------------------------------------------------------+--------------------+----------------------+
@@ -1281,7 +1278,10 @@ generation.  The parameters documented there, rather than on this page, are
   ``erf.plotfile2d_type_1``, ``erf.plotfile2d_type_2``, ``erf.plotfile_type``,
   ``erf.plotfile_type_1``, ``erf.plotfile_type_2``, ``erf.subvol.dxdydz``,
   ``erf.subvol.chunk_size``, ``erf.subvol.nxnynz``, ``erf.subvol.origin``, ``erf.subvol_file``, ``erf.subvol_int``,
-  ``erf.subvol_per``, ``erf.use_real_time_in_pltname``.
+  ``erf.subvol_per``, ``erf.use_real_time_in_pltname``, ``erf.plot2d.cloud_optics.kext_qc``,
+  ``erf.plot2d.cloud_optics.kext_qi``, ``erf.plot2d.cloud_optics.kext_qr``,
+  ``erf.plot2d.cloud_optics.kext_qs``, ``erf.plot2d.cloud_optics.kext_qg``,
+  ``erf.plot2d.cloud_optics.reflectance_scale``.
 
 The names of the fields that may be selected are listed in
 :ref:`sec:Plotfile3DReference` and :ref:`sec:Plotfile2DReference`.
@@ -2163,6 +2163,12 @@ upwind and 0 is fully central.
 Note: if using WENO schemes, the horizontal and vertical advection types must be set to
 the same string.
 
+With ``erf.terrain_type = EB`` only "Centered_2nd", "Upwind_3rd", "Centered_4th", "Upwind_5th"
+and "Centered_6th" (and the blended schemes built from them) are available, for the dycore and the
+dry scalars and, when moisture is on, for the moist scalars; the code aborts at start-up with any
+other.  Since the moist scalars default to "WENO3", an EB run with moisture must set
+``erf.moistscal_horiz_adv_type`` and ``erf.moistscal_vert_adv_type``.
+
 The efficient advection schemes for dry and moist scalars exploit the substages of the
 time advancing RK3 scheme by using lower order schemes in the first two substages and the
 solver's choice of scheme in the final stage. Based on CPU-only runtimes on Perlmutter for
@@ -2315,6 +2321,17 @@ List of Parameters
 |                                        | without the k-eqn closure; a list with different entries |                    |                  |
 |                                        | that switches it on at such a level stops the run        |                    |                  |
 |                                        | (per-level)                                              |                    |                  |
++----------------------------------------+----------------------------------------------------------+--------------------+------------------+
+| **erf.rans_moist_buoyancy**            | k-equation RANS with a moisture model that carries water | Boolean            | false            |
+|                                        | vapour: TKE buoyancy production from the virtual         |                    |                  |
+|                                        | potential temperature flux, g/theta_v0 [(1 + epsv qv)    |                    |                  |
+|                                        | <w'theta'> + epsv theta <w'qv'>] (water vapour only, no  |                    |                  |
+|                                        | cloud-water or saturated form; theta_v0 is               |                    |                  |
+|                                        | ``erf.theta_ref`` or the local theta_v); false keeps the |                    |                  |
+|                                        | dry g/theta_0 <w'theta'>; one value for the hierarchy is |                    |                  |
+|                                        | reset to false on levels without the k-eqn closure, a    |                    |                  |
+|                                        | per-level list that switches it on at such a level stops |                    |                  |
+|                                        | the run (per-level)                                      |                    |                  |
 +----------------------------------------+----------------------------------------------------------+--------------------+------------------+
 | **erf.wall_dist_type**                 | wall distance for RANS on a terrain-fitted mesh:         | "poisson",         | "poisson"        |
 |                                        | Tucker (2003) Poisson distance, or the height above the  | "terrain_height"   |                  |
@@ -3938,12 +3955,13 @@ building combinations.
 |                                   | immersed forcing drag rather than an explicit            |                    |                  |
 |                                   | forward-Euler source                                     |                    |                  |
 +-----------------------------------+----------------------------------------------------------+--------------------+------------------+
-| **erf.if_implicit_projection**    | anelastic terrain immersed forcing on a constant-dz      | Boolean            | false            |
-|                                   | mesh, FFT build: apply the drag of the solid inside the  |                    |                  |
-|                                   | projection, m = (m* - grad phi) / (1 + dt rate) on each  |                    |                  |
-|                                   | face (FFT-preconditioned GMRES), and do not zero the     |                    |                  |
-|                                   | solid faces afterwards, so the projected momenta are     |                    |                  |
-|                                   | divergence free in the solid too                         |                    |                  |
+| **erf.if_implicit_projection**    | terrain or buildings immersed forcing (not both),        | Boolean            | false            |
+|                                   | erf.anelastic = 1 on every level, constant-dz mesh, map  |                    |                  |
+|                                   | factors of one, FFT build: apply the drag of the solid   |                    |                  |
+|                                   | inside the projection, m = (m* - grad phi) / (1 + dt     |                    |                  |
+|                                   | rate) on each face (FFT-preconditioned GMRES), and do    |                    |                  |
+|                                   | not zero the solid faces afterwards, so the projected    |                    |                  |
+|                                   | momenta are divergence free in the solid too             |                    |                  |
 +-----------------------------------+----------------------------------------------------------+--------------------+------------------+
 | **erf.if_z0**                     | roughness length [m] used by the immersed forcing wall   | Real > 0           | 0.1              |
 |                                   | model                                                    |                    |                  |
@@ -3966,6 +3984,20 @@ building combinations.
 |                                   | :math:`|L| < 0.005\,\Delta`); immersed buildings get no  |                    |                  |
 |                                   | temperature forcing from it                              |                    |                  |
 +-----------------------------------+----------------------------------------------------------+--------------------+------------------+
+| **erf.if_surf_moist_flux**        | fraction_stress with a moisture model that carries water | Real in            | 0 (none)         |
+|                                   | vapour: kinematic surface moisture flux [kg/kg m/s] of   | [-0.01, 0.01]      |                  |
+|                                   | the immersed terrain (q* = -F_q/u*, as                   |                    |                  |
+|                                   | ``erf.most.surf_moist_flux`` on flat ground), applied in |                    |                  |
+|                                   | the wall cell; not with ``erf.if_surf_moist``            |                    |                  |
++-----------------------------------+----------------------------------------------------------+--------------------+------------------+
+| **erf.if_surf_moist**             | fraction_stress with a moisture model that carries water | Real in [0, 0.1]   | -1 (none)        |
+|                                   | vapour: surface water vapour mixing ratio [kg/kg] of the |                    |                  |
+|                                   | immersed terrain (q* from the wall cell and the cell     |                    |                  |
+|                                   | above, mixed by the solid fraction as theta* is, as      |                    |                  |
+|                                   | ``erf.most.surf_moist`` on flat ground), applied in the  |                    |                  |
+|                                   | wall cell as a decay toward it; not with                 |                    |                  |
+|                                   | ``erf.if_surf_moist_flux``                               |                    |                  |
++-----------------------------------+----------------------------------------------------------+--------------------+------------------+
 | **erf.if_use_most**               | use the Monin-Obukhov similarity theory wall model at    | Boolean            | false            |
 |                                   | immersed surfaces                                        |                    |                  |
 +-----------------------------------+----------------------------------------------------------+--------------------+------------------+
@@ -3985,8 +4017,10 @@ building combinations.
 |                                   | ``Exec/RegTests/ImmersedForcingTest/PartialCells``)      |                    |                  |
 +-----------------------------------+----------------------------------------------------------+--------------------+------------------+
 | **erf.if_stability_correction**   | include the stability corrections in the immersed        | Boolean            | false            |
-|                                   | forcing similarity functions; use with caution for       |                    |                  |
-|                                   | horizontal walls                                         |                    |                  |
+|                                   | forcing similarity functions, in the momentum and the    |                    |                  |
+|                                   | temperature kernels alike (false: the log law; a         |                    |                  |
+|                                   | prescribed heat flux or Obukhov length still sets        |                    |                  |
+|                                   | theta*); use with caution for horizontal walls           |                    |                  |
 +-----------------------------------+----------------------------------------------------------+--------------------+------------------+
 | **erf.if_wall_form**              | wall law of the terrain immersed forcing: ``legacy``     | ``legacy``,        | ``legacy``       |
 |                                   | (MOST relaxation of the top partial cell at fixed        | ``fraction_stress``|                  |
@@ -4337,6 +4371,30 @@ the ones marked **Required** abort the run if they are not given.
 | **erf.most.surf_moist_flux**          | prescribed surface moisture flux; used when              | Real                | 0.0              |
 |                                       | ``erf.most.surf_moist`` is not set                       |                     |                  |
 +---------------------------------------+----------------------------------------------------------+---------------------+------------------+
+| **erf.most.stable_functions**         | stable-side similarity functions of the prescribed-flux  | businger_dyer, qnse | businger_dyer    |
+|                                       | (moeng) kernels and their companions (the PBL surface    |                     |                  |
+|                                       | gradients, the 2 m and 10 m diagnostics, the MYNN        |                     |                  |
+|                                       | surface TKE production, the immersed wall laws):         |                     |                  |
+|                                       | ``businger_dyer`` (phi = 1 + 5 z/L) or ``qnse`` (phi =   |                     |                  |
+|                                       | (1 + a z/L)/(1 + b z/L), the QNSE form of Sukoriansky et |                     |                  |
+|                                       | al. 2005; slope a - b near neutral, 2.3 with the         |                     |                  |
+|                                       | defaults, bounded by a/b far from it).                   |                     |                  |
+|                                       | ``qnse`` needs the moeng flux type with                  |                     |                  |
+|                                       | ``erf.most.surf_temp_flux``, or an immersed wall law     |                     |                  |
+|                                       | that evaluates the stability functions; the run stops    |                     |                  |
+|                                       | otherwise. The unstable side is Businger-Dyer with       |                     |                  |
+|                                       | either choice. The immersed wall laws read the           |                     |                  |
+|                                       | unqualified ``erf.most.*`` keys; a side-face surface     |                     |                  |
+|                                       | layer reads ``erf.<face>.most.*``                        |                     |                  |
++---------------------------------------+----------------------------------------------------------+---------------------+------------------+
+| **erf.most.qnse_am**,                 | QNSE coefficients a_m, b_m (momentum) and a_h, b_h       | Real, finite;       | 2.5, 0.2,        |
+| **erf.most.qnse_bm**,                 | (heat); read only with ``erf.most.stable_functions =     | b_m > 0, b_h > 0,   | 2.5, 0.2         |
+| **erf.most.qnse_ah**,                 | qnse`` (given otherwise, the run stops). The defaults    | a_m > b_m,          |                  |
+| **erf.most.qnse_bh**                  | are those of the MRF and YSUNew ``erf.qnse_*`` keys,     | a_h > b_h           |                  |
+|                                       | which the surface layer does not read (a warning is      |                     |                  |
+|                                       | printed when the two disagree); equal heat and momentum  |                     |                  |
+|                                       | values give a turbulent Prandtl number of 1              |                     |                  |
++---------------------------------------+----------------------------------------------------------+---------------------+------------------+
 | **erf.most.ustar**                    | prescribed friction velocity [m/s].  **Required** when   | Real                | must be set      |
 |                                       | ``flux_type`` is ``custom`` or ``rico``                  |                     |                  |
 +---------------------------------------+----------------------------------------------------------+---------------------+------------------+
@@ -4428,19 +4486,23 @@ the ones marked **Required** abort the run if they are not given.
 |                                       | step; read only when ``erf.most.time_average`` is true   |                     |                  |
 +---------------------------------------+----------------------------------------------------------+---------------------+------------------+
 | **erf.most.zref**                     | height [m] above the surface at which the MOST           | Real > 0            | see description  |
-|                                       | quantities are evaluated. If unset, terrain-fitted       |                     |                  |
-|                                       | meshes query 10 m above the surface and other meshes     |                     |                  |
-|                                       | use the first cell center, taken from the z levels on a  |                     |                  |
-|                                       | stretched mesh. A height on a cell face lies in the      |                     |                  |
-|                                       | cell above it. On the low z face of a constant-dz mesh   |                     |                  |
-|                                       | the value given here is an absolute z (the height plus   |                     |                  |
-|                                       | geometry.prob_lo[2]); the surface layer always uses the  |                     |                  |
-|                                       | height above the surface                                 |                     |                  |
+|                                       | quantities are evaluated. If unset, every mesh uses the  |                     |                  |
+|                                       | center of the first cell above the surface: from the z   |                     |                  |
+|                                       | levels on a stretched mesh, and column by column on a    |                     |                  |
+|                                       | terrain-fitted mesh, where the first cell's height       |                     |                  |
+|                                       | varies with the terrain (10 m keeps the former fitted-   |                     |                  |
+|                                       | mesh query). A height on a cell face lies                |                     |                  |
+|                                       | in the cell above it. On the low z face of a constant-dz |                     |                  |
+|                                       | mesh the value given here is an absolute z (the height   |                     |                  |
+|                                       | plus geometry.prob_lo[2]); the surface layer always uses |                     |                  |
+|                                       | the height above the surface                             |                     |                  |
 +---------------------------------------+----------------------------------------------------------+---------------------+------------------+
 | **erf.most.k_arr_in**                 | vertical cell index at which the MOST quantities are     | List of Integers    | None             |
 |                                       | evaluated, one per level; an alternative to              |                     |                  |
-|                                       | ``erf.most.zref``; on the low z face an absolute index,  |                     |                  |
-|                                       | on the other faces a number of cells from the wall       |                     |                  |
+|                                       | ``erf.most.zref`` on constant-dz, EB and immersed-       |                     |                  |
+|                                       | forcing meshes (a terrain-fitted mesh stops at start-up  |                     |                  |
+|                                       | with it); on the low z face an absolute index, on the    |                     |                  |
+|                                       | other faces a number of cells from the wall              |                     |                  |
 +---------------------------------------+----------------------------------------------------------+---------------------+------------------+
 | **erf.most.use_interpolation**        | interpolate to the query point rather than using the     | Boolean             | false            |
 |                                       | containing cell                                          |                     |                  |
@@ -6056,7 +6118,8 @@ Immersed Forcing and Canopy Source Terms
   ``erf.if_wall_form``, ``erf.if_wall_face_spacing``, ``erf.if_wall_tke``, ``erf.if_wall_tke_time_factor``,
   ``erf.if_flat_wall_dissipation``,
   ``erf.if_average_down``, ``erf.if_cf_mismatch_warning``,
-  ``erf.if_snap_partial_cells``, ``erf.if_surf_temp_flux``, ``erf.if_use_most``,
+  ``erf.if_snap_partial_cells``, ``erf.if_surf_temp_flux``, ``erf.if_surf_moist_flux``, ``erf.if_surf_moist``,
+  ``erf.if_use_most``,
   ``erf.if_ws_floor``, ``erf.if_z0``,
   ``erf.immersed_forcing_substep``, ``erf.use_rotate_surface_flux``
 

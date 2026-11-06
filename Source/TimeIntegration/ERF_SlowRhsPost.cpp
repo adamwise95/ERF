@@ -115,7 +115,8 @@ void erf_slow_rhs_post (int level, int finest_level,
                         erf_sbm::SBMStateManager* sbm_state_manager,
                         erf_sbm::SBMTransport* sbm_transport,
                         const MultiFab* ib_wall_face33,
-                        const MultiFab* ib_wall_ktarget)
+                        const MultiFab* ib_wall_ktarget,
+                        const MultiFab* ib_wall_qfx)
 {
     BL_PROFILE_REGION("erf_slow_rhs_post()");
 
@@ -689,7 +690,9 @@ void erf_slow_rhs_post (int level, int finest_level,
                                                    bc_ptr_d,
                                                    l_apply_surface_layer_fluxes_in_diffusion, SurfLayer, l_vert_implicit_fac,
                                                    l_reflux_diffusion,
-                                                   (ib_wall_face33) ? ib_wall_face33->const_array(mfi) : Array4<const Real>{});
+                                                   (ib_wall_face33) ? ib_wall_face33->const_array(mfi) : Array4<const Real>{},
+                                                   Array4<const Real>{},
+                                                   (ib_wall_qfx) ? ib_wall_qfx->const_array(mfi) : Array4<const Real>{});
                         }
                         if (use_physical_chamber_wall_flux) {
                             // Apply the physical wall correction immediately to
@@ -704,7 +707,7 @@ void erf_slow_rhs_post (int level, int finest_level,
                                 cloud_chamber_base_state->const_array(mfi), u, v, w, cell_rhs,
                                 diffflux_x, diffflux_y, diffflux_z, dxInv,
                                 chamber_walls, dc.alpha_T, dc.alpha_C,
-                                solverChoice.rdOcp, cloud_chamber_config->cloudy);
+                                solverChoice.rdOcp, cloud_chamber_config->has_moisture);
                         }
                         }
                     } // use_diff
@@ -883,7 +886,8 @@ void erf_slow_rhs_post (int level, int finest_level,
         if (l_anelastic && terrain_blank) { // explicitly set fully immersed cells to have 0 velocities for anelastic (unstable for fully compressible).
             // With erf.if_implicit_projection the drag of the solid is inside the projection, which
             // already left these momenta divergence free; zeroing the faces between solid cells here
-            // would leave the surface faces unbalanced (a mass sink in the solid below them).
+            // would leave the surface faces unbalanced (a mass sink in the solid cells next to them,
+            // under a terrain surface or behind building walls and roofs).
             const bool l_freeze_mom = !solverChoice.if_implicit_projection;
             ParallelFor(xtbx, ytbx, ztbx,
             [=] AMREX_GPU_DEVICE (int i, int j, int k) noexcept {
@@ -916,12 +920,24 @@ void erf_slow_rhs_post (int level, int finest_level,
                     new_zmom(i,j,k) = cur_zmom(i,j,k);
                 }
             });
+            // With the fraction-stress wall law the microphysics species the host transports keep
+            // their value in the solid as rho and theta do (the wall face is closed to them; the
+            // lateral faces of a slope stay open to diffusion, as for theta). The implicit
+            // moisture solves of ERF_ImplicitPost.H run after this and hold them again.
+            const int l_ncomp = S_data[IntVars::cons].nComp();
+            const int l_q_lo  = solverChoice.if_fraction_stress ? RhoQ1_comp : l_ncomp;
+            const DiffChoice l_diff_choice = solverChoice.diffChoice;
             ParallelFor(tbx,
             [=] AMREX_GPU_DEVICE (int i, int j, int k) noexcept {
                 Real t_blank       = t_blank_arr(i, j, k  );
                 if (t_blank == one) { // don't update rho and theta for fully immersed cells
                     new_cons(i, j, k, Rho_comp)      = old_cons(i, j, k, Rho_comp);
                     new_cons(i, j, k, RhoTheta_comp) = old_cons(i, j, k, RhoTheta_comp);
+                    for (int n = l_q_lo; n < l_ncomp; ++n) {
+                        if (l_diff_choice.host_transports(n)) {
+                            new_cons(i, j, k, n) = old_cons(i, j, k, n);
+                        }
+                    }
                 }
             });
         } else {

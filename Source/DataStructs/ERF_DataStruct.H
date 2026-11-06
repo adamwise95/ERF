@@ -22,6 +22,7 @@
 #include "ERF_RadStruct.H"
 #include "ERF_ShocTransportStruct.H"
 #include "ERF_CanopyTurbStruct.H"
+#include "ERF_MOSTUtils.H"
 
 /**
  * Enum of possible plotfile types.
@@ -143,19 +144,6 @@ AMREX_ENUM(MoistureModelType,
 AMREX_ENUM(MoistureType,
     SAM, SAM_NoIce, SAM_NoPrecip_NoIce, Kessler, Kessler_NoRain, SatAdj, Morrison, Morrison_NoIce, WSM6, WDM6, SuperDroplets, MoistNoCondensation, SBM, None
 );
-
-/**
- * @brief Whether an anelastic SuperDroplets configuration is unsupported.
- *
- * The current SuperDroplets implementation diagnoses thermodynamics through
- * the compressible equation of state and has no BaseState pressure input.
- */
-inline bool anelastic_superdroplets_configuration_invalid (
-    const MoistureType moisture_type,
-    const bool any_anelastic) noexcept
-{
-    return any_anelastic && moisture_type == MoistureType::SuperDroplets;
-}
 
 /**
  * @brief Wind-farm model.
@@ -1118,13 +1106,6 @@ struct SolverChoice {
             }
         }
 
-        if (anelastic_superdroplets_configuration_invalid(moisture_type, any_anelastic)) {
-            amrex::Error("erf.moisture_model = SuperDroplets is not supported with "
-                         "erf.anelastic = 1: the Super-Droplet path currently uses "
-                         "the compressible equation of state. Use compressible "
-                         "dynamics or a supported Eulerian moisture model.");
-        }
-
         // Want to have different immersed forcing defaults depending on anelastic or fully compressible.
         // We should have different starting values because the stability of the method is dependent on dt.
         // dt is coarser for anelastic --> need to loosen stiffness of immersed forcing.
@@ -1279,6 +1260,8 @@ struct SolverChoice {
         if_surf_heating_rate /= amrex::Real(3600.0);        // [K/s]
 
         pp.queryAdd("if_Olen", if_Olen_in);
+        pp.queryAdd("if_surf_moist_flux", if_surf_moist_flux);
+        pp.queryAdd("if_surf_moist", if_surf_moist);
         pp.queryAdd("if_use_most",if_use_most);
         pp.queryAdd("if_snap_partial_cells",if_snap_partial_cells);
         // The snapped staircase puts full-strength forcing on every wall face,
@@ -1357,6 +1340,14 @@ struct SolverChoice {
                 amrex::Abort("erf.if_wall_form = fraction_stress runs with the anelastic model (erf.anelastic = 1 on "
                              "every level); it does not support erf.immersed_forcing_substep = true");
             }
+            // ... and the solid cells are held (rho, theta, the moisture species) by the anelastic
+            // update only
+            for (int lev = 0; lev <= max_level; ++lev) {
+                if (!anelastic[lev]) {
+                    amrex::Abort("erf.if_wall_form = fraction_stress needs erf.anelastic = 1 on every level (level " +
+                                 std::to_string(lev) + " is compressible)");
+                }
+            }
             // One surface condition (heat flux, surface temperature - optionally changing at
             // erf.if_surf_heating_rate - or Obukhov length; none is neutral, checked below); the
             // MOST stability functions always apply, as on the flat surface layer, so
@@ -1368,6 +1359,40 @@ struct SolverChoice {
                 amrex::Abort("erf.if_wall_form = fraction_stress always applies the stability functions; "
                              "erf.if_stability_correction is for the legacy wall law");
             }
+        }
+        // Surface moisture condition of the fraction-stress law: a given kinematic moisture flux or
+        // a given surface mixing ratio (not both), as erf.most.surf_moist_flux / erf.most.surf_moist
+        // on flat ground; it needs a moisture model that carries water vapour (the wall cell's qv
+        // and the cell above's enter q* and the Obukhov length)
+        {
+            const bool moist_flux_set = (if_surf_moist_flux != zero);
+            const bool moist_surf_set = (if_surf_moist >= zero);
+            if (moist_flux_set || moist_surf_set) {
+                if (!if_fraction_stress) {
+                    amrex::Abort("erf.if_surf_moist_flux and erf.if_surf_moist belong to erf.if_wall_form = fraction_stress");
+                }
+                if (moist_flux_set && moist_surf_set) {
+                    amrex::Abort("erf.if_surf_moist_flux and erf.if_surf_moist: give one surface moisture condition, not both");
+                }
+                if (moisture_indices.qv == MoistureComponentIndices::absent) {
+                    amrex::Abort("erf.if_surf_moist_flux / erf.if_surf_moist need a moisture model that carries water vapour "
+                                 "(erf.moisture_model)");
+                }
+                if (!(std::abs(if_surf_moist_flux) <= amrex::Real(0.01))) {
+                    amrex::Abort("erf.if_surf_moist_flux must be in [-0.01, 0.01] kg/kg m/s (a kinematic surface moisture flux; "
+                                 "0.0001 is a strong evaporation)");
+                }
+                if (moist_surf_set && !(if_surf_moist <= amrex::Real(0.1))) {
+                    amrex::Abort("erf.if_surf_moist must be in [0, 0.1] kg/kg (a surface water vapour mixing ratio)");
+                }
+            }
+        }
+        // The wall laws that evaluate the stability functions (the legacy law with
+        // erf.if_stability_correction, the fraction_stress law) take the surface layer's
+        // similarity functions (the unqualified erf.most.stable_functions, erf.most.qnse_*);
+        // read here because an immersed run need not have a surface-layer boundary
+        if (if_use_most && (if_stability_correction || if_fraction_stress)) {
+            most_sfuns = read_most_similarity_funs(pp, "Immersed wall law");
         }
         pp.queryAdd("if_ws_floor",if_ws_floor);
         pp.queryAdd("if_damp_alpha",if_damp_alpha);
@@ -1469,17 +1494,21 @@ struct SolverChoice {
             }
         }
 
-        // Implicit drag of the terrain immersed forcing inside the anelastic projection
-        // (erf-model/ERF#4919): each face momentum becomes (m* - grad phi) / (1 + dt rate), with
-        // rate the drag rate of the source term on that face, and the solid is not frozen
+        // Implicit drag of the immersed forcing inside the anelastic projection (erf-model/ERF#4919
+        // for terrain, #4887 for buildings): each face momentum becomes (m* - grad phi) / (1 + dt rate),
+        // with rate the drag rate of the source term on that face, and the solid is not frozen
         // afterwards, so the projected field stays divergence free in the solid too
         pp.queryAdd("if_implicit_projection", if_implicit_projection);
         if (if_implicit_projection) {
-            if (terrain_type != TerrainType::ImmersedForcing) {
-                amrex::Abort("erf.if_implicit_projection needs erf.terrain_type = ImmersedForcing");
+            const bool if_terrain   = (terrain_type   == TerrainType::ImmersedForcing);
+            const bool if_buildings = (buildings_type == BuildingsType::ImmersedForcing);
+            if (!if_terrain && !if_buildings) {
+                amrex::Abort("erf.if_implicit_projection needs erf.terrain_type = ImmersedForcing or "
+                             "erf.buildings_type = ImmersedForcing");
             }
-            if (buildings_type == BuildingsType::ImmersedForcing) {
-                amrex::Abort("erf.if_implicit_projection is not implemented for erf.buildings_type = ImmersedForcing");
+            if (if_terrain && if_buildings) {
+                amrex::Abort("erf.if_implicit_projection is not implemented for erf.terrain_type = ImmersedForcing "
+                             "together with erf.buildings_type = ImmersedForcing");
             }
             if (mesh_type != MeshType::ConstantDz) {
                 amrex::Abort("erf.if_implicit_projection needs a constant-dz mesh");
@@ -1623,6 +1652,34 @@ struct SolverChoice {
         }
 
             advChoice.init_params(pp_prefix);
+
+        // EB advection (EBAdvectionSrcForScalars, EBAdvectionSrcForMom) has only the centred and
+        // upwind schemes; with any other the fluxes are never set and, in a Release build, the
+        // fields are not advected at all.  The moist scalars default to WENO3, so they are checked
+        // only when they are advected.
+        if (terrain_type == TerrainType::EB) {
+            auto eb_supports = [] (AdvType t) {
+                return (t == AdvType::Centered_2nd || t == AdvType::Upwind_3rd ||
+                        t == AdvType::Centered_4th || t == AdvType::Upwind_5th ||
+                        t == AdvType::Centered_6th);
+            };
+            auto check_eb_adv = [&] (const std::string& name, AdvType t) {
+                if (!eb_supports(t)) {
+                    amrex::Abort("erf." + name + " = " + advChoice.adv_type_convert_int_to_string(t) +
+                                 " is not supported with erf.terrain_type = EB; use Centered_2nd, "
+                                 "Upwind_3rd, Centered_4th, Upwind_5th or Centered_6th");
+                }
+            };
+            check_eb_adv("dycore_horiz_adv_type",  advChoice.dycore_horiz_adv_type);
+            check_eb_adv("dycore_vert_adv_type",   advChoice.dycore_vert_adv_type);
+            check_eb_adv("dryscal_horiz_adv_type", advChoice.dryscal_horiz_adv_type);
+            check_eb_adv("dryscal_vert_adv_type",  advChoice.dryscal_vert_adv_type);
+            if (moisture_type != MoistureType::None) {
+                check_eb_adv("moistscal_horiz_adv_type", advChoice.moistscal_horiz_adv_type);
+                check_eb_adv("moistscal_vert_adv_type",  advChoice.moistscal_vert_adv_type);
+            }
+        }
+
            diffChoice.init_params(pp_prefix);
         dampingChoice.init_params(pp_prefix);
          spongeChoice.init_params(pp_prefix);
@@ -1631,6 +1688,12 @@ struct SolverChoice {
         turbChoice.resize(max_level+1);
         for (int lev = 0; lev <= max_level; lev++) {
             turbChoice[lev].init_params(lev,max_level,pp_prefix);
+            // the moist TKE buoyancy of the k-eqn RANS reads the water vapour and its flux
+            if (turbChoice[lev].rans_moist_buoyancy &&
+                moisture_indices.qv == MoistureComponentIndices::absent) {
+                amrex::Abort("erf.rans_moist_buoyancy needs a moisture model that carries water vapour "
+                             "(erf.moisture_model; level " + std::to_string(lev) + ")");
+            }
         }
 
         if (perturbation_auto) {
@@ -2137,6 +2200,23 @@ struct SolverChoice {
                            << ((if_wall_face_spacing == 2) ? "log" : (if_wall_face_spacing == 1) ? "physical" : "grid")
                            << ", wall TKE " << (if_wall_tke ? "on" : "off")
                            << ", flat-wall dissipation " << (if_flat_wall_dissipation ? "on" : "off") << ")\n";
+            if (moisture_type != MoistureType::None) {
+                amrex::Print() << "Immersed forcing: the moisture species see a closed wall "
+                               << "(no diffusion through the wall face, held in the solid); surface moisture condition: ";
+                if (if_surf_moist_flux != zero) {
+                    amrex::Print() << "flux erf.if_surf_moist_flux = " << if_surf_moist_flux << " kg/kg m/s (q* = -F_q/u*)";
+                } else if (if_surf_moist >= zero) {
+                    amrex::Print() << "surface mixing ratio erf.if_surf_moist = " << if_surf_moist << " kg/kg";
+                } else {
+                    amrex::Print() << "none (q* = 0)";
+                }
+                if (moisture_indices.qv != MoistureComponentIndices::absent &&
+                    (if_surf_temp_flux != amrex::Real(1e-8) || if_init_surf_temp > zero || if_Olen_in != amrex::Real(1e-8) ||
+                     if_surf_moist_flux != zero || if_surf_moist >= zero)) {
+                    amrex::Print() << "; the Obukhov length uses theta_v and theta_v* = theta* (1 + epsv qv) + epsv theta q*";
+                }
+                amrex::Print() << "\n";
+            }
         }
         // The log-law coarse/fine fill acts only on refined levels
         if (cf_loglaw_fill) {
@@ -2697,16 +2777,21 @@ struct SolverChoice {
     // Use a point-implicit (linearly-implicit) formulation of the immersed-forcing
     // drag. Defaults to false (explicit forward-Euler source).
     bool        if_implicit_drag      = false;
-    bool        if_implicit_projection = false;  // erf.if_implicit_projection: solid drag inside the anelastic projection
+    bool        if_implicit_projection = false;  // erf.if_implicit_projection: solid drag (terrain or buildings) inside the anelastic projection
     // immersed forcing MOST parameters.
     amrex::Real if_z0                    = amrex::Real(0.1);   // [m]
     amrex::Real if_surf_temp_flux        = amrex::Real(1e-8);  // [K m/s]
     amrex::Real if_init_surf_temp        = zero;               // [K]
     amrex::Real if_surf_heating_rate     = zero;               // [K/hr]
     amrex::Real if_Olen_in               = amrex::Real(1e-8);  // [m]
+    // Surface moisture condition of the fraction-stress wall law: a given kinematic moisture flux
+    // (erf.if_surf_moist_flux, 0 = none) or a given surface mixing ratio (erf.if_surf_moist, < 0 = none)
+    amrex::Real if_surf_moist_flux       = zero;               // [kg/kg m/s]
+    amrex::Real if_surf_moist            = amrex::Real(-1.0);  // [kg/kg]
     bool        if_use_most              = false;
     bool        if_snap_partial_cells    = false;
     bool        if_stability_correction  = false;
+    similarity_funs most_sfuns;                    // erf.most.stable_functions: the similarity functions of the immersed wall laws
     bool        if_fraction_stress       = false;  // erf.if_wall_form = fraction_stress
     int         if_wall_face_spacing     = 2;      // erf.if_wall_face_spacing: 0 grid, 1 physical, 2 log (default)
     bool        if_wall_tke              = false;  // erf.if_wall_tke: wall value of the k-eqn TKE in the wall cell
@@ -3236,7 +3321,8 @@ struct SolverChoice {
  * and the interior drag together, and the roof only the drag); set it for
  * height-map buildings.
  * @var SolverChoice::if_stability_correction
- * @brief Whether immersed-forcing stability corrections are enabled.
+ * @brief Whether the immersed-forcing wall law applies the MOST similarity functions, in the momentum and the
+ * temperature kernels alike (off: the log law; a prescribed flux or Obukhov length still sets theta*).
  * @var SolverChoice::if_ws_floor
  * @brief Wind-speed floor [m/s] in the per-step change limit of the building wall-law forcing.
  * @var SolverChoice::if_damp_alpha
