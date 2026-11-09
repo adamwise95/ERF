@@ -11,6 +11,11 @@ AMREX_GPU_HOST_DEVICE inline bool valid_category (int category) noexcept
     return category >= 0 && category <= 40 && category != 18 &&
            category != 19 && category != 20;
 }
+AMREX_GPU_HOST_DEVICE inline bool urban_category (int category) noexcept
+{
+    return category == 13 || (category >= 23 && category <= 26);
+}
+inline constexpr amrex::Real urban_shdfac = 0.05; // Noah SFLX urban override
 AMREX_GPU_HOST_DEVICE inline int analog (int category) noexcept
 {
     constexpr int categories[19] = {15, 13, 13, 13, 13, 16, 4, 1, 5, 7,
@@ -23,6 +28,17 @@ AMREX_GPU_HOST_DEVICE inline amrex::Real fraction_weight
     if (maximum <= minimum) { return 0.5; }
     const amrex::Real weight = (fraction - minimum) / (maximum - minimum);
     return weight < 0 ? 0 : (weight > 1 ? 1 : weight);
+}
+// Noah assigns ALBEDOMAX at SHDMIN and ALBEDOMIN at SHDMAX.
+AMREX_GPU_HOST_DEVICE inline amrex::Real albedo
+    (amrex::Real minimum, amrex::Real maximum, amrex::Real weight) noexcept
+{
+    return maximum + weight * (minimum - maximum);
+}
+AMREX_GPU_HOST_DEVICE inline amrex::Real emissivity
+    (amrex::Real minimum, amrex::Real maximum, amrex::Real weight) noexcept
+{
+    return minimum + weight * (maximum - minimum);
 }
 inline constexpr amrex::Real values[40][NumColumns] = {
     {0.7, 4, 125, 30, 47.35, 5, 6.4, 0.95, 0.95, 0.12, 0.12, 0.5, 0.5, 17}, // 1: Evergreen Needleleaf Forest

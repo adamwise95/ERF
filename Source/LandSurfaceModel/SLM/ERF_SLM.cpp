@@ -1035,18 +1035,6 @@ void SLM::slm_init ()
     // Sets model properties based on the landtype
     init_landtype();
 
-    if (use_nlcd40) {
-        const int d_khi_lsm = khi_lsm;
-        for (MFIter mfi(vegetype, TileNoZ()); mfi.isValid(); ++mfi) {
-            auto category = lsm_fab_vars[LsmVar_SLM::vegtype]->const_array(mfi);
-            auto vegetation = vegetype.array(mfi);
-            ParallelFor(mfi.tilebox(), [=] AMREX_GPU_DEVICE(int i, int j, int) noexcept {
-                const int c = static_cast<int>(category(i,j,d_khi_lsm));
-                if (c == 13 || (c >= 23 && c <= 26)) { vegetation(i,j,0) = 1; }
-            });
-        }
-    }
-
     // TODO: VEGYES and set minimum LAI
     vege_YES.setVal(one);
 
@@ -3086,7 +3074,10 @@ void SLM::apply_nlcd40_params ()
         const Box box = mfi.tilebox();
         auto category = lsm_fab_vars[LsmVar_SLM::vegtype]->const_array(mfi);
         auto land = landmask.const_array(mfi);
-        auto vegetation = vegetype.const_array(mfi);
+        auto vegetation = vegetype.array(mfi);
+        auto vegetation_enabled = vege_YES.array(mfi);
+        auto lai = LAI.array(mfi);
+        auto sai = SAI.array(mfi);
         auto roots = nroot.array(mfi);
         auto rs = Rc_min.array(mfi);
         auto rgl = Rgl.array(mfi);
@@ -3095,17 +3086,27 @@ void SLM::apply_nlcd40_params ()
         auto displacement = disp_hgt.array(mfi);
         auto impervious = IMPERV.array(mfi);
         auto ground_emissivity = IR_emis_grnd.array(mfi);
-        auto soil_emissivity = IR_emis_soil.const_array(mfi);
+        auto fraction = lsm_fab_vars[LsmVar_SLM::veg_frac]->const_array(mfi);
+        auto minimum = lsm_fab_vars[LsmVar_SLM::veg_frac_min]->const_array(mfi);
+        auto maximum = lsm_fab_vars[LsmVar_SLM::veg_frac_max]->const_array(mfi);
         ParallelFor(box, [=] AMREX_GPU_DEVICE(int i, int j, int) noexcept {
             if (land(i,j,0) != 1) { return; }
             const int c = static_cast<int>(category(i,j,d_khi_lsm)) - 1;
-            const bool urban = c == 12 || (c >= 22 && c <= 25);
-            const Real height = urban && vegetation(i,j,0) == 1
-                ? Real(0.5) : params(c, SLMNLCD40::Ztop);
+            const bool urban = SLMNLCD40::urban_category(c + 1);
+            // SLM has no subgrid urban canopy. Noah limits urban vegetation
+            // to 5%; use the bare ground exchange path for the developed cell.
+            if (urban) {
+                vegetation(i,j,0) = 0;
+                vegetation_enabled(i,j,0) = zero;
+                lai(i,j,0) = zero;
+                sai(i,j,0) = zero;
+            }
+            const Real height = urban ? Real(0) : params(c, SLMNLCD40::Ztop);
             if (height > 0 || vegetation(i,j,0) == 0) {
                 canopy(i,j,0) = height;
                 displacement(i,j,0) = 0.65 * height;
             }
+            if (urban) { roots(i,j,0) = 0; }
             if (vegetation(i,j,0) == 1) {
                 roots(i,j,0) = amrex::min(max_roots, static_cast<int>(params(c, SLMNLCD40::Nroot)));
                 rs(i,j,0) = params(c, SLMNLCD40::Rs);
@@ -3113,10 +3114,13 @@ void SLM::apply_nlcd40_params ()
                 hs(i,j,0) = params(c, SLMNLCD40::Hs);
             }
             if (urban) {
-                impervious(i,j,0) = 1.0 - params(c, SLMNLCD40::Shdfac);
-                ground_emissivity(i,j,0) = IR_emis_urban * impervious(i,j,0) +
-                                            soil_emissivity(i,j,0) * (1.0 - impervious(i,j,0));
+                impervious(i,j,0) = 1.0 - SLMNLCD40::urban_shdfac;
+                rs(i,j,0) = 400.0; // Noah SFLX RSMIN urban override
             }
+            const Real weight = SLMNLCD40::fraction_weight(
+                fraction(i,j,0), minimum(i,j,0), maximum(i,j,0));
+            ground_emissivity(i,j,0) = SLMNLCD40::emissivity(
+                params(c, SLMNLCD40::EmisMin), params(c, SLMNLCD40::EmisMax), weight);
         });
         update_nlcd40_roughness(mfi);
     }
@@ -4428,6 +4432,8 @@ void SLM::solve_ground_skin_temperature (const amrex::MFIter &mfi)
     auto SAI_arr = SAI.const_array(mfi);
 
     const amrex::Real d_eg_soil = eg_soil_rad;
+    const bool d_use_nlcd40 = use_nlcd40;
+    auto ground_emissivity_arr = IR_emis_grnd.const_array(mfi);
     constexpr int max_iterations = 5;
     constexpr amrex::Real derivative_step = 0.1;
     constexpr amrex::Real correction_limit = 5.0;
@@ -4519,7 +4525,11 @@ void SLM::solve_ground_skin_temperature (const amrex::MFIter &mfi)
             + (vegetated ? r_litter : 0.0);
 
         amrex::Real k_dry, k_sat, conductivity;
-        if (landtype_arr(i, j, 0) == 15) {
+        if (d_use_nlcd40 && landtype_arr(i, j, 0) == 13) {
+            // WRF Noah sets DF1=3.24 for urban, then applies SBETA=-2
+            // to its SHDFAC=0.05 (GENPARM.TBL).
+            conductivity = 3.24 * std::exp(-2.0 * SLMNLCD40::urban_shdfac);
+        } else if (landtype_arr(i, j, 0) == 15) {
             conductivity = 1.6;
         } else {
             const amrex::Real dry_density = (1.0 - poro_soil_arr(i, j, d_khi_lsm)) * 2700.0;
@@ -4532,7 +4542,7 @@ void SLM::solve_ground_skin_temperature (const amrex::MFIter &mfi)
         }
         const amrex::Real conduction_coeff = two * conductivity / s_depth_arr(i, j, d_khi_lsm);
         const amrex::Real emv = one - std::exp(-(LAI_arr(i, j, 0) + SAI_arr(i, j, 0)));
-        const amrex::Real emg = d_eg_soil;
+        const amrex::Real emg = d_use_nlcd40 ? ground_emissivity_arr(i, j, 0) : d_eg_soil;
         const amrex::Real net_sw = net_rad_arr(i, j, 0, SLM_NetRad::net_sw2);
         const amrex::Real lwdn = lwref_arr(i, j, 0);
         const amrex::Real tv = t_canop_arr(i, j, 0);
@@ -6135,6 +6145,7 @@ void SLM::radiation_noahmp (const amrex::MFIter &mfi)
     auto SAI_arr   = SAI.const_array(mfi);
     auto t_canop_arr = t_canop.const_array(mfi);
     auto t_ground_skin_arr = t_ground_skin.const_array(mfi);
+    auto ground_emissivity_arr = IR_emis_grnd.const_array(mfi);
     auto soilw_arr = lsm_fab_vars[LsmVar_SLM::soilw]->const_array(mfi);
     auto poro_soil_arr = lsm_fab_vars[LsmVar_SLM::poro_soil]->const_array(mfi);
     auto veg_frac_arr = lsm_fab_vars[LsmVar_SLM::veg_frac]->const_array(mfi);
@@ -6359,8 +6370,9 @@ void SLM::radiation_noahmp (const amrex::MFIter &mfi)
             alblak[1] = d_alblak[1];
 
             if (d_use_nlcd40) {
-                const Real albedo = nlcd_params(nlcd_idx, SLMNLCD40::AlbMin) + nlcd_weight *
-                    (nlcd_params(nlcd_idx, SLMNLCD40::AlbMax) - nlcd_params(nlcd_idx, SLMNLCD40::AlbMin));
+                const Real albedo = SLMNLCD40::albedo(
+                    nlcd_params(nlcd_idx, SLMNLCD40::AlbMin),
+                    nlcd_params(nlcd_idx, SLMNLCD40::AlbMax), nlcd_weight);
                 for (int ib = 0; ib < NBAND; ++ib) { albgrd[ib] = albedo; albgri[ib] = albedo; }
             } else {
                 groundalb_noahmp(nsoil, NBAND, ice, ist, fsno, smc, albsnd, albsni, cosz, tg,
@@ -6464,9 +6476,7 @@ void SLM::radiation_noahmp (const amrex::MFIter &mfi)
         amrex::Real emg;
         if (ist == 1) {
             const Real ground_emis = d_use_nlcd40
-                ? nlcd_params(nlcd_idx, SLMNLCD40::EmisMin) + nlcd_weight *
-                  (nlcd_params(nlcd_idx, SLMNLCD40::EmisMax) - nlcd_params(nlcd_idx, SLMNLCD40::EmisMin))
-                : d_eg_soil;
+                ? ground_emissivity_arr(i,j,0) : d_eg_soil;
             emg = ground_emis * (1.0 - fsno) + d_snow_emis * fsno;
         } else {
             emg = d_eg_lake * (1.0 - fsno) + d_snow_emis * fsno;
