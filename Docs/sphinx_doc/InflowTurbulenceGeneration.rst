@@ -343,7 +343,7 @@ Set the flag to ``false`` to restore the previous CPM/CPM_W timing.
      - Meaning
    * - ``erf.perturbation_uniform_refresh``
      - ``true``
-     - Use one refresh clock per CPM/CPM_W level, without per-box timing jitter.
+     - Synchronize CPM/CPM_W refreshes horizontally, without per-box timing jitter. The vertical clock layout is selected separately below.
    * - ``erf.perturbation_refresh_vertical_mode``
      - ``k``
      - ``k`` or ``level``. ``k`` uses one horizontally shared clock at each computational vertical index. ``level`` uses the previous one-clock-per-level timing.
@@ -354,29 +354,28 @@ Set the flag to ``false`` to restore the previous CPM/CPM_W timing.
      - ``600.0``
      - Seconds between timing-wind samples when ``perturbation_auto = false``; must be positive. This is not the perturbation refresh interval.
 
-In automatic ``k`` mode, the timing wind is sampled at each receiving-level
-cell-center height (z-face height for CPM_W). ERF chooses the finest coarser level covering that height
-along the entire edge, starting with the immediate parent. ``level`` mode
+In automatic ``k`` mode, the timing wind is sampled for each receiving-level
+cell-center plane (z-face plane for CPM_W), directly from the current wind on
+that receiving level. ``level`` mode
 retains its timing sample at **0.05 times each active edge's mean PBL height**,
 in meters AGL. These winds are resampled with the other automatic controls, using
 ``perturbation_auto_period`` (600 seconds by default).
 
 In idealized or other manual cases, ``k`` mode samples the receiving-level wind
-at every cell-center height (z-face height for CPM_W). ``level`` mode samples at
+directly on every cell-center plane (z-face plane for CPM_W). ``level`` mode samples at
 ``perturbation_refresh_height``. This also works on level 0 and does not require
 a PBL diagnostic. Sampling uses a one-column strip along each configured lateral
 perturbation edge, inset by ``perturbation_offset``.
-The nest must reach the ground and contain the sampling height along those
-edges. The height is independent of ``perturbation_klo`` and
-``perturbation_khi``. Wind interpolation and averaging use the same method as
-the automatic wind sampler.
+The nest must reach the ground. The timing planes are independent of
+``perturbation_klo`` and ``perturbation_khi``.
 
-``k`` mode currently requires a flat or vertically stretched mesh. ERF aborts
-before the first ``k``-mode refresh on terrain-following meshes because a single computational index
-does not have one physical height along a lateral edge.
+The ``k`` value is a computational index, not a requested physical height. The
+plane sampling therefore follows constant, stretched, and terrain-following
+meshes directly. A terrain-following plane can span different AGL heights along
+an edge; this is intentional.
 
 Let :math:`\bar u_e,\bar v_e` be the horizontally averaged wind components at
-the sampling height on edge :math:`e`. The ``level``-mode shared refresh interval is
+the sampling height or plane on edge :math:`e`. The ``level``-mode shared refresh interval is
 
 .. math::
 

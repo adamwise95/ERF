@@ -151,6 +151,36 @@ TEST(AutomaticPerturbationWind, SamplesAGLAcrossStackedBoxesAndRejectsShallowCov
     }
 }
 
+TEST(AutomaticPerturbationWind, SamplesComputationalPlanesOnTerrain)
+{
+    const Box domain(IntVect(-4,2,3), IntVect(7,13,14));
+    const RealBox physical({0.,0.,1000.}, {12.,12.,1024.});
+    const int periodic[3] = {0,0,0};
+    const Geometry geom(domain, &physical, 0, periodic);
+    Box edge = domain;
+    edge.setRange(0, domain.smallEnd(0));
+    BoxArray ba(domain);
+    ba.maxSize(IntVect(5,7,4));
+    const DistributionMapping dm(ba);
+    MultiFab state(ba, dm, 1, 0);
+    MultiFab u(convert(ba, IntVect(1,0,0)), dm, 1, 0);
+    MultiFab v(convert(ba, IntVect(0,1,0)), dm, 1, 0);
+    MultiFab zcc(ba, dm, 1, 0);
+    MultiFab znd(convert(ba, IntVect::TheNodeVector()), dm, 1, 0);
+    fill_sampling_profile(u, v, zcc, znd, domain.smallEnd(2), true);
+    const Real tolerance = Real(256)*real_eps*Real(10);
+
+    const auto cell = sample_perturbation_plane(edge, 6, false, geom, state, u, v);
+    ASSERT_TRUE(cell.complete);
+    EXPECT_NEAR(cell.u, two + Real(1.25) - Real(0.04), tolerance);
+    EXPECT_NEAR(cell.v, -one + Real(0.625) + Real(0.15), tolerance);
+
+    const auto face = sample_perturbation_plane(edge, 6, true, geom, state, u, v);
+    ASSERT_TRUE(face.complete);
+    EXPECT_NEAR(face.u, two + Real(0.95) - Real(0.04), tolerance);
+    EXPECT_NEAR(face.v, -one + Real(0.475) + Real(0.15), tolerance);
+}
+
 TEST(AutomaticPerturbationWind, CPMAmplitudeUsesAbovePBLWindIndependentlyOfAdvection)
 {
     const Box domain(IntVect(0), IntVect(11));
@@ -480,7 +510,11 @@ TEST(UniformCPMRefresh, KModeUsesIndependentVerticalClocks)
     EXPECT_EQ(pert.uniform_k_refresh_interval(0, 0), Real(1.5));
     EXPECT_EQ(pert.uniform_k_refresh_interval(0, 1), Real(3));
     EXPECT_TRUE(pert.calc_tpi_uniform_update(0, 0.));
+    MultiFab previous(ba, dm, 1, 0);
+    MultiFab::Copy(previous, pert.pb_cell[0], 0, 0, 1, 0);
     EXPECT_TRUE(pert.calc_tpi_uniform_update(0, 1.5));
+    MultiFab::Subtract(previous, pert.pb_cell[0], 0, 0, 1, 0);
+    EXPECT_GT(previous.norm0(), zero); // The fast plane must draw a new value.
     MultiFab applied(ba, dm, 1, 0);
     applied.setVal(zero);
     for (MFIter mfi(applied); mfi.isValid(); ++mfi) {
@@ -491,6 +525,7 @@ TEST(UniformCPMRefresh, KModeUsesIndependentVerticalClocks)
                   MFInfo().SetArena(The_Pinned_Arena()));
     MultiFab::Copy(host, applied, 0, 0, 1, 0);
     Gpu::streamSynchronize();
+    EXPECT_GT(applied.norm0(), zero); // The due plane must actually be applied.
     for (MFIter mfi(host); mfi.isValid(); ++mfi) {
         const auto a = host.const_array(mfi);
         const auto lo = lbound(mfi.validbox());
@@ -506,6 +541,50 @@ TEST(UniformCPMRefresh, KModeUsesIndependentVerticalClocks)
                 }
             }
         }
+    }
+    EXPECT_FALSE(pert.calc_tpi_uniform_update(0, 1.75));
+    check_uniform_application(pert, 0, false);
+    EXPECT_TRUE(pert.calc_tpi_uniform_update(0, 3.));
+    check_uniform_application(pert, 0, true);
+}
+
+TEST(UniformCPMRefresh, PerBoxDiagnosticSurvivesIdleSteps)
+{
+    const Box domain(IntVect(0), IntVect(11));
+    BoxArray ba(domain);
+    ba.maxSize(IntVect(5,7,4)); // Unequal splits, including z.
+    const DistributionMapping dm(ba);
+    for (const auto type : {PerturbationType::CPM, PerturbationType::CPM_W}) {
+        const std::string prefix = type == PerturbationType::CPM
+            ? "test_cpm_last_thermal" : "test_cpm_last_w";
+        ParmParse pp(prefix);
+        pp.add("perturbation_uniform_refresh", false);
+        pp.addarr("perturbation_box_dims", Vector<int>{3,3,3});
+        pp.addarr("perturbation_direction", Vector<int>{1,0,0,0,0,0});
+        pp.add("perturbation_layers", 1);
+        pp.add("perturbation_offset", 0);
+        pp.add("perturbation_Ug", Real(10));
+        pp.add("perturbation_w_amp", one);
+        TurbulentPerturbation pert;
+        pert.init_tpi_type(0, type, 0);
+        pert.init_tpi(0, Vector<BoxArray>{BoxArray(domain)}, GpuArray<Real,3>{one,one,one},
+                      ba, dm, 0, prefix, {}, 0);
+        MultiFab state(ba, dm, 1, 0);
+        MultiFab u(convert(ba, IntVect(1,0,0)), dm, 1, 0);
+        MultiFab v(convert(ba, IntVect(0,1,0)), dm, 1, 0);
+        state.setVal(one);
+        u.setVal(two);
+        v.setVal(one);
+        EXPECT_EQ(pert.pb_last[0].norm0(), zero);
+        pert.calc_tpi_update(0, 0.01, u, v, state);
+        EXPECT_GT(pert.pb_last[0].norm0(), zero);
+        MultiFab snapshot(pert.pb_last[0].boxArray(), dm, 1, 0);
+        MultiFab::Copy(snapshot, pert.pb_last[0], 0, 0, 1, 0);
+        pert.calc_tpi_update(0, 0.01, u, v, state);
+        EXPECT_EQ(pert.pb_cell[0].norm0(), zero); // Idle forcing is cleared.
+        EXPECT_GT(pert.pb_last[0].norm0(), zero); // Diagnostic retains the event.
+        MultiFab::Subtract(snapshot, pert.pb_last[0], 0, 0, 1, 0);
+        EXPECT_EQ(snapshot.norm0(), zero);
     }
 }
 

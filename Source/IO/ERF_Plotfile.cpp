@@ -939,7 +939,7 @@ ERF::FillPlot3DVars (int lev,
         // increment applied at each cell.
         mf_dst.setVal(zero, mf_comp, 1, 0);
         if (solverChoice.pert_type[lev] == PerturbationType::CPM) {
-            MultiFab::Copy(mf_dst, turbPert.pb_cell[lev], 0, mf_comp, 1, 0);
+            MultiFab::Copy(mf_dst, turbPert.pb_last[lev], 0, mf_comp, 1, 0);
         }
         ++mf_comp;
     }
@@ -2384,7 +2384,7 @@ ERF::Write3DPlotFile (int which, PlotFileType plotfile_type, Vector<std::string>
             if (m_plot_face_perturbations) {
                 mf_w[lev].setVal(zero, 1, 1, 0);
                 if (solverChoice.use_wvel_perturbation(lev)) {
-                    MultiFab::Copy(mf_w[lev], turbPert.pb_cell[lev], 0, 1, 1, 0);
+                    MultiFab::Copy(mf_w[lev], turbPert.pb_last[lev], 0, 1, 1, 0);
                 }
             }
         }

@@ -319,6 +319,7 @@ struct TurbulentPerturbation {
             pb_nupdate.resize(num_levels);
             pb_k_nupdate.resize(num_levels);
             pb_cell.resize(num_levels);
+            pb_last.resize(num_levels);
             tpi_Lpb.resize(num_levels);
             tpi_Wpb.resize(num_levels);
             tpi_Hpb.resize(num_levels);
@@ -354,6 +355,10 @@ struct TurbulentPerturbation {
             pb_cell[lev].define(ba, dm, 1, ngrow_state); // this is the only place ba is used. Maybe we can print here to determine what's valid...
         }
         pb_cell[lev].setVal(0.);
+        if (pt_type[lev] == 2 || pt_type[lev] == 3) {
+            pb_last[lev].define(pb_cell[lev].boxArray(), dm, 1, 0);
+            pb_last[lev].setVal(zero);
+        }
         uniform_klo[lev] = pb_cell[lev].boxArray().minimalBox().smallEnd(2);
         uniform_khi[lev] = pb_cell[lev].boxArray().minimalBox().bigEnd(2);
         uniform_k_clock[lev].assign(uniform_khi[lev] - uniform_klo[lev] + 1, UniformClock{});
@@ -369,8 +374,6 @@ struct TurbulentPerturbation {
             pb_interval[lev].assign(pb_ba[lev].size(), -one);
             pb_local_etime[lev].assign(pb_ba[lev].size(), zero);
             pb_nupdate[lev].assign(pb_ba[lev].size(), 0);
-            pb_k_nupdate[lev].assign(pb_ba[lev].size(),
-                                      amrex::Vector<int>(uniform_k_count(lev), 0));
         }
 
         // Computing perturbation reference length
@@ -557,6 +560,7 @@ struct TurbulentPerturbation {
     {
         auto_mask[lev].setVal(zero);
         pb_cell[lev].setVal(zero);
+        if (pt_type[lev] == 2 || pt_type[lev] == 3) { pb_last[lev].setVal(zero); }
         pb_mag[lev].assign(pb_ba[lev].size(), zero);
         pb_Ug[lev].assign(pb_ba[lev].size(), zero);
         pb_dir[lev].assign(pb_ba[lev].size(), zero);
@@ -732,8 +736,9 @@ struct TurbulentPerturbation {
             if (pt_type[lev] == 3) { pbx.setBig(2, pbx.bigEnd(2) - 1); } // prevent double counting after converting to k-faces
             amrex::Box ubx = pbx & vbx;
             if (ubx.ok()) {
-                const int klo = uniform_k_refresh_enabled(lev) ? std::max(ubx.smallEnd(2), uniform_klo[lev]) : ubx.smallEnd(2);
-                const int khi = uniform_k_refresh_enabled(lev) ? std::min(ubx.bigEnd(2), uniform_khi[lev]) : ubx.bigEnd(2);
+                const bool k_mode = uniform_k_refresh_enabled(lev);
+                const int klo = k_mode ? std::max(ubx.smallEnd(2), uniform_klo[lev]) : ubx.smallEnd(2);
+                const int khi = k_mode ? std::min(ubx.bigEnd(2), uniform_khi[lev]) : klo;
                 for (int k = klo; k <= khi; ++k) {
                     if (uniform_k_refresh_enabled(lev) && !uniform_k_clock[lev][k-uniform_klo[lev]].apply) { continue; }
                     amrex::Box kb = ubx;
@@ -834,6 +839,7 @@ struct TurbulentPerturbation {
                                            : amrex::Array4<const amrex::Real>{};
 
                 if (pt_type[lev] == 2  || pt_type[lev] == 3) { // CPM: one value per perturbation box
+                    const auto last = pb_last[lev].array(mfi);
                     const int refresh_count = only_k == std::numeric_limits<int>::min()
                         ? pb_nupdate[lev][boxIdx]
                         : pb_k_nupdate[lev][boxIdx][only_k-uniform_klo[lev]];
@@ -842,6 +848,7 @@ struct TurbulentPerturbation {
                         hash_comp_cpm, lev, tpi_seed);
                     ParallelFor(ubx, [=] AMREX_GPU_DEVICE(int i, int j, int k) noexcept {
                         pert_cell(i,j,k) = (use_mask && mask(i,j,k) == zero) ? zero : rand_number_const * amp_copy;
+                        last(i,j,k) = pert_cell(i,j,k);
                     });
                 } else { // one value per cell, keyed by its global index and the box's refresh count
                     const std::uint64_t cell_seed = erf_hash_rng::splitmix64(
@@ -1041,6 +1048,9 @@ struct TurbulentPerturbation {
     // Perturbation amplitude cell storage
     // This is after random assignment of equation (10) in Ma and Senocak 2023
     amrex::Vector<amrex::MultiFab>  pb_cell;
+    // Last CPM increment, retained when per-box forcing is cleared on idle steps.
+    // Valid cells/faces only; regrids and automatic mask updates reset it.
+    amrex::Vector<amrex::MultiFab>  pb_last;
 
   private:
 
@@ -1106,7 +1116,6 @@ struct TurbulentPerturbation {
     static constexpr int hash_comp_cell     = 0; // hash salts of the three uses
     static constexpr int hash_comp_cpm      = 1;
     static constexpr int hash_comp_interval = 2;
-
 
 };
 

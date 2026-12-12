@@ -12,6 +12,61 @@ using namespace amrex;
 
 namespace {
 
+PerturbationWindSample
+sample_cell_plane_wind (const Box& region, int k, const MultiFab& state,
+                        const MultiFab& xvel, const MultiFab& yvel)
+{
+    Real sums[3] = {zero, zero, zero};
+    for (MFIter mfi(state); mfi.isValid(); ++mfi) {
+        Box bx = mfi.validbox() & region;
+        if (!bx.ok() || k < bx.smallEnd(2) || k > bx.bigEnd(2)) { continue; }
+        bx.setRange(2, k);
+        const auto ua = xvel.const_array(mfi);
+        const auto va = yvel.const_array(mfi);
+        ReduceOps<ReduceOpSum, ReduceOpSum, ReduceOpSum> op;
+        ReduceData<Real, Real, Real> data(op);
+        using Tuple = typename decltype(data)::Type;
+        op.eval(bx, data, [=] AMREX_GPU_DEVICE (int i, int j, int kk) noexcept -> Tuple {
+            return {myhalf*(ua(i,j,kk) + ua(i+1,j,kk)),
+                    myhalf*(va(i,j,kk) + va(i,j+1,kk)), one};
+        });
+        const auto values = data.value(op);
+        sums[0] += get<0>(values);
+        sums[1] += get<1>(values);
+        sums[2] += get<2>(values);
+    }
+    ParallelAllReduce::Sum(sums, 3, ParallelContext::CommunicatorSub());
+    Box footprint = region;
+    footprint.setRange(2, k);
+    if (sums[2] != Real(footprint.numPts()) || sums[2] == zero) { return {}; }
+    return {sums[0]/sums[2], sums[1]/sums[2], true};
+}
+
+// Average horizontal wind on one receiving computational plane. CPM uses cell
+// centers; CPM_W uses z faces and interpolates the two adjacent cell planes.
+PerturbationWindSample
+sample_perturbation_plane_impl (const Box& region, int plane_k, bool on_w_faces,
+                                const Geometry& geometry, const MultiFab& state,
+                                const MultiFab& xvel, const MultiFab& yvel)
+{
+    const int domain_klo = geometry.Domain().smallEnd(2);
+    const int domain_khi = geometry.Domain().bigEnd(2);
+    const int owner_k = std::min(plane_k, domain_khi);
+    const int wind_lo_k = on_w_faces && plane_k > domain_klo ? plane_k-1 : owner_k;
+    const int wind_hi_k = on_w_faces && plane_k > domain_klo && plane_k <= domain_khi
+        ? plane_k : wind_lo_k;
+    const auto wind_lo = sample_cell_plane_wind(region, wind_lo_k, state, xvel, yvel);
+    const auto wind_hi = wind_hi_k == wind_lo_k
+        ? wind_lo : sample_cell_plane_wind(region, wind_hi_k, state, xvel, yvel);
+    if (!wind_lo.complete || !wind_hi.complete) { return {}; }
+    const Real u = myhalf*(wind_lo.u + wind_hi.u);
+    const Real v = myhalf*(wind_lo.v + wind_hi.v);
+    if (!std::isfinite(u) || !std::isfinite(v)) {
+        Abort("CPM k-plane sampling produced a non-finite wind");
+    }
+    return {u, v, true};
+}
+
 // A bottom nodal slab for every state box, including boxes stacked in z. This
 // keeps terrain AGL calculations independent of the grid decomposition.
 std::unique_ptr<MultiFab>
@@ -26,6 +81,15 @@ perturbation_ground (const MultiFab* z_nd, const MultiFab& state, const Geometry
 }
 
 } // namespace
+
+PerturbationWindSample
+sample_perturbation_plane (const Box& region, int plane_k, bool on_w_faces,
+                           const Geometry& geometry, const MultiFab& state,
+                           const MultiFab& xvel, const MultiFab& yvel)
+{
+    return sample_perturbation_plane_impl(region, plane_k, on_w_faces, geometry,
+                                          state, xvel, yvel);
+}
 
 PerturbationWindSample
 sample_perturbation_wind (const Box& region, Real height_agl,
@@ -151,10 +215,6 @@ ERF::turbPert_update_automatic (int lev, double time)
     AMREX_ALWAYS_ASSERT(lev > 0 && solverChoice.perturbation_auto);
 
     const int parent = lev-1;
-    if (turbPert.uniform_k_refresh_enabled(lev) && z_phys_nd[lev]) {
-        Abort("erf.perturbation_refresh_vertical_mode = k currently requires a flat or stretched mesh; "
-              "use perturbation_refresh_vertical_mode = level on terrain-following meshes");
-    }
     const auto& parent_state = vars_new[parent][Vars::cons];
     const auto& parent_u = vars_new[parent][Vars::xvel];
     const auto& parent_v = vars_new[parent][Vars::yvel];
@@ -402,52 +462,28 @@ ERF::turbPert_update_automatic (int lev, double time)
             const int klo = turbPert.uniform_klo_index(lev);
             const int nk = turbPert.uniform_k_count(lev);
             Vector<Real> speeds(nk, zero);
-            const auto dx = geom[lev].CellSizeArray();
-            const int domain_klo = geom[lev].Domain().smallEnd(2);
-            const Real k_offset = solverChoice.pert_type[lev] == PerturbationType::CPM_W
-                ? zero : myhalf;
+            const bool on_w_faces = solverChoice.use_wvel_perturbation(lev);
             for (int f = 0; f < faces.size(); ++f) {
                 if (!faces[f].inflow()) { continue; }
                 const Box nest = subdomains[lev][subdomain_ids[f]].minimalBox();
-                IntVect ratio(1);
-                bool profile_found = false;
-                for (int source = parent; source >= 0; --source) {
-                    ratio *= refRatio(source);
-                    Box sample = amrex::coarsen(nest, ratio);
-                    const int dir = faces[f].face % 2;
-                    sample.setRange(dir, faces[f].face < 2 ? sample.smallEnd(dir) : sample.bigEnd(dir));
-                    sample.setSmall(2, geom[source].Domain().smallEnd(2));
-                    sample.setBig(2, geom[source].Domain().bigEnd(2));
-                    bool complete = true;
-                    Vector<PerturbationWindSample> profile(nk);
-                    for (int n = 0; n < nk; ++n) {
-                        const int k = klo + n;
-                        const Real height = (Real(k-domain_klo) + k_offset) * dx[2];
-                        if (height > faces[f].height) { continue; }
-                        profile[n] = sample_perturbation_wind(sample, height, geom[source],
-                            vars_new[source][Vars::cons], vars_new[source][Vars::xvel], vars_new[source][Vars::yvel],
-                            z_phys_cc[source].get(), z_phys_nd[source].get());
-                        complete = complete && profile[n].complete;
-                    }
-                    if (!complete) { continue; }
-                    for (int n = 0; n < nk; ++n) {
-                        if (profile[n].complete) {
-                            speeds[n] = std::max(speeds[n],
-                                std::max(std::abs(profile[n].u), std::abs(profile[n].v)));
-                        }
-                    }
-                    profile_found = true;
-                    break;
-                }
-                bool has_active_k = false;
+                Box fine_edge = nest;
+                const int fine_dir = faces[f].face % 2;
+                fine_edge.setRange(fine_dir, faces[f].face < 2
+                    ? fine_edge.smallEnd(fine_dir) : fine_edge.bigEnd(fine_dir));
                 for (int n = 0; n < nk; ++n) {
                     const int k = klo + n;
-                    const Real height = (Real(k-domain_klo) + k_offset) * dx[2];
-                    has_active_k = has_active_k || height <= faces[f].height;
-                }
-                if (has_active_k && !profile_found) {
-                    Abort("Automatic CPM k refresh: no coarser level supplied complete wind samples "
-                          "for active perturbation heights on " + std::string(names[f]) + " edge");
+                    // vars_new velocities are scratch-filled before this routine;
+                    // vars_old contains the receiving level's current wind.
+                    const auto wind = sample_perturbation_plane(
+                        fine_edge, k, on_w_faces, geom[lev], vars_old[lev][Vars::cons],
+                        vars_old[lev][Vars::xvel], vars_old[lev][Vars::yvel]);
+                    if (!wind.complete) {
+                        Abort("Automatic CPM k refresh: receiving level has incomplete sampling "
+                              "coverage on " + std::string(names[f]) + " edge at k = " +
+                              std::to_string(k));
+                    }
+                    speeds[n] = std::max(speeds[n],
+                        std::max(std::abs(wind.u), std::abs(wind.v)));
                 }
             }
             turbPert.set_uniform_k_advection(lev, time, speeds, solverChoice.perturbation_auto_period);
@@ -478,16 +514,10 @@ ERF::turbPert_update_uniform_wind (int lev, double time)
     if (!turbPert.uniform_wind_update_due(lev, time)) { return; }
     BL_PROFILE("ERF::turbPert_update_uniform_wind()");
     if (turbPert.uniform_k_refresh_enabled(lev)) {
-        if (z_phys_nd[lev]) {
-            Abort("erf.perturbation_refresh_vertical_mode = k currently requires a flat or stretched mesh; "
-                  "use perturbation_refresh_vertical_mode = level on terrain-following meshes");
-        }
         const int klo = turbPert.uniform_klo_index(lev);
         const int nk = turbPert.uniform_k_count(lev);
         const int domain_klo = geom[lev].Domain().smallEnd(2);
-        const auto dx = geom[lev].CellSizeArray();
-        const Real k_offset = solverChoice.pert_type[lev] == PerturbationType::CPM_W
-            ? zero : myhalf;
+        const bool on_w_faces = solverChoice.use_wvel_perturbation(lev);
         Vector<Real> speeds(nk, zero);
         for (const auto& subdomain : subdomains[lev]) {
             const Box nest = subdomain.minimalBox();
@@ -502,10 +532,8 @@ ERF::turbPert_update_uniform_wind (int lev, double time)
                 edge.setRange(dir, face < 2 ? edge.smallEnd(dir) : edge.bigEnd(dir));
                 for (int n = 0; n < nk; ++n) {
                     const int k = klo + n;
-                    const Real height = (Real(k-domain_klo) + k_offset) * dx[2];
-                    const auto wind = sample_perturbation_wind(edge, height, geom[lev],
-                        vars_old[lev][Vars::cons], vars_old[lev][Vars::xvel], vars_old[lev][Vars::yvel],
-                        nullptr, nullptr);
+                    const auto wind = sample_perturbation_plane(edge, k, on_w_faces, geom[lev],
+                        vars_old[lev][Vars::cons], vars_old[lev][Vars::xvel], vars_old[lev][Vars::yvel]);
                     if (!wind.complete) {
                         Abort("Uniform CPM k refresh: level " + std::to_string(lev) +
                               " cannot sample every edge column at k = " + std::to_string(k));
