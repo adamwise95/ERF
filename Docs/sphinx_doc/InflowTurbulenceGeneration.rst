@@ -326,8 +326,11 @@ Uniform refresh for CPM and CPM_W
 ---------------------------------
 
 ``erf.perturbation_uniform_refresh = true`` is the default for CPM and CPM_W.
-All perturbation boxes on a level draw new random values together, using one
-advective interval for that level. Separate levels have separate clocks.
+By default, all perturbation boxes at a computational vertical index draw new
+random values together, using one advective interval for that index. Separate
+vertical indices and levels have separate clocks. Set
+``erf.perturbation_refresh_vertical_mode = level`` to use the previous
+one-clock-per-level formulation.
 The ``source`` and ``direct`` methods retain their per-box timing.
 Set the flag to ``false`` to restore the previous CPM/CPM_W timing.
 
@@ -341,30 +344,39 @@ Set the flag to ``false`` to restore the previous CPM/CPM_W timing.
    * - ``erf.perturbation_uniform_refresh``
      - ``true``
      - Use one refresh clock per CPM/CPM_W level, without per-box timing jitter.
+   * - ``erf.perturbation_refresh_vertical_mode``
+     - ``k``
+     - ``k`` or ``level``. ``k`` uses one horizontally shared clock at each computational vertical index. ``level`` uses the previous one-clock-per-level timing.
    * - ``erf.perturbation_refresh_height``
      - ``20.0``
-     - Wind-sampling height in meters AGL when ``perturbation_auto = false``; must be positive.
+     - Wind-sampling height in meters AGL for manual ``level`` mode; must be finite and greater than zero. It is unused in ``k`` mode.
    * - ``erf.perturbation_refresh_wind_period``
      - ``600.0``
      - Seconds between timing-wind samples when ``perturbation_auto = false``; must be positive. This is not the perturbation refresh interval.
 
-In automatic mode, the timing wind is sampled at **0.05 times each active
-edge's mean PBL height**, in meters AGL. ERF chooses the finest coarser level
-covering that height along the entire edge, starting with the immediate parent.
-These winds are resampled with the other automatic controls, using
+In automatic ``k`` mode, the timing wind is sampled at each receiving-level
+cell-center height (z-face height for CPM_W). ERF chooses the finest coarser level covering that height
+along the entire edge, starting with the immediate parent. ``level`` mode
+retains its timing sample at **0.05 times each active edge's mean PBL height**,
+in meters AGL. These winds are resampled with the other automatic controls, using
 ``perturbation_auto_period`` (600 seconds by default).
 
-In idealized or other manual cases, the timing wind comes from the receiving
-level at ``perturbation_refresh_height``. This also works on level 0 and does
-not require a PBL diagnostic. Sampling uses a one-column strip along each
-configured lateral perturbation edge, inset by ``perturbation_offset``.
+In idealized or other manual cases, ``k`` mode samples the receiving-level wind
+at every cell-center height (z-face height for CPM_W). ``level`` mode samples at
+``perturbation_refresh_height``. This also works on level 0 and does not require
+a PBL diagnostic. Sampling uses a one-column strip along each configured lateral
+perturbation edge, inset by ``perturbation_offset``.
 The nest must reach the ground and contain the sampling height along those
 edges. The height is independent of ``perturbation_klo`` and
 ``perturbation_khi``. Wind interpolation and averaging use the same method as
 the automatic wind sampler.
 
+``k`` mode currently requires a flat or vertically stretched mesh. ERF aborts
+before the first ``k``-mode refresh on terrain-following meshes because a single computational index
+does not have one physical height along a lateral edge.
+
 Let :math:`\bar u_e,\bar v_e` be the horizontally averaged wind components at
-the sampling height on edge :math:`e`. The shared refresh interval is
+the sampling height on edge :math:`e`. The ``level``-mode shared refresh interval is
 
 .. math::
 
@@ -374,7 +386,9 @@ the sampling height on edge :math:`e`. The shared refresh interval is
      \frac{\min(N_x\Delta x,N_y\Delta y)\,\mathrm{num\_layers}}{S}.
 
 This retains the existing CPM box-size, layer-count and wind-angle scaling;
-the fastest sampled edge determines the interval for the whole level.
+the fastest sampled edge determines the interval for the whole level. In ``k``
+mode, the same expression is evaluated independently at every computational
+vertical index.
 For example, 800 m boxes, three layers and :math:`S=5` m/s give 480 seconds.
 The first refresh occurs on the first advance, including for a delayed nest.
 Later refreshes occur on the first time step at or after the shared deadline,
@@ -392,6 +406,7 @@ The near-surface timing wind does not change either amplitude formula.
 For an idealized case, the defaults can be written explicitly as::
 
           erf.perturbation_uniform_refresh = true
+          erf.perturbation_refresh_vertical_mode = k
           erf.perturbation_refresh_height = 20.0
           erf.perturbation_refresh_wind_period = 600.0
 

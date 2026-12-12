@@ -9,6 +9,7 @@
 #include <algorithm>
 #include <vector>
 #include <cstdint>
+#include <limits>
 /**
  * Container holding quantities related to turbulent perturbation parameters
  */
@@ -22,6 +23,10 @@
 AMREX_ENUM(PerturbationType,
     Source, Direct, CPM, CPM_W, None
 );
+
+// CPM refreshes can either share one clock through the full perturbation
+// depth, or synchronize horizontally at each computational vertical index.
+AMREX_ENUM(PerturbationRefreshVerticalMode, K, Level);
 
 // One lateral edge of a rectangular nest. Faces are xlo, ylo, xhi, yhi.
 struct AutomaticPerturbationFace {
@@ -109,6 +114,10 @@ struct TurbulentPerturbation {
 
         uniform_mode = true;
         pp.queryAdd("perturbation_uniform_refresh", uniform_mode);
+        // A k-resolved clock is the default for CPM/CPM_W.  ``Level`` retains
+        // the historical one-height, one-clock formulation.
+        refresh_vertical_mode = PerturbationRefreshVerticalMode::K;
+        pp.query_enum_case_insensitive("perturbation_refresh_vertical_mode", refresh_vertical_mode);
         uniform_height = amrex::Real(20);
         pp.queryAdd("perturbation_refresh_height", uniform_height);
         uniform_wind_period = amrex::Real(600);
@@ -308,6 +317,7 @@ struct TurbulentPerturbation {
             pb_local_etime.resize(num_levels);
             pb_amp.resize(num_levels);
             pb_nupdate.resize(num_levels);
+            pb_k_nupdate.resize(num_levels);
             pb_cell.resize(num_levels);
             tpi_Lpb.resize(num_levels);
             tpi_Wpb.resize(num_levels);
@@ -317,6 +327,9 @@ struct TurbulentPerturbation {
             auto_next_update.resize(num_levels, -1.0);
             auto_ready.resize(num_levels, 0);
             uniform_clock.resize(num_levels);
+            uniform_k_clock.resize(num_levels);
+            uniform_klo.resize(num_levels);
+            uniform_khi.resize(num_levels);
         }
         uniform_clock[lev] = UniformClock{};
 
@@ -341,6 +354,11 @@ struct TurbulentPerturbation {
             pb_cell[lev].define(ba, dm, 1, ngrow_state); // this is the only place ba is used. Maybe we can print here to determine what's valid...
         }
         pb_cell[lev].setVal(0.);
+        uniform_klo[lev] = pb_cell[lev].boxArray().minimalBox().smallEnd(2);
+        uniform_khi[lev] = pb_cell[lev].boxArray().minimalBox().bigEnd(2);
+        uniform_k_clock[lev].assign(uniform_khi[lev] - uniform_klo[lev] + 1, UniformClock{});
+        pb_k_nupdate[lev].assign(pb_ba[lev].size(),
+                                  amrex::Vector<int>(uniform_k_count(lev), 0));
         if (auto_mode) {
             auto_mask[lev].define(pb_cell[lev].boxArray(), dm, 1, 0);
             auto_mask[lev].setVal(zero);
@@ -351,6 +369,8 @@ struct TurbulentPerturbation {
             pb_interval[lev].assign(pb_ba[lev].size(), -one);
             pb_local_etime[lev].assign(pb_ba[lev].size(), zero);
             pb_nupdate[lev].assign(pb_ba[lev].size(), 0);
+            pb_k_nupdate[lev].assign(pb_ba[lev].size(),
+                                      amrex::Vector<int>(uniform_k_count(lev), 0));
         }
 
         // Computing perturbation reference length
@@ -409,8 +429,26 @@ struct TurbulentPerturbation {
         return uniform_mode && (pt_type[lev] == 2 || pt_type[lev] == 3);
     }
 
+    bool uniform_k_refresh_enabled (int lev) const
+    {
+        return uniform_refresh_enabled(lev) &&
+               refresh_vertical_mode == PerturbationRefreshVerticalMode::K;
+    }
+
+    PerturbationRefreshVerticalMode uniform_refresh_vertical_mode () const
+    {
+        return refresh_vertical_mode;
+    }
+
+    int uniform_klo_index (int lev) const { return uniform_klo[lev]; }
+    int uniform_khi_index (int lev) const { return uniform_khi[lev]; }
+    int uniform_k_count (int lev) const { return uniform_khi[lev] - uniform_klo[lev] + 1; }
+
     bool uniform_wind_update_due (int lev, double time) const
     {
+        if (uniform_k_refresh_enabled(lev)) {
+            return uniform_k_clock[lev].empty() || time >= uniform_k_clock[lev].front().next_wind_update;
+        }
         return time >= uniform_clock[lev].next_wind_update;
     }
 
@@ -427,6 +465,7 @@ struct TurbulentPerturbation {
     void set_uniform_advection (int lev, double time, amrex::Real speed, double wind_period)
     {
         AMREX_ALWAYS_ASSERT(uniform_refresh_enabled(lev));
+        AMREX_ALWAYS_ASSERT(!uniform_k_refresh_enabled(lev));
         AMREX_ALWAYS_ASSERT(speed >= zero && std::isfinite(speed));
         auto& clock = uniform_clock[lev];
         clock.interval = speed > zero
@@ -437,13 +476,57 @@ struct TurbulentPerturbation {
         clock.apply = false;
     }
 
+    void set_uniform_k_advection (int lev, double time,
+                                  const amrex::Vector<amrex::Real>& speeds,
+                                  double wind_period)
+    {
+        AMREX_ALWAYS_ASSERT(uniform_k_refresh_enabled(lev));
+        AMREX_ALWAYS_ASSERT(speeds.size() == uniform_k_count(lev));
+        for (int n = 0; n < speeds.size(); ++n) {
+            const auto speed = speeds[n];
+            AMREX_ALWAYS_ASSERT(speed >= zero && std::isfinite(speed));
+            auto& clock = uniform_k_clock[lev][n];
+            clock.interval = speed > zero
+                ? double(tpi_layers) * double(std::min(tpi_Lpb[lev], tpi_Wpb[lev])) / double(speed)
+                : 0.0;
+            clock.next_refresh = time;
+            clock.next_wind_update = time + wind_period;
+            clock.apply = false;
+        }
+    }
+
     double uniform_refresh_interval (int lev) const { return uniform_clock[lev].interval; }
+
+    double uniform_k_refresh_interval (int lev, int k) const
+    {
+        return uniform_k_clock[lev][k-uniform_klo[lev]].interval;
+    }
 
     // Called once per level step. No box scans or field clears between events;
     // apply_tpi also checks this step's flag so stored increments cannot repeat.
     bool calc_tpi_uniform_update (int lev, double time)
     {
         AMREX_ALWAYS_ASSERT(uniform_refresh_enabled(lev));
+        if (uniform_k_refresh_enabled(lev)) {
+            bool any = false;
+            const auto m_ixtype = pb_cell[lev].ixType();
+            for (int n = 0; n < uniform_k_clock[lev].size(); ++n) {
+                auto& clock = uniform_k_clock[lev][n];
+                clock.apply = false;
+                if ((auto_mode && !auto_ready[lev]) || clock.interval <= 0.0 ||
+                    time < clock.next_refresh || pb_ba[lev].empty()) { continue; }
+                clock.next_refresh = time + clock.interval;
+                clock.apply = true;
+                any = true;
+                const int k = uniform_klo[lev] + n;
+                for (int b = 0; b < pb_ba[lev].size(); ++b) {
+                    calc_tpi_amp(lev, b, clock.interval / double(tpi_layers));
+                    pseudoRandomPert(b, lev, m_ixtype, k);
+                    ++pb_k_nupdate[lev][b][n];
+                }
+            }
+            return any;
+        }
         auto& clock = uniform_clock[lev];
         clock.apply = false;
         if ((auto_mode && !auto_ready[lev]) || clock.interval <= 0.0 ||
@@ -627,7 +710,12 @@ struct TurbulentPerturbation {
                     const amrex::Array4<amrex::Real const>& pert_cell,
                     const amrex::Real scale = one)
     {
-        if (uniform_refresh_enabled(lev) && !uniform_clock[lev].apply) { return; }
+        if (uniform_refresh_enabled(lev) && !uniform_k_refresh_enabled(lev) && !uniform_clock[lev].apply) { return; }
+        if (uniform_k_refresh_enabled(lev)) {
+            bool any = false;
+            for (const auto& clock : uniform_k_clock[lev]) { any = any || clock.apply; }
+            if (!any) { return; }
+        }
         // Only the perturbation boxes that can touch vbx: look them up in the box array's
         // hash rather than scanning all of them for every tile.  The cell-centered box is
         // grown by one so that every box sharing a face with vbx is found; the exact test
@@ -644,19 +732,26 @@ struct TurbulentPerturbation {
             if (pt_type[lev] == 3) { pbx.setBig(2, pbx.bigEnd(2) - 1); } // prevent double counting after converting to k-faces
             amrex::Box ubx = pbx & vbx;
             if (ubx.ok()) {
-                if (comp == -1) { // vertical velocity perturbations
-                    ParallelFor(ubx, [=] AMREX_GPU_DEVICE (int i, int j, int k) noexcept {
-                        src_arr(i,j,k) += scale * pert_cell(i,j,k);
-                    });
-                } else {
-                    ParallelFor(ubx, [=] AMREX_GPU_DEVICE (int i, int j, int k) noexcept {
-                        src_arr(i,j,k,comp) += scale * pert_cell(i,j,k);
+                const int klo = uniform_k_refresh_enabled(lev) ? std::max(ubx.smallEnd(2), uniform_klo[lev]) : ubx.smallEnd(2);
+                const int khi = uniform_k_refresh_enabled(lev) ? std::min(ubx.bigEnd(2), uniform_khi[lev]) : ubx.bigEnd(2);
+                for (int k = klo; k <= khi; ++k) {
+                    if (uniform_k_refresh_enabled(lev) && !uniform_k_clock[lev][k-uniform_klo[lev]].apply) { continue; }
+                    amrex::Box kb = ubx;
+                    if (uniform_k_refresh_enabled(lev)) { kb.setRange(2, k); }
+                    if (comp == -1) { // vertical velocity perturbations
+                        ParallelFor(kb, [=] AMREX_GPU_DEVICE (int i, int j, int kk) noexcept {
+                            src_arr(i,j,kk) += scale * pert_cell(i,j,kk);
+                        });
+                    } else {
+                        ParallelFor(kb, [=] AMREX_GPU_DEVICE (int i, int j, int kk) noexcept {
+                            src_arr(i,j,kk,comp) += scale * pert_cell(i,j,kk);
 
-                        // For box region debug only
-                        #ifdef INDEX_PERTURB
-                        src_arr(i,j,k,comp) = (amrex::Real) (boxIdx + 5.);
-                        #endif
-                    });
+                            // For box region debug only
+                            #ifdef INDEX_PERTURB
+                            src_arr(i,j,kk,comp) = (amrex::Real) (boxIdx + 5.);
+                            #endif
+                        });
+                    }
                 }
             }
         }
@@ -719,13 +814,18 @@ struct TurbulentPerturbation {
      */
     void pseudoRandomPert (const int& boxIdx,
                            const int& lev,
-                           const amrex::IndexType& m_ixtype)
+                           const amrex::IndexType& m_ixtype,
+                           const int only_k = std::numeric_limits<int>::min())
     {
         for (amrex::MFIter mfi(pb_cell[lev],TileNoZ()); mfi.isValid(); ++mfi) {
             amrex::Box vbx = mfi.tilebox();
             amrex::Box pbx = amrex::convert(pb_ba[lev][boxIdx], m_ixtype);
             if (pt_type[lev] == 3) { pbx.setBig(2, pbx.bigEnd(2) - 1); } // prevent double counting after converting to k-faces
             amrex::Box ubx = pbx & vbx;
+            if (ubx.ok() && only_k != std::numeric_limits<int>::min()) {
+                if (only_k < ubx.smallEnd(2) || only_k > ubx.bigEnd(2)) { continue; }
+                ubx.setRange(2, only_k);
+            }
             if (ubx.ok()) {
                 amrex::Real amp_copy = pb_amp[lev][boxIdx];
                 const amrex::Array4<amrex::Real>& pert_cell = pb_cell[lev].array(mfi);
@@ -734,8 +834,12 @@ struct TurbulentPerturbation {
                                            : amrex::Array4<const amrex::Real>{};
 
                 if (pt_type[lev] == 2  || pt_type[lev] == 3) { // CPM: one value per perturbation box
+                    const int refresh_count = only_k == std::numeric_limits<int>::min()
+                        ? pb_nupdate[lev][boxIdx]
+                        : pb_k_nupdate[lev][boxIdx][only_k-uniform_klo[lev]];
                     const amrex::Real rand_number_const = erf_hash_rng::hash_symmetric(
-                        boxIdx, pb_nupdate[lev][boxIdx], 0, hash_comp_cpm, lev, tpi_seed);
+                        boxIdx, refresh_count, only_k == std::numeric_limits<int>::min() ? 0 : only_k,
+                        hash_comp_cpm, lev, tpi_seed);
                     ParallelFor(ubx, [=] AMREX_GPU_DEVICE(int i, int j, int k) noexcept {
                         pert_cell(i,j,k) = (use_mask && mask(i,j,k) == zero) ? zero : rand_number_const * amp_copy;
                     });
@@ -947,9 +1051,13 @@ struct TurbulentPerturbation {
         bool apply = false;
     };
     bool uniform_mode{true};
+    PerturbationRefreshVerticalMode refresh_vertical_mode{PerturbationRefreshVerticalMode::K};
     amrex::Real uniform_height{amrex::Real(20)};
     amrex::Real uniform_wind_period{amrex::Real(600)};
     amrex::Vector<UniformClock> uniform_clock;
+    amrex::Vector<amrex::Vector<UniformClock>> uniform_k_clock;
+    amrex::Vector<int> uniform_klo;
+    amrex::Vector<int> uniform_khi;
 
     bool auto_mode{false};
     amrex::Vector<amrex::Vector<amrex::Real>> pb_Ug; // CPM amplitude scale; independent of refresh winds
@@ -991,12 +1099,14 @@ struct TurbulentPerturbation {
     amrex::Vector<amrex::Vector<amrex::Real>> pb_amp;         // PB perturbation amplitude Ri:[K]
     amrex::Vector<amrex::Vector<amrex::Real>> pb_netZero;     // PB array used for net zero sum calculation
     amrex::Vector<amrex::Vector<int>>         pb_nupdate;     // PB number of refreshes so far
+    amrex::Vector<amrex::Vector<amrex::Vector<int>>> pb_k_nupdate; // CPM K-mode refreshes by PB and k
 
     // Random numbers
     std::uint64_t tpi_seed = 0;                // seed of the hashed random numbers
     static constexpr int hash_comp_cell     = 0; // hash salts of the three uses
     static constexpr int hash_comp_cpm      = 1;
     static constexpr int hash_comp_interval = 2;
+
 
 };
 
