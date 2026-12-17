@@ -98,7 +98,7 @@ public:
         // update. L_v comes from ERF_Constants.H; c_p comes from SolverChoice.
         m_fac_cond = L_v / sc.c_p;
         m_rdOcp    = sc.rdOcp;
-        m_do_cond  = (!sc.uses_shoc_family());
+        m_do_cond  = (!sc.pbl_suppresses_microphysics_condensation(m_level));
         set_anelastic_reference_pressure_mode(sc);
     }
 
@@ -110,13 +110,6 @@ public:
           const amrex::Real& dt_advance,
           std::unique_ptr<amrex::MultiFab>& z_phys_nd,
           std::unique_ptr<amrex::MultiFab>& detJ_cc) override;
-
-    // Import minimum dz at this level
-    void
-    Set_dzmin (const amrex::Real dz_min) override
-    {
-        m_dzmin = dz_min;
-    }
 
     // Copy state into micro vars
     void
@@ -223,9 +216,6 @@ private:
 
     // timestep
     amrex::Real dt;
-
-    // Minimum dz at this level
-    amrex::Real m_dzmin{0.0};   // set by Set_dzmin; the advance asserts it is positive
 
     // number of vertical levels
     int nlev, zlo, zhi;

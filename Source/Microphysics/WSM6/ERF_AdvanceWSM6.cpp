@@ -1,6 +1,7 @@
 #include "ERF_WSM6.H"
 #include "ERF_WSM6_Fortran_Interface.H"
 #include "ERF_MicrophysicsConstants.H"
+#include "ERF_WSMIceNumber.H"
 #include "ERF_Constants.H"
 #include <AMReX_Reduce.H>
 #include <algorithm>
@@ -892,7 +893,7 @@ WSM6::Advance (const Real& dt_advance,
 
 void
 WSM6::AdvanceColumns (const Real& dt_advance,
-                      const SolverChoice&)
+                      const SolverChoice& solverChoice)
 {
     dt = dt_advance;
 
@@ -942,6 +943,17 @@ WSM6::AdvanceColumns (const Real& dt_advance,
         mp_wsm6_init_c(den0, denr, dens, cl, cpv, hail_opt);
         wsm6_inited = true;
     }
+#endif
+
+    // The shared saturation correlation replaces the native Clausius-Clapeyron form
+    // only on request, so the default C++ answer stays bit-for-bit with the Fortran
+    // scheme. Above freezing its ice value follows the water curve, as the native one does.
+    const bool use_shared_sat = solverChoice.override_native_saturation;
+    const SatMethod sat_method = solverChoice.saturation_method;
+#ifdef ERF_USE_WSM6_FORT
+    AMREX_ALWAYS_ASSERT_WITH_MESSAGE(!(use_shared_sat && run_wsm6_fort),
+        "WSM6: erf.override_native_saturation = true requires erf.use_wsm6_cpp_answer = true; "
+        "the Fortran scheme always uses its own saturation pressure");
 #endif
 
     constexpr double g = static_cast<double>(CONST_GRAV);
@@ -1324,13 +1336,17 @@ WSM6::AdvanceColumns (const Real& dt_advance,
                 const Real xbi  =  xai + Real(xls) / (Real(rv)*ttp);
                 ParallelFor(box, [=] AMREX_GPU_DEVICE (int i, int j, int k) {
                     const Real tr = ttp / t_arr(i,j,k);
-                    Real qsw = Real(psat)*std::exp(std::log(tr)*xa)*std::exp(xb*(Real(1.0)-tr));
+                    Real qsw = use_shared_sat
+                        ? Real(100.0)*erf_esatw(t_arr(i,j,k), sat_method)
+                        : Real(psat)*std::exp(std::log(tr)*xa)*std::exp(xb*(Real(1.0)-tr));
                     qsw = amrex::min(qsw, Real(0.99)*p_arr(i,j,k));
                     qsw = Real(ep2)*qsw / (p_arr(i,j,k) - qsw);
                     qsw = amrex::max(qsw, Real(qmin));
                     qsatw_arr(i,j,k) = qsw;
                     rhw_arr(i,j,k)   = amrex::max(qv_arr(i,j,k)/qsw, Real(qmin));
-                    Real qsi = (t_arr(i,j,k) < ttp)
+                    Real qsi = use_shared_sat
+                        ? Real(100.0)*erf_esati_or_esatw(t_arr(i,j,k), sat_method)
+                        : (t_arr(i,j,k) < ttp)
                         ? Real(psat)*std::exp(std::log(tr)*xai)*std::exp(xbi*(Real(1.0)-tr))
                         : Real(psat)*std::exp(std::log(tr)*xa )*std::exp(xb *(Real(1.0)-tr));
                     qsi = amrex::min(qsi, Real(0.99)*p_arr(i,j,k));
@@ -1370,10 +1386,7 @@ WSM6::AdvanceColumns (const Real& dt_advance,
             //   process: Ice crystal number concentration
             //   compare_vars: xni, qi, den
             ParallelFor(box, [=] AMREX_GPU_DEVICE (int i, int j, int k) {
-                const Real tmp = den_arr(i,j,k)*amrex::max(qi_arr(i,j,k), Real(qmin));
-                xni_arr(i,j,k) = amrex::min(
-                    amrex::max(Real(5.38e7)*std::sqrt(std::sqrt(tmp*tmp*tmp)), Real(1.e3)),
-                    Real(1.e6));
+                xni_arr(i,j,k) = wsm_ice_number(qi_arr(i,j,k), den_arr(i,j,k), Real(qmin));
             });
 
             // G4: pack qrs_tmp, first slope_wsm6 [lines 610-618]
@@ -1669,13 +1682,7 @@ WSM6::AdvanceColumns (const Real& dt_advance,
                 if (qi_arr(i,j,k) <= Real(0.0)) {
                     work1c_arr(i,j,k) = Real(0.0);
                 } else {
-                    const Real tmp = den_arr(i,j,k) *
-                        amrex::max(qi_arr(i,j,k), Real(qmin));
-                    const Real xni = amrex::min(
-                        amrex::max(Real(5.38e7) *
-                                   std::sqrt(std::sqrt(tmp*tmp*tmp)),
-                                   Real(1.0e3)),
-                        Real(1.0e6));
+                    const Real xni = wsm_ice_number(qi_arr(i,j,k), den_arr(i,j,k), Real(qmin));
                     const Real xmi = den_arr(i,j,k) * qi_arr(i,j,k) / xni;
                     const Real diameter = amrex::max(
                         amrex::min(Real(dicon) * std::sqrt(xmi), Real(dimax)),
@@ -1945,12 +1952,7 @@ WSM6::AdvanceColumns (const Real& dt_advance,
                 const Real satdt = supsat / dtcld;
                 int ifsat = 0;
 
-                const Real tmp = den_arr(i,j,k)
-                               * amrex::max(qi_arr(i,j,k), Real(qmin));
-                const Real temp = std::sqrt(std::sqrt(tmp * tmp * tmp));
-                xni_arr(i,j,k) = amrex::min(
-                    amrex::max(Real(5.38e7) * temp, Real(1.0e3)),
-                    Real(1.0e6));
+                xni_arr(i,j,k) = wsm_ice_number(qi_arr(i,j,k), den_arr(i,j,k), Real(qmin));
 
                 const Real xni = xni_arr(i,j,k);
                 const Real eacrs = std::exp(Real(0.07) * (-supcol));
@@ -2569,7 +2571,9 @@ WSM6::AdvanceColumns (const Real& dt_advance,
                 const Real xb    = xa + Real(xlv0) / (Real(rv) * ttp);
 
                 Real tr = ttp / t_arr(i,j,k);
-                Real qsw = Real(psat) * std::exp(std::log(tr) * xa)
+                Real qsw = use_shared_sat
+                         ? Real(100.0) * erf_esatw(t_arr(i,j,k), sat_method)
+                         : Real(psat) * std::exp(std::log(tr) * xa)
                                      * std::exp(xb * (Real(1.0) - tr));
                 qsw = amrex::min(qsw, Real(0.99) * p_arr(i,j,k));
                 qsatw_arr(i,j,k) = Real(ep2) * qsw / (p_arr(i,j,k) - qsw);

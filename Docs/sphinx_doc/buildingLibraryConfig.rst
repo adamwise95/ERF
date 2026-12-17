@@ -36,12 +36,9 @@ ERF integrates external libraries for core functionality and advanced physics:
      - Turbulence and cloud macrophysics (:ref:`SHOC`)
      - Always built
      - ``erf.pbl_type = NATIVE_SHOC``
-   * - **EAMxx SHOC**
-     - Optional EAMxx SHOC turbulence and cloud macrophysics
-     - Optional
-     - ``-DERF_ENABLE_EAMXX_SHOC=ON`` / ``USE_EAMXX_SHOC=TRUE``
    * - **RRTMGP**
-     - Radiation model
+     - Radiation model; its AMReX backend is in every build with NetCDF,
+       and this option adds its Kokkos backend (the RRTMGP library)
      - Optional
      - ``-DERF_ENABLE_RRTMGP=ON`` / ``USE_RRTMGP=TRUE``
    * - **ZFP**
@@ -292,46 +289,29 @@ SHOC (Turbulence)
 ~~~~~~~~~~~~~~~~~
 
 SHOC (Simplified Higher-Order Closure) provides turbulence and cloud
-macrophysics. ERF has two SHOC paths. Native SHOC is always built in tree.
-EAMxx SHOC is optional and uses the E3SM source tree.
+macrophysics. ERF's native SHOC is always built in tree and needs no build
+option or external library. Select it at runtime with
+``erf.pbl_type = NATIVE_SHOC``.
 
 For theory and runtime details, see :ref:`SHOC` in the PBL schemes
 documentation.
-
-Native SHOC
-^^^^^^^^^^^
-
-Native SHOC is always built in tree and selected at runtime with
-``erf.pbl_type = NATIVE_SHOC``.
-
-EAMxx SHOC
-^^^^^^^^^^
-
-EAMxx SHOC needs the E3SM setup scripts.
-
-.. code-block:: bash
-
-   export ERF_DIR=/path/to/ERF
-   source $ERF_DIR/Build/GNU_Ekat/eamxx_clone.sh
-
-Build with ``-DERF_ENABLE_EAMXX_SHOC=ON`` for CMake or ``USE_EAMXX_SHOC=TRUE``
-for GNU Make.
-
-EAMxx SHOC also requires MPI and EKAT, which provides Kokkos support for GPU
-builds.
-
-Select EAMxx SHOC at runtime:
-
-.. code-block:: text
-
-   erf.pbl_type = EAMXX_SHOC
 
 RRTMGP (Radiation)
 ~~~~~~~~~~~~~~~~~~
 
 RRTMGP (Rapid Radiative Transfer Model for GCMs) provides radiation calculations.
+It has two implementations, chosen at run time by ``erf.rrtmgp_backend``, which give
+the same answers bit for bit:
 
-**Prerequisites:**
+* ``amrex``: ERF's AMReX port, which needs neither Kokkos nor the RRTMGP library.
+  It is in every build with NetCDF (``-DERF_ENABLE_NETCDF=ON`` / ``USE_NETCDF=TRUE``),
+  which it uses to read the lookup tables, so ``erf.radiation_model = RRTMGP`` needs
+  no other option.
+* ``kokkos``: the RRTMGP library's Kokkos classes, built with the options below.
+  Not available in single precision, where the library's minor-gas scaling overflows.
+  ``both`` runs the two and reports how far apart they are.
+
+**Prerequisites for the Kokkos backend:**
 
 Requires NetCDF and MPI:
 
@@ -349,7 +329,7 @@ Or with GNU Make:
    make USE_RRTMGP=TRUE USE_NETCDF=TRUE USE_MPI=TRUE
 
 .. note::
-   RRTMGP automatically enables EKAT (provides Kokkos) and requires both NetCDF and MPI.
+   ``USE_RRTMGP`` / ``ERF_ENABLE_RRTMGP`` automatically enables Kokkos and requires both NetCDF and MPI; Kokkos is initialized at run time only when ``erf.rrtmgp_backend`` is ``kokkos`` or ``both``. GNU Make builds the ``Submodules/kokkos`` submodule under ``Submodules/kokkos/build/<config>``, or uses the install that ``ERF_KOKKOS_HOME`` points at (see ``Exec/Make.ERF``).
 
 .. dropdown:: Advanced: ZFP Compression
    :icon: tools

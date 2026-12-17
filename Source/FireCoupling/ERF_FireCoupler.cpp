@@ -11,6 +11,7 @@
 #include <AMReX_VisMF.H>
 #include <AMReX_PlotFileUtil.H>
 #include <AMReX_Utility.H>
+#include <algorithm>
 #include <sstream>
 #include <type_traits>
 #include <utility>
@@ -133,7 +134,7 @@ FireCoupler::set_fire_grid (int lev, const FireGrid& fg,
 }
 
 void
-FireCoupler::advance (Real time, Real dt,
+FireCoupler::advance (double time_d, double dt_d,
                       const MultiFab& S_old,
                       const MultiFab& xvel_old, const MultiFab& yvel_old,
                       const MultiFab& xvel_new, const MultiFab& yvel_new,
@@ -142,6 +143,12 @@ FireCoupler::advance (Real time, Real dt,
                       const Geometry& geom,
                       const SurfacePrecipAccumulationSources& precip_sources)
 {
+    // ERF keeps its time and step in double. The engine gets the time in
+    // double too, as the flood engine does (in single precision a float time
+    // stops resolving a 0.5 s step after about 48 days), and the step in Real
+    const double time = time_d;
+    const Real dt     = static_cast<Real>(dt_d);
+
     // Air temperature and RH at k=0 (an engine may drive a fuel moisture
     // model with them), derived from the pre-dycore state. This is used in both lagged and synchronous
     // modes: the moisture ODE uses time-averaged T, and the change in T from
@@ -182,6 +189,8 @@ FireCoupler::advance (Real time, Real dt,
                               post_dycore ? yvel_new : yvel_old,
                               z_phys_cc, T_atm_k0, RH_atm_k0, precip_accum_k0.get()};
     m_engine->advance(forcing);
+    // time + dt[lev] in double, as ERF::timeStep sets t_new[lev]
+    m_fields_time = time_d + dt_d;
     if (m_params.fire_debug) {
         const Real area = m_engine->burned_area();   // every rank: it may reduce over the fire grid
         if (area >= 0.0_rt) {
@@ -209,7 +218,7 @@ FireCoupler::fill_plot_var (const std::string& name, MultiFab& dst, int dcomp, i
     col.setVal(0.0_rt);
     coarsen_fire_flux_to_atm(col, *fire_field, m_geom_atm, m_fg);
 
-    AMREX_ALWAYS_ASSERT_WITH_MESSAGE(dst.boxArray().size() == col.boxArray().size() &&
+    AMREX_ALWAYS_ASSERT_WITH_MESSAGE(surface_same_columns(dst.boxArray(), col.boxArray()) &&
                                      dst.DistributionMap() == col.DistributionMap(),
                                      "[FIRE] fill_plot_var: the plotfile MultiFab is not on the fire grid's level");
     const int k0 = m_geom_atm.Domain().smallEnd(2);
@@ -263,7 +272,7 @@ FireCoupler::update_flux_buffer (const Geometry& geom_atm)
     }
 
     // A reader may sample these fluxes in the halo columns around every tile;
-    // give them the neighbouring box's value (and the edge column's
+    // give them the neighboring box's value (and the edge column's
     // outside a non-periodic face), so a column sees the same flux whichever box
     // holds it. On a finer level the columns outside the refined region have no
     // fire grid and keep the zero they were allocated with.
@@ -280,7 +289,7 @@ FireCoupler::add_sources (MultiFab& cc_source,
                           bool has_moisture,
                           int step)
 {
-    // Heat and vapour, with the WRF-Fire profile (ERF_FireAtmCoupling.H)
+    // Heat and vapor, with the WRF-Fire profile (ERF_FireAtmCoupling.H)
     if (m_params.injects_flux() && m_Q_atm_prev && m_params.fire_atm_feedback > 0.0_rt) {
         if (m_params.fire_debug) {
             amrex::Print() << "[FIRE DEBUG] Applying fire coupling to atmosphere (coupling_type="
@@ -368,9 +377,20 @@ void
 FireCoupler::read_checkpoint (const std::string& restart_chkfile, int max_level, int step)
 {
     AMREX_ALWAYS_ASSERT_WITH_MESSAGE(m_Q_atm_prev, "[FIRE] FireCoupler: set_fire_grid() before the checkpoint");
+    // Every level the checkpoint holds is searched, not only those of this
+    // run's amr.max_level, so a restart onto fewer levels stops on the
+    // mismatch instead of starting the fire without its state. The number of
+    // levels is found on the I/O rank and broadcast.
+    int chk_finest = -1;
+    if (ParallelDescriptor::IOProcessor()) {
+        while (amrex::FileExists(restart_chkfile + "/Level_" + std::to_string(chk_finest + 1))) { ++chk_finest; }
+    }
+    ParallelDescriptor::Bcast(&chk_finest, 1, ParallelDescriptor::IOProcessorNumber());
+    const int search_level = std::max(max_level, chk_finest);
+
     // The engine first: it may check, naming its own fields, that the
     // checkpoint's fire grid sits on this level and region
-    m_engine->read_checkpoint(restart_chkfile, max_level, step);
+    m_engine->read_checkpoint(restart_chkfile, search_level, step);
 
     // The lagged fluxes, on the level of the fire grid. A checkpoint without them
     // (written with no fire running): the buffers keep their zero, said once.
@@ -378,7 +398,7 @@ FireCoupler::read_checkpoint (const std::string& restart_chkfile, int max_level,
     // into the collective reads below
     int chk_lev = -1;
     if (ParallelDescriptor::IOProcessor()) {
-        for (int l = 0; l <= max_level; ++l) {
+        for (int l = 0; l <= search_level; ++l) {
             if (amrex::FileExists(restart_chkfile + "/Level_" + std::to_string(l) + "/FireQAtmPrev_H")) {
                 chk_lev = l;
                 break;

@@ -50,14 +50,26 @@ void ERFPhysBCFunct_base::impose_lateral_basestate_bcs (const Array4<Real>& dest
 
     int bc_comp = BaseBCVars::rho0_bc_comp;
 
+    // The base state takes Rho's BC type, but a Dirichlet-type density (ext_dir,
+    // ext_dir_upwind, ext_dir_ingested or ext_dir_prim on an inflow face, or a wall's
+    // density value or gradient) means nothing for the hydrostatic column r0/p0/pi0/th0/qv0,
+    // and the passes below have no branch for those types. Extrapolate the column on every
+    // non-periodic lateral face that does not reflect it or extrapolate it to higher order.
+    auto base_bc_type = [] (int t) {
+        return (t == ERFBCType::reflect_even || t == ERFBCType::reflect_odd ||
+                t == ERFBCType::hoextrap     || t == ERFBCType::open        ||
+                t == ERFBCType::int_dir) ? t : int(ERFBCType::foextrap);
+    };
+
     for (int nc = 0; nc < ncomp; nc++)
     {
         for (int dir = 0; dir < AMREX_SPACEDIM; dir++)
         {
-            bcrs[nc].setLo(dir, ( bxlo[dir]<=dlo[dir]
-                                 ? m_domain_bcs_type[bc_comp].lo(dir) : BCType::int_dir ));
-            bcrs[nc].setHi(dir, ( bxhi[dir]>=dhi[dir]
-                                 ? m_domain_bcs_type[bc_comp].hi(dir) : BCType::int_dir ));
+            int lo_t = m_domain_bcs_type[bc_comp].lo(dir);
+            int hi_t = m_domain_bcs_type[bc_comp].hi(dir);
+            if (dir < 2) { lo_t = base_bc_type(lo_t); hi_t = base_bc_type(hi_t); }
+            bcrs[nc].setLo(dir, ( bxlo[dir]<=dlo[dir] ? lo_t : BCType::int_dir ));
+            bcrs[nc].setHi(dir, ( bxhi[dir]>=dhi[dir] ? hi_t : BCType::int_dir ));
         }
     }
 
@@ -260,15 +272,21 @@ void ERFPhysBCFunct_base::impose_lateral_basestate_bcs (const Array4<Real>& dest
     // p_0 is carried across the height offset by the hydrostatic relation, and rho_0 and pi_0
     // follow from the equation of state so that it holds exactly in the ghost cell.
     //
-    // This is done only where the boundary is foextrap or open: the reflecting and hoextrap
-    // conditions above are not copies of a single cell and are left alone.  It reduces to the
-    // identity, bit for bit, wherever the two heights agree -- every constant-dz mesh, and any
-    // terrain that is flat at the boundary -- so it changes nothing there.
+    // This is done where the boundary extrapolates the column -- foextrap, open (and the inflow
+    // and inflow_outflow faces, which take foextrap here) and hoextrap: the base state of the
+    // ghost cell is then the hydrostatic profile at its own height whatever the extrapolation
+    // left there.  The reflecting conditions mirror the mesh as well, and are left alone.  The
+    // conserved state in the same ghost cells is extrapolated as a perturbation from the base
+    // state built here (ERFPhysBCFunct_cons::impose_lateral_cons_pert_extrap, with the faces
+    // chosen by pert_extrap_faces).  It reduces to the identity, bit for bit, wherever the two
+    // heights agree -- every constant-dz mesh, and any terrain that is flat at the boundary --
+    // so it changes nothing there.
     //
     if (m_use_terrain && z_nd && ncomp == BaseState::num_comps)
     {
         auto is_ext_bc = [] (int bc_type) {
-            return (bc_type == ERFBCType::foextrap || bc_type == ERFBCType::open);
+            return (bc_type == ERFBCType::foextrap || bc_type == ERFBCType::open ||
+                    bc_type == ERFBCType::hoextrap);
         };
 
         const bool xlo_ext = !is_periodic_in_x && is_ext_bc(bcrs[0].lo(0));
@@ -306,7 +324,7 @@ void ERFPhysBCFunct_base::impose_lateral_basestate_bcs (const Array4<Real>& dest
 
                 if (!(out_xlo || out_xhi || out_ylo || out_yhi)) { return; }
 
-                // Leave the cell alone unless every boundary it lies outside of is foextrap/open
+                // Leave the cell alone unless every boundary it lies outside of extrapolates
                 if (out_xlo && !xlo_ext) { return; }
                 if (out_xhi && !xhi_ext) { return; }
                 if (out_ylo && !ylo_ext) { return; }

@@ -61,17 +61,14 @@ class WorkflowTests(unittest.TestCase):
     def calls(self, name="ci.yml"):
         return [s for s in self.job(name)["steps"] if contracts.is_cache(s)]
 
-    def fallback(self):
-        return next(s for s in self.job()["steps"] if s.get("uses", "").startswith("actions/cache/restore@"))
-
     def check(self):
         return contracts.check_workflows(self.workflows, self.defaults)
 
     def test_repository_contracts(self):
         counts, tags = self.check()
-        # Inventory assertions, not limits imposed by the checker.
-        self.assertEqual(counts, {"push": 21, "pull_request": 9, "workflow_dispatch": 21})
-        self.assertEqual(len(tags), 23)
+        # Inventory includes job-level skips, including GNU Make on pull requests.
+        self.assertEqual(counts, {"push": 22, "pull_request": 10, "workflow_dispatch": 22})
+        self.assertEqual(len(tags), 24)
         self.assertIn("ubuntu-22.04-x64-gcc-mpich-double-particles-off", tags)
         for arch in ("x64", "arm64"):
             self.assertIn(f"macos-latest-{arch}-appleclang-openmpi-double-particles-on", tags)
@@ -153,8 +150,8 @@ class WorkflowTests(unittest.TestCase):
             self.check()
         duplicate["jobs"]["Build-And-Test"]["env"]["CCACHE_TRUNK_KEY"] += "-new"
         counts, tags = self.check()
-        self.assertEqual(counts["push"], 23)
-        self.assertEqual(len(tags), 25)
+        self.assertEqual(counts["push"], 24)
+        self.assertEqual(len(tags), 26)
 
     def test_restore_save_settings_match(self):
         for field, value in (("key", "different"), ("path", "~/different"), ("transport", "oras")):
@@ -250,24 +247,13 @@ class WorkflowTests(unittest.TestCase):
         with self.assertRaisesRegex(ValueError, "missing required cache job: windows.yml"):
             self.check()
 
-    def test_legacy_fallback_contract(self):
-        for field, value, error in (("if", "steps.wrong.outputs.hit != 'true'", "hit output"),
-                                    ("uses", "actions/cache@v6", "read-only"),
-                                    ("uses", "actions/cache/save@v6", "read-only")):
-            with self.subTest(field=field, value=value):
+    def test_actions_cache_forbidden(self):
+        for uses in ("actions/cache@v6", "actions/cache/restore@v6", "actions/cache/save@v6"):
+            with self.subTest(uses=uses):
                 self.setUp()
-                self.fallback()[field] = value
-                with self.assertRaisesRegex(ValueError, error):
+                self.job()["steps"].append({"uses": uses})
+                with self.assertRaisesRegex(ValueError, "use GHCR cache"):
                     self.check()
-        self.setUp()
-        self.fallback()["with"]["path"] = "~/other"
-        with self.assertRaisesRegex(ValueError, "legacy fallback path"):
-            self.check()
-
-    def test_fallback_tracks_actual_restore_id(self):
-        self.calls()[0]["id"] = "renamed-cache"
-        self.fallback()["if"] = "steps.renamed-cache.outputs.hit != 'true'"
-        self.check()
 
     def test_native_architecture_must_be_in_key(self):
         setup = next(s for s in self.job("macos.yml")["steps"] if "TRUNK_KEY" in s.get("env", {}))

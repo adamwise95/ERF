@@ -26,7 +26,7 @@ namespace Species
     );
 }
 
-/*! Functions for computing saturation pressure and vapour fraction */
+/*! Functions for computing saturation pressure and vapor fraction */
 namespace saturation_funcs
 {
     /*! \brief Null function for saturation pressure */
@@ -39,18 +39,18 @@ namespace saturation_funcs
     AMREX_GPU_HOST
     void compute_saturation_pressure_ice  (  amrex::MultiFab&, const amrex::MultiFab& );
 
-    /*! \brief Null function for saturation vapour fraction */
+    /*! \brief Null function for saturation vapor fraction */
     AMREX_GPU_HOST
     void compute_saturation_vapfrac_null ( amrex::MultiFab&,
                                            const amrex::MultiFab&,
                                            const amrex::MultiFab& );
 
-    /*! \brief Compute saturation vapour fraction for moist air */
+    /*! \brief Compute saturation vapor fraction for moist air */
     AMREX_GPU_HOST
     void compute_saturation_vapfrac_H2O  ( amrex::MultiFab&,
                                            const amrex::MultiFab&,
                                            const amrex::MultiFab& );
-    /*! \brief Compute saturation vapour fraction for icy air */
+    /*! \brief Compute saturation vapor fraction for icy air */
     AMREX_GPU_HOST
     void compute_saturation_vapfrac_ice  ( amrex::MultiFab&,
                                            const amrex::MultiFab&,
@@ -77,10 +77,10 @@ struct MaterialPropertiesCore { // For GPU
     amrex::Real m_mol_weight = std::numeric_limits<amrex::Real>::max(); /*!< molecular weight (condensate) */
     amrex::Real m_lat_vap = std::numeric_limits<amrex::Real>::max(); /*!< latent heat of vaporization */
     amrex::Real m_lat_fus = std::numeric_limits<amrex::Real>::max(); /*!< latent heat of fusion */
-    amrex::Real m_Rv = std::numeric_limits<amrex::Real>::max(); /*!< gas constant for vapour of this material */
+    amrex::Real m_Rv = std::numeric_limits<amrex::Real>::max(); /*!< gas constant for vapor of this material */
     amrex::Real m_Tc = std::numeric_limits<amrex::Real>::max(); /*!< critical temperature for surface tension */
     amrex::Real m_Tb = std::numeric_limits<amrex::Real>::max(); /*!< boiling temperature */
-    amrex::Real m_Nav_by_molweight = std::numeric_limits<amrex::Real>::max(); /*!< Avogadro number by vapour mol. weight */
+    amrex::Real m_Nav_by_molweight = std::numeric_limits<amrex::Real>::max(); /*!< Avogadro number by vapor mol. weight */
     /*! vector of molar heat capacity polynomial coeffs */
     amrex::Real m_mol_Cp_coeffs[7] = {  std::numeric_limits<amrex::Real>::max(),
                                         std::numeric_limits<amrex::Real>::max(),
@@ -129,7 +129,7 @@ struct MaterialPropertiesCore { // For GPU
         return retval;
     }
 
-    /*! \brief Return the vapour pressure coefficient */
+    /*! \brief Return the vapor pressure coefficient */
     AMREX_GPU_HOST_DEVICE AMREX_FORCE_INLINE
     amrex::Real coeffVPSolute () const
     {
@@ -154,16 +154,17 @@ struct MaterialPropertiesCore { // For GPU
             auto sigma = amrex::Real(1.18e-8) * std::cbrt(mol_weight_v/m_density);
             auto sigma_v_air = myhalf * (sigma + s_sigma_air);
 
-            auto eps_v = amrex::Real(1.15) * m_Tb * s_kb;
-            auto eps_v_air = std::sqrt( eps_v * s_eps_air_k * s_kb);
-            auto T_star = a_T / (eps_v_air/s_kb);
+            auto eps_v_air_over_kb = std::sqrt(amrex::Real(1.15) * m_Tb * s_eps_air_k);
+            auto T_star = a_T / eps_v_air_over_kb;
 
             auto omegaD =    amrex::Real(1.06036) / std::pow(T_star, amrex::Real(0.1561))
                           +  amrex::Real(0.193)   / std::exp(amrex::Real(0.47635)*T_star)
                           +  amrex::Real(1.03587) / std::exp(amrex::Real(1.52996)*T_star)
                           +  amrex::Real(1.76474) / std::exp(amrex::Real(3.89411)*T_star);
 
-            auto term1 = 3 * std::sqrt( s_kb*a_T * s_kb*a_T * s_kb*a_T);
+            // Avoid cubing an O(1e-21) energy, which underflows in SINGLE.
+            auto thermal_energy = s_kb * a_T;
+            auto term1 = 3 * thermal_energy * std::sqrt(thermal_energy);
             auto term2 = amrex::Real(8.0) * std::sqrt(2*PI) * a_P * sigma_v_air*sigma_v_air * omegaD;
             auto term3 = std::sqrt( m_Nav_by_molweight + s_N_av/s_mol_weight_air );
 
@@ -182,7 +183,7 @@ struct MaterialProperties : public MaterialPropertiesCore {
     /*! pointer to function to compute saturation pressure */
     decltype(saturation_funcs::compute_saturation_pressure_null)* m_saturation_pressure_func = nullptr;
 
-    /*! pointer to function to compute vapour fraction */
+    /*! pointer to function to compute vapor fraction */
     decltype(saturation_funcs::compute_saturation_vapfrac_null)* m_saturation_vapfrac_func = nullptr;
 
     /*! \brief Constructor */
@@ -247,7 +248,7 @@ struct MaterialProperties : public MaterialPropertiesCore {
         m_saturation_pressure_func(a_e, a_T);
     }
 
-    /*! \brief Compute saturation vapour fraction */
+    /*! \brief Compute saturation vapor fraction */
     AMREX_GPU_HOST AMREX_FORCE_INLINE
     void computeSaturationVapFrac  ( amrex::MultiFab&         a_S,
                                      const amrex::MultiFab&   a_T,

@@ -1,4 +1,4 @@
-"""Key-level checks: duplicates, retired names, and misspelt keys."""
+"""Key-level checks: duplicates, retired names, and misspelled keys."""
 
 import difflib
 import os
@@ -11,18 +11,35 @@ from ..findings import Severity
 # Inputs that SolverChoice refuses (Docs: "Deprecated and Removed Inputs")
 RETIRED_KEYS = {
     "erf.use_terrain": "set erf.terrain_type instead",
+    "erf.shoc.apply_tms": "it was an option of the EAMxx SHOC, which has been removed; native SHOC does not use it",
+    "erf.shoc.check_flux_state": "it was an option of the EAMxx SHOC, which has been removed; native SHOC does not use it",
     "erf.use_moist_background": "set erf.init_type = MoistBaseState instead",
     "erf.moisture_type": "renamed: set erf.moisture_model instead",
-    "erf.no_substepping": "set erf.substepping_type = None instead",
-    "erf.use_wrf_height_grid": "renamed: set erf.wrfinput_zlevels_from_file instead",
+    "erf.no_substepping": "set erf.timestepping_type = RK3_NoSubstepping instead",
+    "erf.use_wrf_height_grid": "renamed: set erf.terrain_reconstruction = average instead",
     "erf.pbl_mynn_diffuse_moistvars": "removed",
+    # Source-retired, found by build_erf_schema.py (ERF_DampingStruct.H, ERF_IBSEBParams.H)
+    "erf.rayleigh_damp_substep": "deprecated: set erf.rayleigh_damping_type instead",
+    "erf.ibseb.utc_offset_hours": "not an input: the sun follows time_zero_utc_s (UTC) and longitude_deg; remove it",
+    "erf.zsurface": "removed (#4446): a stretched grid starts at geometry.prob_lo[2]; set the bottom there",
+}
+# Inputs that SolverChoice still accepts but warns about
+DEPRECATED_KEYS = {
+    "erf.anelastic": "set erf.compressibility_type = FullyCompressible, Anelastic or PseudoIncompressible instead",
+    "erf.substepping_type": "set erf.timestepping_type = RK3_ImplicitSubstep or RK3_NoSubstepping instead",
+    "erf.anelastic_type": "set erf.timestepping_type = RK2 or MidPoint instead",
+    "erf.io_hurricane_eye_tracker": "use erf.hurricane_tracker.output instead",
+    "erf.hurricane_eye_latitude": "use erf.hurricane_tracker.eye_latitude instead",
+    "erf.hurricane_eye_longitude": "use erf.hurricane_tracker.eye_longitude instead",
+    "erf.avg_grid_faces_to_nodes": "set erf.terrain_reconstruction = average, exact or lim4 instead",
 }
 RETIRED_VALUES = {
     "erf.init_type": {"real": "WRFInput", "ideal": "WRFInput"},
+    "erf.pbl_type": {"eamxx_shoc": "NATIVE_SHOC"},
 }
 RENAMED_VALUES = {
     "erf.terrain_type": {"static": "StaticFittedMesh", "moving": "MovingFittedMesh"},
-    "erf.pbl_type": {"shoc": "EAMXX_SHOC"},
+    "erf.pbl_type": {"shoc": "NATIVE_SHOC"},
 }
 
 # Prefixes whose keys are defined per problem or per sub-model, not in the
@@ -34,7 +51,8 @@ FREE_PREFIXES = ("prob.", "amrex.", "fabarray.", "DistributionMapping.",
                  "erf.urban", "erf.canopy", "tiny_profiler.", "vismf.",
                  "erf.wps", "erf.cloud_chamber", "erf.seb", "erf.sdm",
                  "erf.inflow_log_law.", "erf.sampler", "erf.line_", "erf.plane_",
-                 "erf.station_", "erf.moving_bodies", "erf.hindcast", "erf.openfast")
+                 "erf.station_", "erf.moving_bodies", "erf.hindcast", "erf.custom_binary",
+                 "erf.openfast")
 
 
 def _find_docs() -> Optional[str]:
@@ -48,6 +66,7 @@ def _find_docs() -> Optional[str]:
 
 
 _DOC_KEY_RE = re.compile(r"\*\*([A-Za-z0-9_.<>]+)\*\*")
+_RST_COMMENT_RE = re.compile(r"\.\.(?:\s*$|\s+(?![_\[|])(?!\S+::))")
 _DOC_CODE_RE = re.compile(r"``((?:erf|amr|geometry|xlo|xhi|ylo|yhi|zlo|zhi)\.[A-Za-z0-9_.]+)``")
 
 
@@ -89,7 +108,7 @@ def _source_key_names(path):
 
 
 def documented_keys(docs_path: Optional[str] = None) -> Set[str]:
-    """Every key named in bold or as inline code in Inputs.rst."""
+    """Every key named in bold or as inline code in Inputs.rst or another page of the docs."""
     path = docs_path or _find_docs()
     if ("doc", path) in _CACHE:
         return _CACHE[("doc", path)]
@@ -98,8 +117,15 @@ def documented_keys(docs_path: Optional[str] = None) -> Set[str]:
     return keys
 
 
+_DOC_PAIR_RE = re.compile(r"\*\*([A-Za-z0-9_.]+\.[A-Za-z0-9_]+)_lo/hi\*\*")
+# keys under a prefix named in the deck: erf.<station>.* and erf.obs_nudging.<station>.*
+_STATION_LEAVES = {"field", "x", "y", "lat", "long", "lon", "height_agl", "height_abs"}
+_OBS_LEAVES = {"file", "x", "y", "lat", "long"}
+
+
 def _documented_keys(path):
-    """Keys named in Inputs.rst and every other .rst page beside it."""
+    """Keys named in Inputs.rst and every other .rst page beside it or below it, such as the
+    application pages that list their own inputs (buildings/, for one)."""
     keys: Set[str] = set()
     if not path or not os.path.exists(path):
         return keys
@@ -109,14 +135,43 @@ def _documented_keys(path):
         pages.extend(os.path.join(dirpath, f) for f in files if f.endswith(".rst"))
     for page in pages:
         with open(page, errors="replace") as fh:
+            in_comment = False
             for line in fh:
+                # An RST comment (".. text" that is not a directive, target, footnote or
+                # substitution) runs through its indented and blank lines; keys in it, such
+                # as a table row commented out with a deactivated feature, are not documented.
+                if in_comment and (not line.strip() or line[0] in " \t"):
+                    continue
+                in_comment = bool(_RST_COMMENT_RE.match(line))
+                if in_comment:
+                    continue
                 for m in _DOC_KEY_RE.finditer(line):
                     k = m.group(1)
                     if "." in k:
                         keys.add(k)
                 for m in _DOC_CODE_RE.finditer(line):
                     keys.add(m.group(1))
+                # a table row may name a pair as **erf.sample_line_lo/hi**
+                for m in _DOC_PAIR_RE.finditer(line):
+                    keys.add(m.group(1) + "_lo")
+                    keys.add(m.group(1) + "_hi")
     return keys
+
+
+@register
+class GluedComment(Checker):
+    """A '#' inside a word of a value: ParmParse keeps it, and the text after it, in the value."""
+
+    name = "keys.glued_comment"
+
+    def run(self) -> None:
+        for key in sorted(self.deck.glued_keys):
+            words = self.deck.raw(key) or []
+            glued = [w for w in words if "#" in w]
+            if glued:
+                self.warn(key, "the value holds %r: ParmParse starts a comment only after a blank, so the '#' "
+                               "and the words after it are read as part of the value" % glued[0],
+                          "Put a blank before the '#'.")
 
 
 @register
@@ -172,6 +227,26 @@ class RetiredKeys(Checker):
             if self.deck.has(key):
                 self.error(key, "this input was removed from ERF; the run stops at start-up",
                            what + ".")
+        for key, what in DEPRECATED_KEYS.items():
+            if self.deck.has(key):
+                self.warn(key, "this input is deprecated; ERF still reads it", what + ".")
+        if self.deck.has("erf.anelastic") and self.deck.has("erf.compressibility_type"):
+            self.error("erf.anelastic", "both erf.anelastic and erf.compressibility_type are set; "
+                       "the run stops at start-up", "Remove erf.anelastic.")
+        for old in ("erf.substepping_type", "erf.anelastic_type"):
+            if self.deck.has(old) and self.deck.has("erf.timestepping_type"):
+                self.error(old, "both %s and erf.timestepping_type are set; the run stops at start-up" % old,
+                           "Remove %s." % old)
+        # RK3_* are the FullyCompressible integrators and RK2 / MidPoint the others
+        if self.deck.has("erf.timestepping_type"):
+            for lev, (ct, ts) in enumerate(zip(self.ctx.compressibility_type, self.ctx.timestepping)):
+                if (ct == "fullycompressible") != ts.startswith("rk3_"):
+                    self.error("erf.timestepping_type",
+                               "%s at level %d does not fit erf.compressibility_type = %s; the run stops at start-up"
+                               % (ts, lev, ct),
+                               "Use RK3_ImplicitSubstep or RK3_NoSubstepping at FullyCompressible levels, "
+                               "RK2 or MidPoint at the others.")
+                    break
         for key, table in RETIRED_VALUES.items():
             v = self.str_(key)
             if v and v.lower() in table:
@@ -188,7 +263,7 @@ class RetiredKeys(Checker):
 class UnknownKeys(Checker):
     """Keys with an erf./amr./geometry./<face>. prefix that the docs do not list.
 
-    ParmParse never complains about a key nobody reads, so a misspelt key is
+    ParmParse never complains about a key nobody reads, so a misspelled key is
     silently ignored and the default is used instead.
     """
 
@@ -198,7 +273,7 @@ class UnknownKeys(Checker):
     def run(self) -> None:
         known = documented_keys(self.docs_path)
         if not known:
-            self.info("docs", "Docs/sphinx_doc/Inputs.rst not found; misspelt keys are not checked",
+            self.info("docs", "Docs/sphinx_doc/Inputs.rst not found; misspelled keys are not checked",
                       "Run from the ERF repository or pass --docs <path to Inputs.rst>.")
             return
         known_l = {k.lower(): k for k in known}
@@ -209,6 +284,8 @@ class UnknownKeys(Checker):
                 "Run ERF from the deck's directory, or give the path relative to the run directory."))
         indicators = [s.lower() for s in self.deck.get_strs("erf.refinement_indicators")]
         faces = ("xlo", "xhi", "ylo", "yhi", "zlo", "zhi")
+        stations = [s.lower() for s in self.deck.get_strs("erf.station_names")]
+        obs_stations = [s.lower() for s in self.deck.get_strs("erf.obs_nudging.stations")]
         for key in self.deck.keys():
             kl = key.lower()
             if key in known:
@@ -234,12 +311,25 @@ class UnknownKeys(Checker):
                 probe = "erf.<indicator>." + ".".join(parts[2:])
                 if probe in known_l:
                     continue
+                # a condition of the indicator: erf.<indicator>.<condition>.<key>
+                conds = [s.lower() for s in self.deck.get_strs("erf.%s.conditions" % key.split(".")[1])]
+                if len(parts) == 4 and parts[2] in conds and "erf.<indicator>." + parts[3] in known_l:
+                    continue
+            if parts[0] == "erf" and len(parts) == 3 and parts[1] in stations and parts[2] in _STATION_LEAVES:
+                continue
+            if parts[:2] == ["erf", "obs_nudging"] and len(parts) == 4 and parts[2] in obs_stations \
+                    and parts[3] in _OBS_LEAVES:
+                continue
             if parts[0] not in ("erf", "amr", "geometry") and parts[0] not in faces:
                 continue
             # per-level suffixes and numbered keys such as plot_int_1 are documented
             # with the number; try the generic pattern before giving up
             stem = re.sub(r"_\d+$", "", kl)
             if stem in known_l:
+                continue
+            # one initial file per level, documented as erf.nc_init_file_0 "and so on";
+            # the init checker warns when the level is above amr.max_level
+            if re.fullmatch(r"erf\.nc_init_file_(0|[1-9]\d*)", key):
                 continue
             # a documented key under another prefix or with a letter wrong comes first,
             # so that amr.fixed_dt is reported as erf.fixed_dt and not excused by the
@@ -252,8 +342,10 @@ class UnknownKeys(Checker):
             last = parts[-1]
             # the code reads it but the docs do not list it: a documentation gap, not a typo
             if last in read_names or ".".join(parts[1:]) in read_names:
-                self.info(key, "read by the code (Source/) but not listed in Docs/sphinx_doc/Inputs.rst",
+                self.info(key, "read by the code (Source/) but not listed in the documentation "
+                          "(Docs/sphinx_doc/Inputs.rst or an application page under Docs/sphinx_doc)",
                           "Worth a documentation row.")
             else:
-                self.advise(key, "not listed in Docs/sphinx_doc/Inputs.rst",
+                self.advise(key, "not listed in the documentation (Docs/sphinx_doc/Inputs.rst or an "
+                            "application page under Docs/sphinx_doc)",
                             "Check the spelling, or that the key belongs to a model built into this executable.")

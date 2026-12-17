@@ -1,7 +1,8 @@
 #include "ERF_ShocPDF.H"
 
 #include "ERF_Constants.H"
-#include "ERF_MicrophysicsUtils.H"
+#include "ERF_SaturationUtils.H"
+#include "ERF_DataStruct.H"
 
 #include <AMReX_BLProfiler.H>
 
@@ -11,8 +12,7 @@
 
 using namespace amrex;
 
-namespace
-{
+namespace erf_detail_ShocPDF {
     AMREX_GPU_HOST_DEVICE AMREX_FORCE_INLINE Real shoc_thl_tol () noexcept { return 1.0e-2_rt; }
     AMREX_GPU_HOST_DEVICE AMREX_FORCE_INLINE Real shoc_rt_tol () noexcept { return 1.0e-4_rt; }
     AMREX_GPU_HOST_DEVICE AMREX_FORCE_INLINE Real shoc_w_tol_sqd () noexcept { return 4.0e-4_rt; }
@@ -221,10 +221,10 @@ namespace
     }
 
     AMREX_GPU_HOST_DEVICE AMREX_FORCE_INLINE
-    void compute_qs_beta (Real temp, Real pval, Real& qs, Real& beta)
+    void compute_qs_beta (Real temp, Real pval, Real& qs, Real& beta, SatMethod sat_method)
     {
         qs = 0.0_rt;
-        erf_qsatw(temp, 0.01_rt * pval, qs);
+        erf_qsatw(temp, 0.01_rt * pval, qs, sat_method);
         qs = amrex::max(0.0_rt, qs);
         beta = (R_d / R_v) * (L_v / (R_d * temp)) * (L_v / (Cp_d * temp));
     }
@@ -276,6 +276,7 @@ namespace
                      - (1.0_rt / epsterm) * shoc_base_temp()) * wqls;
     }
 }
+using namespace erf_detail_ShocPDF;
 
 void
 ShocPDF::diagnose_pdf (ShocColumnData& col,
@@ -327,6 +328,7 @@ ShocPDF::diagnose_pdf (ShocColumnData& col,
 
     {
         BL_PROFILE("SHOC::advance::pdf::main_kernel");
+        const SatMethod sat_method = SolverChoice::saturation_method;
         ParallelFor(cell_box, [=] AMREX_GPU_DEVICE (int ic, int k, int) noexcept
         {
             const Real thl_first = thetal(ic,k,0);
@@ -363,8 +365,8 @@ ShocPDF::diagnose_pdf (ShocColumnData& col,
             Real Tl1_1 = amrex::max(shoc_tl_min(), compute_temperature(thl1_1, p_mid(ic,k,0)));
             Real Tl1_2 = amrex::max(shoc_tl_min(), compute_temperature(thl1_2, p_mid(ic,k,0)));
             Real qs1 = 0.0_rt, beta1 = 0.0_rt, qs2 = 0.0_rt, beta2 = 0.0_rt;
-            compute_qs_beta(Tl1_1, p_mid(ic,k,0), qs1, beta1);
-            compute_qs_beta(Tl1_2, p_mid(ic,k,0), qs2, beta2);
+            compute_qs_beta(Tl1_1, p_mid(ic,k,0), qs1, beta1, sat_method);
+            compute_qs_beta(Tl1_2, p_mid(ic,k,0), qs2, beta2, sat_method);
 
             Real s1 = 0.0_rt, std_s1 = 0.0_rt, qn1 = 0.0_rt, c1 = 0.0_rt;
             Real s2 = 0.0_rt, std_s2 = 0.0_rt, qn2 = 0.0_rt, c2 = 0.0_rt;

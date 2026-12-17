@@ -216,6 +216,13 @@ public:
                 varIdx, m_lsm_model[source_lev]->Lsm_Unmapped_Ptr(varIdx));
         }
 
+        const int nsurface = m_lsm_model[lev]->Lsm_Surface_State_Size();
+        AMREX_ALWAYS_ASSERT(nsurface == m_lsm_model[source_lev]->Lsm_Surface_State_Size());
+        for (int varIdx(0); varIdx<nsurface; ++varIdx) {
+            m_lsm_model[lev]->Lsm_Set_Source_Surface_State_Ptr(
+                varIdx, m_lsm_model[source_lev]->Lsm_Surface_State_Ptr(varIdx));
+        }
+
         m_lsm_model[lev]->Lsm_Set_Source_Has_Atmos_State(
             m_lsm_model[source_lev]->Lsm_Has_Atmos_State());
     }
@@ -331,6 +338,38 @@ public:
     Read_Lsm_Restart (const int& lev, const std::string& dir) { m_lsm_model[lev]->Read_Lsm_Restart(dir); }
 
     void
+    Read_Lsm_Restart (const int& lev, const std::string& dir, const amrex::Vector<int>& nest_file_slots)
+    {
+        m_lsm_model[lev]->Read_Lsm_Restart(dir, nest_file_slots);
+    }
+
+    std::vector<erf_wrf_nest::NoahmpRestartEntry>
+    Get_Lsm_Restart_Entries (const int& lev) const
+    {
+        if (lev < 0 || lev >= static_cast<int>(m_lsm_model.size()) || !m_lsm_model[lev]) {
+            return {};
+        }
+        return m_lsm_model[lev]->Get_Lsm_Restart_Entries();
+    }
+
+    void
+    Set_WRF_Nest_Hierarchy (const erf_wrf_nest::WRFNestHierarchy* hierarchy)
+    {
+        for (auto& model : m_lsm_model) {
+            if (model) { model->Set_WRF_Nest_Hierarchy(hierarchy); }
+        }
+    }
+
+    // ERF::nc_init_file_start: when each nest init file starts, relative to level 0
+    void
+    Set_Nest_Start_Times (const amrex::Vector<amrex::Vector<double>>* nest_start_times)
+    {
+        for (auto& model : m_lsm_model) {
+            if (model) { model->Set_Nest_Start_Times(nest_start_times); }
+        }
+    }
+
+    void
     Plot_Lsm_Data (const PlotFileType plotfile_type,
                    double time,
                    const amrex::Vector<int> &level_steps,
@@ -422,6 +461,11 @@ public:
         m_lsm_model[lev]->set_terrain_inputs(sst_in[lev], lmask_in[lev]);
     }
 
+    void set_LSM_latitude_input (const int& lev, const amrex::MultiFab* latitude_in)
+    {
+        m_lsm_model[lev]->set_latitude_input(latitude_in);
+    }
+
     template<class SurfModelType>
     SurfModelType* get_model_lev (const int &lev) {
         return static_cast<SurfModelType*>(m_lsm_model[lev].get());
@@ -449,8 +493,9 @@ private:
         if (plotfile_type != PlotFileType::Netcdf || m_warned_nc_lsm_plot) { return; }
         m_warned_nc_lsm_plot = true;
         amrex::Print() << "NOTE: erf.plotfile_type = netcdf, but NetCDF output is not implemented "
-                          "for the land-surface fields; writing " << plot_file_lsm
-                       << "* in the AMReX plotfile format instead." << std::endl;
+                          "for the 3D land-surface plotfiles; writing " << plot_file_lsm
+                       << "<step> in the AMReX plotfile format instead (the SLM fields are "
+                          "written to " << plot_file_lsm << "lev<L>.nc)." << std::endl;
     }
 #endif
 

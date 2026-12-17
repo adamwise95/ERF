@@ -26,16 +26,24 @@ auto acoustic_substepping_fun = [&,one_d=one,zero_d=zero](int fast_step, int n_s
         // beta_s = -one : fully explicit
         // beta_s =  one : fully implicit
         // With erf.use_variable_beta_s, beta_s instead varies on the w-faces with the terrain
-        //    slope (see make_fast_coeffs); the substeps take it from fast_coeffs either way
+        //    slope and the vertical acoustic Courant number (see make_fast_coeffs); the substeps
+        //    take it from fast_coeffs either way
         Real beta_s;
         bool l_variable_beta_s;
-        if (solverChoice.substepping_type[level] == SubsteppingType::Implicit) {
+        if (solverChoice.timestepping_type[level] == TimesteppingType::RK3_ImplicitSubstep) {
             beta_s = solverChoice.beta_s;
             l_variable_beta_s = solverChoice.use_variable_beta_s;
         } else { // Fully explicit
             beta_s = -one_d;
             l_variable_beta_s = false;
         }
+
+        // On a moving fitted mesh the w equation is divided by the face volume at the end of the
+        // sub-step, so the face metric of the vertical pressure gradient and the volume dividing the
+        // vertical flux divergence in the implicit solve are both those of the new mesh.  The lateral
+        // pressure gradients take their metrics from the mesh at the start of the sub-step, and the
+        // change of the metric terms since the stage time acts on the complete stage pressure
+        const bool l_moving_mesh = (solverChoice.terrain_type == TerrainType::MovingFittedMesh);
 
         const GpuArray<Real, AMREX_SPACEDIM> dxInv = fine_geom.InvCellSizeArray();
 
@@ -115,7 +123,7 @@ auto acoustic_substepping_fun = [&,one_d=one,zero_d=zero](int fast_step, int n_s
             base_to_use = MultiFab(base_state[level], make_alias, 0, BaseState::num_comps);
         }
 
-        make_mom_sources(old_substep_time, dtau, Svec_to_use,
+        make_mom_sources(level, old_substep_time, dtau, Svec_to_use,
                          z_phys_nd[level].get(), z_phys_cc[level].get(), stretched_dz_h[level],
                          xvel_new, yvel_new, zvel_new,
                          xmom_src, ymom_src, zmom_src,
@@ -127,9 +135,9 @@ auto acoustic_substepping_fun = [&,one_d=one,zero_d=zero](int fast_step, int n_s
                          (solverChoice.have_geo_wind_profile) ? d_v_geos[level].data() : nullptr,
                          dptr_wbar_sub, d_rayleigh_ptrs_at_lev,
                          d_sinesq_at_lev, d_sinesq_stag_at_lev, d_sponge_ptrs_at_lev,
-                         (solverChoice.hindcast_lateral_forcing? &forecast_state_interp[level] : nullptr),
+                         (solverChoice.custom_binary_lateral_forcing? &forecast_state_interp[level] : nullptr),
                          sounding_at_level(level), lsf_at_level(level), lsf_data[level],
-                         get_eb(level), false);
+                         get_eb(level), false, if_level_creation_time[level]);
 
         // Moving terrain
         std::unique_ptr<MultiFab> z_t_pert;
@@ -145,12 +153,13 @@ auto acoustic_substepping_fun = [&,one_d=one,zero_d=zero](int fast_step, int n_s
         {
             make_fast_coeffs(level, fast_coeffs, S_stage, S_prim, pi_stage, fine_geom,
                              l_use_moisture, SolverChoice::mesh_type, solverChoice.gravity, solverChoice.c_p,
-                             detJ_cc[level], dtau, beta_s, z_phys_nd[level].get(),
-                             l_variable_beta_s, solverChoice.beta_s_min, solverChoice.beta_s_max,
-                             phys_bc_type);
+                             (l_moving_mesh ? detJ_cc_new[level] : detJ_cc[level]), dtau, beta_s,
+                             z_phys_cc[level].get(), z_phys_nd[level].get(),
+                             !l_moving_mesh && solverChoice.zcc_vertical_metric(level),
+                             l_variable_beta_s, solverChoice.beta_s_lambda, phys_bc_type);
         }
 
-        bool l_rayleigh_implicit = (solverChoice.dampingChoice.rayleigh_damping_type == RayleighDampingType::FastImplicit);
+        bool l_rayleigh_implicit = solverChoice.rayleigh_implicit_w(level);
         Real l_damp_coef         = solverChoice.dampingChoice.rayleigh_dampcoef;
 
         // The coarse/fine face fluxes of the last RK stage (ERF_CFFluxHistory.cpp): a coarse
@@ -162,12 +171,15 @@ auto acoustic_substepping_fun = [&,one_d=one,zero_d=zero](int fast_step, int n_s
         const bool cf_terrain = (solverChoice.mesh_type == MeshType::VariableDz);
         // This is the last RK stage, whose fluxes are the step's, under either coupling
         // (cf_flux_history_active excludes the anelastic levels)
-        const bool cf_stage   = (nrk == 2);
+        const bool cf_stage   = (StageFluxWeight(solverChoice, level, nrk) > Real(0));
         const bool cf_record  = cf_stage && cf_flux_history_active(level);
         const bool cf_impose  = cf_stage && (level > 0) && cf_flux_history_active(level-1);
         if (cf_record) {
             const int mom[AMREX_SPACEDIM] = {AMREX_D_DECL(IntVars::xmom, IntVars::ymom, IntVars::zmom)};
-            for (int dir = 0; dir < AMREX_SPACEDIM; ++dir) {
+            // A fine level that advances its x- and y- coarse/fine faces itself takes only the
+            // z-fluxes (ERF_CFFineMomentum.cpp)
+            const int dir_lo = cf_fine_momentum_active(level+1) ? 2 : 0;
+            for (int dir = dir_lo; dir < AMREX_SPACEDIM; ++dir) {
                 cf_rec[dir].define(S_data[mom[dir]].boxArray(), S_data[mom[dir]].DistributionMap(), 1, 0);
                 cf_fluxes.rec[dir] = &cf_rec[dir];
             }
@@ -185,16 +197,46 @@ auto acoustic_substepping_fun = [&,one_d=one,zero_d=zero](int fast_step, int n_s
             cf_flux_history_targets(level, static_cast<Real>(old_substep_time),
                                            static_cast<Real>(new_substep_time));
             CFFluxHistory& H = cf_flux_history(level);
-            for (int dir = 0; dir < AMREX_SPACEDIM; ++dir) {
+            // A level that advances its x- and y- coarse/fine faces itself takes only the z-fluxes
+            for (int dir = cf_fine_momentum_active(level) ? 2 : 0; dir < AMREX_SPACEDIM; ++dir) {
                 cf_fluxes.tgt[dir] = &H.tgt[dir];
             }
             cf_fluxes.tgt_w = &H.tgt_w;
         }
 
+        // On a flat mesh (ERF_CFFineMomentum.cpp) a fine level advances the momentum on its x- and
+        // y- coarse/fine faces itself, in every stage, with the gradient from its first cell to the
+        // coarse cell outside; a coarse level records those coarse cells
+        const bool cf_fine_mom     = (level > 0) && cf_fine_momentum_active(level);
+        const bool cf_record_cells = cf_stage && cf_fine_momentum_active(level+1);
+        if (cf_fine_mom) {
+            if (nrk > 0 || fast_step > 0) {
+                cf_fine_momentum_targets(level, cf_stage_time, old_substep_time, dtau,
+                                         fast_step > 0, solverChoice.beta_d, cf_stage);
+                CFFluxHistory& H = cf_flux_history(level);
+                const IntVect rr = refRatio(level-1);
+                for (int dir = 0; dir < 2; ++dir) {
+                    cf_fluxes.cmp[dir]     = &H.cmp[dir];
+                    cf_fluxes.cmp_fac[dir] = Real(2) / Real(rr[dir] + 1);
+                }
+            }
+        }
+
+        // Lateral walls: faces through which no mass passes. The substeps keep the
+        // normal momentum there at its stage value (a lateral surface layer sets the normal
+        // velocity to zero, as a slip wall does)
+        auto is_wall = [&] (int ori) {
+            const ERF_BC bc = phys_bc_type[ori];
+            return bc == ERF_BC::slip_wall || bc == ERF_BC::no_slip_wall || bc == ERF_BC::symmetry ||
+                   bc == ERF_BC::surface_layer;
+        };
+        const GpuArray<bool,4> lateral_walls{is_wall(Orientation::xlo()), is_wall(Orientation::xhi()),
+                                             is_wall(Orientation::ylo()), is_wall(Orientation::yhi())};
+
         if ( solverChoice.terrain_type == TerrainType::MovingFittedMesh )
         {
             erf_substep_MT(fast_step, nrk, level, finest_level,
-                           S_slow_rhs, Svec_to_use, S_stage, S_prim, qt, pi_stage, fast_coeffs,
+                           S_slow_rhs, Svec_to_use, S_stage, S_prim, qt, pi_stage, p_stage, fast_coeffs,
                            S_data, lagged_delta_rt[level], avg_xmom[level], avg_ymom[level], avg_zmom[level],
                            cc_src, xmom_src, ymom_src, zmom_src,
                            fine_geom,
@@ -205,7 +247,7 @@ auto acoustic_substepping_fun = [&,one_d=one,zero_d=zero](int fast_step, int n_s
                            dtau, inv_fac, mapfac[level],
                            fr_as_crse, fr_as_fine, l_use_moisture, l_reflux, solverChoice.use_real_bcs,
                            (l_rayleigh_implicit) ? d_sinesq_stag_ptrs[level].data() : nullptr, l_damp_coef,
-                           solverChoice.beta_d);
+                           solverChoice.beta_d, lateral_walls);
 
         } else if (cf_terrain) {
 
@@ -214,11 +256,11 @@ auto acoustic_substepping_fun = [&,one_d=one,zero_d=zero](int fast_step, int n_s
                           S_data, lagged_delta_rt[level], avg_xmom[level], avg_ymom[level], avg_zmom[level],
                           cc_src, xmom_src, ymom_src, zmom_src,
                           fine_geom, solverChoice.gravity,
-                          z_phys_nd[level], detJ_cc[level], dtau, inv_fac,
+                          z_phys_nd[level], detJ_cc[level], *ax[level], *ay[level], dtau, inv_fac,
                           mapfac[level],
                           fr_as_crse, fr_as_fine, l_use_moisture, l_reflux, solverChoice.use_real_bcs,
                           (l_rayleigh_implicit) ? d_sinesq_stag_ptrs[level].data() : nullptr, l_damp_coef,
-                          solverChoice.beta_d, cf_fluxes);
+                          solverChoice.beta_d, cf_fluxes, lateral_walls);
 
         } else {
 
@@ -230,7 +272,7 @@ auto acoustic_substepping_fun = [&,one_d=one,zero_d=zero](int fast_step, int n_s
                            dtau, inv_fac, mapfac[level],
                            fr_as_crse, fr_as_fine, l_use_moisture, l_reflux, solverChoice.use_real_bcs,
                            (l_rayleigh_implicit) ? d_sinesq_stag_ptrs[level].data() : nullptr, l_damp_coef,
-                           solverChoice.beta_d, cf_fluxes);
+                           solverChoice.beta_d, cf_fluxes, lateral_walls);
         }
 
         // The vertical quantity at the start and end of the substep: Omega, recorded by the
@@ -277,6 +319,13 @@ auto acoustic_substepping_fun = [&,one_d=one,zero_d=zero](int fast_step, int n_s
             MultiFab scratch_xmom(S_data[IntVars::xmom], make_alias, 0, 1);
             MultiFab scratch_ymom(S_data[IntVars::ymom], make_alias, 0, 1);
 #include "ERF_ImplicitPre.H"
+
+            // As in slow_rhs_fun_pre: in the stage whose fluxes are refluxed, add the implicit
+            // part of the vertical (rho theta) diffusion to the flux registers
+            if (solverChoice.do_implicit_thermal_diffusion(level)) {
+                AddImplicitVerticalFluxesToRegisters(level, nrk, stage_dt, scratch,
+                                                     {RhoTheta_comp}, fr_as_crse, fr_as_fine);
+            }
         }
 
         // Apply vertical velocity damping at the end of the timestep
@@ -288,9 +337,22 @@ auto acoustic_substepping_fun = [&,one_d=one,zero_d=zero](int fast_step, int n_s
             amrex::Real w_damping_coeff = solverChoice.dampingChoice.w_damping_coeff;
             amrex::Real cflw_lim        = solverChoice.dampingChoice.w_damping_cfl;
 
-            for ( MFIter mfi(S_data[IntVars::cons]); mfi.isValid(); ++mfi)
+#ifndef AMREX_USE_GPU
+            // Each tile collects its messages and they are printed in tile order after
+            // the loop, so the output is the same whatever the number of threads
+            amrex::Vector<std::string> w_damping_msgs(
+                MFIter(S_data[IntVars::cons],TilingIfNotGPU()).length());
+#endif
+
+#ifdef _OPENMP
+#pragma omp parallel if (amrex::Gpu::notInLaunchRegion())
+#endif
+            for ( MFIter mfi(S_data[IntVars::cons],TilingIfNotGPU()); mfi.isValid(); ++mfi)
             {
                 Box tbz = mfi.nodaltilebox(2);
+#ifndef AMREX_USE_GPU
+                std::string* tile_msgs = &w_damping_msgs[mfi.tileIndex()];
+#endif
 
                 const Array4<const Real>& z_nd_arr  = z_phys_nd[level]->const_array(mfi);
 
@@ -346,12 +408,28 @@ auto acoustic_substepping_fun = [&,one_d=one,zero_d=zero](int fast_step, int n_s
                         AMREX_DEVICE_PRINTF("t=%f w-damping applied at (%d,%d,%d) for w-CFL = %f > %f : %f --> %f\n",
                                old_time+dt_adv, i,j,k, cflw, cflw_lim, sgn_w*wmag, rho_w(i,j,k)/rho_on_w_face);
 #else
-                        printf("t=%f w-damping applied at (%d,%d,%d) for w-CFL = %f > %f : %f --> %f\n",
+                        char msg[256];
+                        std::snprintf(msg, sizeof(msg),
+                               "t=%f w-damping applied at (%d,%d,%d) for w-CFL = %f > %f : %f --> %f\n",
                                old_time+dt_adv, i,j,k, cflw, cflw_lim, sgn_w*wmag, rho_w(i,j,k)/rho_on_w_face);
+                        tile_msgs->append(msg);
 #endif
                     }
                 });
             }
+#ifndef AMREX_USE_GPU
+            for (const auto& tile_msgs : w_damping_msgs) {
+                if (!tile_msgs.empty()) { std::fputs(tile_msgs.c_str(), stdout); }
+            }
+#endif
+        }
+
+        // The coarse cells outside the x- and y- coarse/fine faces of the level above, at the end
+        // of the substep (after the implicit solves of the last one); Svec_to_use holds the state
+        // at the start of the stage when fast_step is 0, the only substep at which the record reads it
+        if (cf_record_cells) {
+            cf_fine_momentum_record(level, fast_step, n_sub, old_substep_time, new_substep_time,
+                                    Svec_to_use[IntVars::cons], S_data[IntVars::cons], true);
         }
 
         apply_bcs(S_data, new_substep_time, ng_cons, ng_vel, fast_only=true, vel_and_mom_synced=false);

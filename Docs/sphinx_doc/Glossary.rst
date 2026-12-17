@@ -29,7 +29,7 @@ relevant section.
 
    AMR-Wind
       An incompressible wind-energy flow solver, also built on AMReX, that ERF can
-      drive through boundary-plane data exchange.  See :ref:`CouplingToAMRWind`.
+      drive through boundary-plane data exchange.
 
    API
       Application Programming Interface -- here, the source-level interface of the
@@ -73,9 +73,9 @@ relevant section.
       ERF borrows several physics packages.  See :ref:`sec:build:library`.
 
    EAMxx
-      E3SM Atmosphere Model in C++ -- the C++ rewrite of the E3SM atmosphere model
-      that supplies the SHOC implementation used by ERF.  See
-      :ref:`sec:build:library`.
+      E3SM Atmosphere Model in C++ -- the C++ rewrite of the E3SM atmosphere model.
+      ERF's native SHOC follows the EAMxx SHOC algorithms, and ERF's RRTMGP
+      interface is modeled on the EAMxx one.  See :ref:`SHOC`.
 
    EB
       Embedded Boundary -- the cut-cell representation of solid geometry such as
@@ -85,18 +85,24 @@ relevant section.
       Eddy-Diffusivity Mass-Flux -- a boundary-layer closure that combines local
       diffusion with a nonlocal mass-flux plume contribution.  See :ref:`MYNNEDMF`.
 
-   EKAT
-      E3SM Kokkos Application Toolkit -- the utility library, bundled as a
-      submodule, required by the EAMxx-derived physics.  See
-      :ref:`sec:build:library`.
-
    EOS
       Equation of State -- the thermodynamic relation between pressure, density and
       temperature.  See :ref:`GoverningEquations`.
 
    ERA5
       ECMWF Reanalysis version 5 -- the global reanalysis dataset commonly used to
-      drive hindcast simulations.  See :ref:`sec:HindCast`.
+      drive ERF from real weather.  See :ref:`sec:WaysToStartARun` and
+      :ref:`sec:ERFReanalysisSkill`.
+
+   GFS
+      Global Forecast System -- NOAA's global weather forecast model; its 0.25-degree
+      analyses and forecasts can start and drive an ERF run, through erftools or WPS.
+      See :ref:`sec:WaysToStartARun` and :ref:`sec:ERFReanalysisSkill`.
+
+   HRRR
+      High-Resolution Rapid Refresh -- NOAA's hourly 3-km forecast model over the
+      continental United States; its analyses can start and drive an ERF run, through
+      WPS or erftools.  See :ref:`sec:WaysToStartARun` and :ref:`sec:ERFReanalysisSkill`.
 
    ERF
       Energy Research and Forecasting -- the atmospheric model documented here.
@@ -203,9 +209,10 @@ relevant section.
       Noah Multi-Parameterization -- the community land surface model that ERF can
       couple to.  See :ref:`CouplingToNoahMP`.
 
-   NREL
-      National Renewable Energy Laboratory -- the source of the reference wind
-      turbine specifications used by the wind farm models.  See
+   NLR
+      National Laboratory of the Rockies (formerly the National Renewable Energy
+      Laboratory, NREL) -- the source of the reference wind turbine specifications used by
+      the wind farm models; the turbines and files keep their NREL names.  See
       :ref:`sec:WindFarmModels`.
 
    OpenMP
@@ -282,7 +289,8 @@ relevant section.
 
    SHOC
       Simplified Higher-Order Closure -- a unified turbulence and cloud macrophysics
-      parameterization taken from EAMxx.  See :ref:`SHOC`.
+      parameterization.  ERF's native implementation is based on the E3SM/EAMxx
+      SHOC algorithms.  See :ref:`SHOC`.
 
    SLM
       Simplified Land Model -- ERF's lightweight land surface model.  See :ref:`SLM`.
@@ -342,8 +350,10 @@ relevant section.
       flow-over-terrain test case.  See :ref:`sec:Meshing`.
 
    WPS
-      WRF Preprocessing System -- the toolchain that generates the ``wrfinput`` and
-      ``wrfbdy`` files ERF can be initialized from.  See :ref:`sec:Initialization`.
+      WRF Preprocessing System -- the toolchain (``geogrid``, ``ungrib``, ``metgrid``) that
+      turns gridded data such as HRRR, GFS or ERA5 into the ``met_em`` files ERF can start
+      from (``erf.init_type = Metgrid``).  WRF's ``real.exe`` turns ``met_em`` files into the
+      ``wrfinput`` and ``wrfbdy`` files of a WRF case.  See :ref:`sec:WaysToStartARun`.
 
    WRF
       Weather Research and Forecasting model -- the widely used mesoscale model that
@@ -355,8 +365,8 @@ relevant section.
       of six hydrometeor species.  See :ref:`Microphysics`.
 
    WW3
-      WAVEWATCH III -- the ocean surface wave model that ERF can couple to.  See
-      :ref:`CouplingToWW3`.
+      WAVEWATCH III -- the ocean surface wave model that ERF can couple to, through
+      COASTER.  See `COASTER's documentation of the coupling <https://coaster-model.readthedocs.io/en/latest/CouplingToWW3.html>`__.
 
    YSU
       Yonsei University -- a nonlocal PBL scheme with countergradient mixing.  See

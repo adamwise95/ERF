@@ -8,8 +8,7 @@ its contents are compared with the deck:
   dimensions against amr.n_cell, DX*(nx-1) against the domain extent,
   bottom_top against n_cell z, SIMULATION_START_DATE against start_datetime;
 * wrfbdy (erf.nc_bdy_file): time stamps evenly spaced, the stored boundary
-  width above erf.real_width, the span against stop_time, the variables that
-  erf.use_wrf_bdy_qc_qi needs;
+  width above erf.real_width, the span against stop_time;
 * wrflow (erf.nc_low_file): time stamps and the SST field;
 * met_em (init_type = Metgrid): DX/DY against the domain;
 * terrain text / USGS / NetCDF files: shape and coverage of the domain;
@@ -34,8 +33,6 @@ from ..checker import Checker, register
 # key -> (what it is, several files allowed)
 FILE_KEYS = {
     "erf.nc_init_file_0": ("wrfinput / met_em / NetCDF initial file", True),
-    "erf.nc_init_file_1": ("fine-level initial file", True),
-    "erf.nc_init_file_2": ("fine-level initial file", True),
     "erf.nc_bdy_file": ("wrfbdy lateral boundary file", False),
     "erf.nc_low_file": ("wrflow lower boundary file", False),
     "erf.input_sounding_file": ("input sounding", True),
@@ -59,6 +56,8 @@ FILE_KEYS = {
     "erf.fire.ignition.polygon_file": ("ignition polygon", True),
     "erf.fire.ignition.ignition_schedule_file": ("ignition schedule", False),
 }
+# one initial file per refined level, erf.nc_init_file_1, _2, ... ("and so on" in Inputs.rst)
+FILE_KEYS.update({"erf.nc_init_file_%d" % lev: ("fine-level initial file", True) for lev in range(1, 10)})
 FACE_FILE_KEYS = (".dirichlet_file", ".inflow_profile_file")
 
 
@@ -256,8 +255,6 @@ class ExternalFilesChecker(Checker):
         self._start_date(key, h.attrs.get("SIMULATION_START_DATE"))
         if "HGT" in h.vars and c.terrain.lower() == "none":
             self.advise("erf.terrain_type", "the wrfinput file carries terrain (HGT) but the deck runs on a flat mesh")
-        if self.bool_("erf.use_wrf_bdy_qc_qi", False):
-            pass  # checked on the bdy file
 
     def _metgrid(self) -> None:
         c = self.ctx
@@ -306,11 +303,6 @@ class ExternalFilesChecker(Checker):
         if rw is not None and rw >= width:
             self.error("erf.real_width", "= %d must be below the boundary width %d stored in wrfbdy; ERF stops" % (rw, width),
                        "Set erf.real_width = %d or less." % (width - 1))
-        if self.bool_("erf.use_wrf_bdy_qc_qi", False):
-            need = [v for v in ("QCLOUD_BXS", "QICE_BXS") if v not in h.vars]
-            if need:
-                self.error("erf.use_wrf_bdy_qc_qi", "wrfbdy lacks %s; ERF stops" % ", ".join(need),
-                           "Regenerate wrfbdy with cloud fields, or set the key false.")
         nxs = h.dims.get("west_east_stag") or (h.dims.get("west_east", 0) + 1)
         nys = h.dims.get("south_north_stag") or (h.dims.get("south_north", 0) + 1)
         if c.n_cell and nxs and nys and (c.n_cell[0] != nxs - 1 or c.n_cell[1] != nys - 1):

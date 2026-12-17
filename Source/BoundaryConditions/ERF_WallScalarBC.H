@@ -3,6 +3,7 @@
 
 #include <AMReX_REAL.H>
 #include <AMReX_ParmParse.H>
+#include "ERF_IndexDefines.H"
 
 #include <string>
 
@@ -16,6 +17,23 @@ enum class WallScalarBCIntent : unsigned char {
     DirichletPrimitive,
     Neumann
 };
+
+/** Map the wall-input intent to ERF's logical conserved-scalar BC record. */
+inline int
+logical_boundary_type (WallScalarBCIntent intent) noexcept
+{
+    switch (intent) {
+    case WallScalarBCIntent::DirichletConserved:
+        return ERFBCType::ext_dir;
+    case WallScalarBCIntent::DirichletPrimitive:
+        return ERFBCType::ext_dir_prim;
+    case WallScalarBCIntent::Neumann:
+        return ERFBCType::neumann;
+    case WallScalarBCIntent::Unspecified:
+    default:
+        return ERFBCType::foextrap;
+    }
+}
 
 enum class SolidWallKind : unsigned char {
     NoSlip,
@@ -113,7 +131,7 @@ wall_scalar_value_gradient_error (const std::string& face,
 }
 
 /**
- * Build the anelastic-mode density error message for a wall face.
+ * Build the anelastic / pseudo-incompressible density error message for a wall face.
  *
  * @param[in] face face name used in the input keys
  * @param[in] density_specified whether density was specified
@@ -129,7 +147,8 @@ anelastic_wall_density_error (const std::string& face,
     }
 
     std::string message = face + ": density and density_grad must be omitted "
-        "on solid walls in anelastic mode (density is fixed by the base state)";
+        "on solid walls in anelastic mode (density is fixed by the base state) and in "
+        "pseudo-incompressible mode (not yet supported there)";
     if (density_specified && density_gradient_specified) {
         message += "; both keywords were supplied";
     } else if (density_specified) {
@@ -159,7 +178,7 @@ no_slip_density_gradient_error (const std::string& face)
  * @param[in] pp ParmParse object scoped to the wall face
  * @param[in] face face name used in errors
  * @param[in] wall_kind no-slip or slip wall type
- * @param[in] anelastic whether anelastic mode is active
+ * @param[in] anelastic whether any level is not FullyCompressible (anelastic or pseudo-incompressible)
  */
 inline WallFaceParseResult
 parse_wall_face_scalars (amrex::ParmParse& pp,

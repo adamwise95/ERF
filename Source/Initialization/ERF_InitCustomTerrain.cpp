@@ -46,8 +46,6 @@ init_my_custom_terrain ( const Geometry& geom,
     int domlo_z = domain.smallEnd(2);
 
     // User function parameters
-    Real a    = myhalf;
-    Real num  = Real(8.) * a * a * a;
     Real xcen = myhalf * (ProbLoArr[0] + ProbHiArr[0]) / mf_m;
     Real ycen = myhalf * (ProbLoArr[1] + ProbHiArr[1]) / mf_m;
 
@@ -73,6 +71,13 @@ init_my_custom_terrain ( const Geometry& geom,
             // If hm is nonzero, then use alternate hill definition
             Real  hm       = zero;        pp_prob.queryAdd("hmax" , hm);
 
+            // Classic WoA hill (hm == 0): z = 8a^3 / (x^2 + 4a^2), peak height and half-width 2a
+            Real  a        = myhalf;      pp_prob.queryAdd("a"    , a);
+            if (hm == 0) {
+                AMREX_ALWAYS_ASSERT_WITH_MESSAGE(a > zero, "prob.a must be > 0 for the WoA custom terrain");
+            }
+            Real  num      = Real(8.) * a * a * a;
+
             // This is a 2D hill with variation in only the x-direction
             if (dir == 0) {
                 ParallelFor(zbx, [=] AMREX_GPU_DEVICE (int i, int j, int)
@@ -85,7 +90,7 @@ init_my_custom_terrain ( const Geometry& geom,
 
                     // WoA Hill in x-direction
                     if (hm==0) {
-                        z_arr(i,j,k0) = num / (x*x + 4 * a * a);
+                        z_arr(i,j,k0) = num / (x*x + 4 * a * a) + z_offset;
                     } else {
                         Real x_L = x / L;
                         z_arr(i,j,k0) = hm / (1 + x_L*x_L) + z_offset;
@@ -102,7 +107,7 @@ init_my_custom_terrain ( const Geometry& geom,
 
                     // WoA Hill in y-direction
                     if (hm==0) {
-                        z_arr(i,j,k0) = num / (y*y + Real(4.0) * a * a);
+                        z_arr(i,j,k0) = num / (y*y + Real(4.0) * a * a) + z_offset;
                     } else {
                         Real y_L = y / L;
                         z_arr(i,j,k0) = hm / (one + y_L*y_L) + z_offset;
@@ -122,7 +127,7 @@ init_my_custom_terrain ( const Geometry& geom,
 
                     // WoA Hill in radial direction
                     if (hm==0) {
-                        z_arr(i,j,k0) = num / (r*r + Real(4.0) * a * a);
+                        z_arr(i,j,k0) = num / (r*r + Real(4.0) * a * a) + z_offset;
                     } else {
                         Real r_L = r / L;
                         z_arr(i,j,k0) = hm / (one + r_L*r_L) + z_offset;
@@ -273,6 +278,29 @@ init_my_custom_terrain ( const Geometry& geom,
                 } else {
                     z_arr(i,j,k0) = z_offset;
                 }
+            });
+
+        } else if (custom_terrain_type == "TriangularRidge") {
+
+            // Triangular ridge in the x-direction:
+            //   z = z_offset + ridge_slope * (ridge_half_width - |x - ridge_xc|)  for |x - ridge_xc| < ridge_half_width,
+            //   z = z_offset otherwise,
+            // so the peak height is ridge_slope * ridge_half_width. x and ridge_xc are physical
+            // (x / mf_m), the same coordinates as prob.pert_xc of the "Acoustic Energy" problem.
+            Real half_width = Real(1000.0); pp_prob.queryAdd("ridge_half_width", half_width);
+            Real slope      = Real(0.1);    pp_prob.queryAdd("ridge_slope"     , slope);
+            Real ridge_xc   = xcen;         pp_prob.queryAdd("ridge_xc"        , ridge_xc);
+            Real z_offset   = zero;         pp_prob.queryAdd("z_offset"        , z_offset);
+
+            ParallelFor(zbx, [=] AMREX_GPU_DEVICE (int i, int j, int)
+            {
+                // Clip indices for ghost-cells
+                int ii = amrex::min(amrex::max(i,domlo_x),domhi_x);
+
+                // Location of nodes
+                Real x = (ProbLoArr[0] + ii * dx[0]) / mf_m - ridge_xc;
+                z_arr(i,j,k0) = z_offset + slope * amrex::max(half_width - std::abs(x), Real(0.));
+
             });
 
         } else if (custom_terrain_type == "None") {

@@ -25,7 +25,7 @@
 #   Names, types and defaults were checked against:
 #     - Source/DataStructs/ERF_RadStruct.H              (RadChoice, init_params)
 #     - Source/Radiation/TwoStream/ERF_TwoStreamRadiation.cpp
-#     - Source/Radiation/TwoStream/ERF_SimplifiedSEB.H  (the force-restore equations)
+#     - Source/LandSurfaceModel/ForceRestore/ERF_SimplifiedSEB.H  (the force-restore equations)
 #     - Source/BoundaryConditions/ERF_SurfaceLayer.H    (the coupling with the surface layer)
 #   Docs: Docs/sphinx_doc/theory/Radiation.rst (equations), Docs/sphinx_doc/Inputs.rst (table).
 #
@@ -60,14 +60,14 @@ erf.radiation.seb_lh_default          = 0.0     # Latent heat flux LE [W/m2], li
 erf.radiation.seb_diagnostic_enable   = false   # Compute and report the residual R (radiation CSV columns SEB_residual_mean/max). Bool. Default false.
 erf.radiation.seb_prognostic_enable   = false   # Evolve T_s and q_s by force-restore on every level (also turns on the two above, with a NOTE). Not with a land model that supplies the surface temperature. Bool. Default false.
 erf.rad_t_sfc                         = 300.0   # Initial skin temperature T_s [K] (and the radiation's surface temperature without another source). Required by the two-stream model, > 0.
-erf.radiation.seb_t_deep_default      = 300.0   # Deep temperature T_deep [K] the skin restores to. > 0. Default 300.
+erf.radiation.seb_t_deep_default      = 300.0   # Deep temperature T_deep [K] the skin restores to. > 0. Not tested against [seb_prognostic_t_min_k, seb_prognostic_t_max_k]. Default 300.
 erf.radiation.seb_surface_heat_capacity = 2.0e4 # Surface heat capacity C_s [J/m2/K], > 0 (stops at start-up otherwise). With seb_soil_type and not given: derived from the soil (section 5). Default 2.0e4.
 erf.radiation.seb_restore_timescale_s = 86400.0 # Restore period tau [s], > 0 (stops at start-up otherwise). Default 86400 (a day).
 erf.radiation.seb_q_sfc_default       = 0.0     # Initial q_s: with the prognostic balance a volumetric water content [m3/m3]. Clamped to [0, 1]. Default 0.
 erf.radiation.seb_q_deep_default      = 0.0     # q_deep q_s restores to, same units. Clamped to [0, 1]. Default 0 (with the moisture coupling a NOTE flags a value below the wilting point: it dries the soil).
 erf.radiation.seb_moisture_layer_depth_m = 0.1  # Depth d_s [m] of the soil layer q_s describes, > 0 (stops at start-up otherwise). Default 0.1.
 erf.radiation.seb_moisture_restore_timescale_s = 86400.0  # Restore period tau_q [s] of q_s, > 0 (stops at start-up otherwise). Default 86400.
-erf.radiation.seb_prognostic_t_min_k  = 200.0   # Lower clamp of T_s after each update [K]. Default 200.
+erf.radiation.seb_prognostic_t_min_k  = 200.0   # Lower clamp of T_s after each update [K]. With seb_prognostic_enable the run stops unless 0 < t_min_k < t_max_k. Default 200.
 erf.radiation.seb_prognostic_t_max_k  = 340.0   # Upper clamp of T_s [K]. Default 340.
 erf.radiation.seb_prognostic_q_min    = 0.0     # Lower clamp of q_s, in [0, 1]. Default 0.
 erf.radiation.seb_prognostic_q_max    = 1.0     # Upper clamp of q_s, in [0, 1]. Default 1.
@@ -86,6 +86,11 @@ erf.radiation.surface_emissivity_lw   = 0.99    # Longwave emissivity, clamped t
 # surface model; ERF checks each at start-up. A level that takes its radiation from its
 # parent (a nested patch) is not coupled, with a warning.
 erf.radiation.seb_surface_layer_uses_skin = false      # The surface layer takes its land surface temperature from T_s (as a potential temperature at the surface pressure). Bool. Default false.
+erf.radiation.seb_init_t_deep_from_file = false       # At a fresh start the deep (restoring) temperature T_deep of a land column is TMN of the wrfinput file [K]; water keeps seb_t_deep_default. T_deep is then kept per column and written to the checkpoint. Needs seb_prognostic_enable, erf.init_type = WRFInput with TMN and a file value inside [seb_prognostic_t_min_k, seb_prognostic_t_max_k]. Keep it set on a restart. Bool. Default false.
+erf.radiation.seb_init_skin_from_file = false         # At a fresh start the skin T_s of a land column begins at the skin temperature of the initial file [K] (TSK of a wrfinput file, SKINTEMP of a metgrid file); water keeps erf.rad_t_sfc. Needs seb_prognostic_enable and a file value inside [seb_prognostic_t_min_k, seb_prognostic_t_max_k]. Bool. Default false.
+erf.radiation.seb_init_soil_moisture_from_file = false  # At a fresh start the soil water of a land column is taken from SMOIS of the wrfinput file [m3/m3], weighted by DZS: q_s is the mean over the top seb_moisture_layer_depth_m, q_deep over the top seb_deep_layer_depth_m; water keeps the defaults. q_deep is then kept per column and checkpointed (TwoStream_QDeep). Needs seb_prognostic_enable, no land model and soil layers that reach seb_deep_layer_depth_m; stops when a land mean is outside [seb_prognostic_q_min, seb_prognostic_q_max] or above the porosity. Keep it set on a restart. Bool. Default false.
+erf.radiation.seb_albedo_from_file = false             # The ground's shortwave albedo of every column, land and water, is ALBBCK (the snow-free albedo) of the wrfinput file, or ALBEDO when the file has no ALBBCK, in place of surface_albedo_sw; the snow layer blends onto it and then needs ALBBCK. With seb_use_radiation_fluxes = false it acts on the sweep only, not on the balance. Needs the TwoStream model, seb_prognostic_enable, no land-surface, urban or surface model, erf.init_type = WRFInput with the field on every column inside [0, 1]; not with surface_albedo_sw_diffuse. Keep it set on a restart. Bool. Default false.
+erf.radiation.seb_emissivity_from_file = false         # The ground's longwave emissivity of every column, land and water, is EMISS of the initial file (a wrfout file holds it; a wrfinput file written by real.exe does not), in place of surface_emissivity_lw. With seb_use_radiation_fluxes = false it acts on the sweep only, not on the balance. Needs the TwoStream model, seb_prognostic_enable, no land-surface, urban or surface model, erf.init_type = WRFInput with EMISS on every column inside [0, 1]. Keep it set on a restart. Bool. Default false.
 erf.radiation.seb_surface_layer_uses_moisture = false  # ... and its land surface mixing ratio from the soil water q_s: beta q_sat(T_s) + (1 - beta) q_air, or with seb_soil_type the two source fluxes of section 6; the balance drains q_s by the LE it removes. Needs seb_surface_layer_uses_skin, a moisture model and erf.most.surf_moist. Bool. Default false.
 
 zlo.type           = "surface_layer"
@@ -106,7 +111,7 @@ erf.radiation.seb_soil_type           = 0       # A Noah-MP soil category, 1-19 
 #   STAS categories: 1 sand, 2 loamy sand, 3 sandy loam, 4 silt loam, 5 silt, 6 loam,
 #   7 sandy clay loam, 8 silty clay loam, 9 clay loam, 10 sandy clay, 11 silty clay,
 #   12 clay, 13 organic material, 14 water, 15 bedrock, 16 land ice, 17 playa, 18 lava,
-#   19 white sand. Values: Source/Radiation/TwoStream/ERF_NoahMPSoilTable.H, with Noah-MP's
+#   19 white sand. Values: Source/LandSurfaceModel/ForceRestore/ERF_NoahMPSoilTable.H, with Noah-MP's
 #   bare-soil roughness Z0SOIL = 0.002 m and soil heat capacity CSOIL_DATA.
 
 # ==============================================================================
@@ -117,11 +122,11 @@ erf.radiation.seb_soil_type           = 0       # A Noah-MP soil category, 1-19 
 # vegetation type, with the aerodynamic resistance r_a of the surface layer's moisture flux
 # (Jimenez psi_h, limited as its kernel); Noah's big-leaf Jarvis canopy resistance r_c on the
 # parameters of Noah-MP's option 2 (RS, RGL, HS, TOPT, RSMAX of the category), the leaf
-# area index, the net shortwave the balance holds over (1 - albedo), T_s, the vapour
+# area index, the net shortwave the balance holds over (1 - albedo), T_s, the vapor
 # deficit and beta_soil; and Noah-MP's bare-soil resistance r_soil (option 1, Sakaguchi and
 # Zeng) on seb_soil_type, with the pore air's relative humidity RH_g = exp(psi g / (R_v T_s)),
 # psi = -SATPSI (q_s / theta_sat)^-b: near 0 at the wilting point, where the bare soil does
-# not evaporate (it may take up vapour).
+# not evaporate (it may take up vapor).
 # q_s is one top layer: transpiration drains it too, where Noah-MP uses the root zone.
 erf.radiation.seb_vegetation_type     = 0       # A Noah-MP land-use category, 1-20 except 15-17 (snow and ice, barren, water: no vegetation; stops at start-up) (modified IGBP MODIS), or 0 for bare soil (f_veg = 0). Default 0.
 erf.radiation.seb_vegetation_fraction = 1.0     # Vegetated fraction f_veg, in [0, 1]. Only with seb_vegetation_type (stops at start-up otherwise). Default 1.
@@ -132,7 +137,7 @@ erf.radiation.seb_leaf_area_index     = 2.0     # Leaf area index [m2/m2], >= 0,
 #   11 permanent wetlands, 12 croplands, 13 urban, 14 cropland/natural mosaic,
 #   15 snow and ice, 16 barren, 17 water, 18 wooded tundra, 19 mixed tundra,
 #   20 barren tundra. Values (RS, RGL, HS, TOPT, RSMAX, roughness Z0MVT, monthly LAI):
-#   Source/Radiation/TwoStream/ERF_NoahMPVegetationTable.H.
+#   Source/LandSurfaceModel/ForceRestore/ERF_NoahMPVegetationTable.H.
 
 # ==============================================================================
 # 7. Outputs
@@ -140,6 +145,8 @@ erf.radiation.seb_leaf_area_index     = 2.0     # Leaf area index [m2/m2], >= 0,
 erf.plot2d_vars_1 = seb_t_sfc seb_q_sfc seb_hfx seb_lh t_surf q_surf sensible_heat_flux latent_heat_flux
 #   seb_t_sfc, seb_q_sfc  the balance's T_s [K] and q_s
 #   seb_hfx, seb_lh       the H and LE [W/m2] the balance removed
+#   seb_ground_heat_flux  (not requested above) the heat [W/m2] the last update conducted into
+#                         the deep soil, C_s (2 pi / tau) (T_s - T_deep), plus seb_grdflx_default
 #   t_surf, q_surf        the surface layer's surface potential temperature and mixing ratio
 #   sensible_heat_flux, latent_heat_flux   what the surface layer applies to the air [W/m2]
 erf.radiation.diag_enable     = true            # Write the radiation CSV (domain means per level and call):

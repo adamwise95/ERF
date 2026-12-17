@@ -11,11 +11,8 @@
 
 #include "ERF.H"
 #include "ERF_InputsName.H"
-
-#ifdef ERF_USE_WW3_COUPLING
-#include <mpi.h>
-#include <AMReX_MPMD.H>
-#endif
+#include "ERF_InputPreflight.H"
+#include "ERF_ReadFromWRFInput.H"
 
 #ifdef ERF_USE_KOKKOS
 #include <Kokkos_Core.hpp>
@@ -24,6 +21,58 @@
 std::string inputs_name;
 
 using namespace amrex;
+
+#ifdef ERF_USE_NETCDF
+/**
+ * A WRFInput run's level-0 domain is the wrfinput file's own, so an inputs file may leave
+ * it out: amr.n_cell then becomes the file's cells in x, y and z, and geometry.prob_hi
+ * prob_lo plus the file's extent in x and y and, in z, the top ERF puts on the mesh it
+ * builds from the file (read_domain_from_wrfinput); prob_lo is 0 if not given.  Whatever
+ * the inputs do give is kept, and checked against the file as before.
+ */
+void add_domain_from_wrfinput ()
+{
+    ParmParse pp_erf("erf");
+    std::string init_type;
+    if (!pp_erf.query("init_type", init_type) || amrex::toLower(init_type) != "wrfinput") {
+        return;
+    }
+
+    ParmParse pp_amr("amr");
+    ParmParse pp_geom("geometry");
+    const bool need_n_cell = !pp_amr.contains("n_cell");
+    const bool need_prob_hi = !pp_geom.contains("prob_hi") && !pp_geom.contains("prob_extent");
+    if (!need_n_cell && !need_prob_hi) {
+        return;
+    }
+    if (!pp_erf.contains("nc_init_file_0")) {
+        amrex::Abort("erf.init_type = WRFInput without amr.n_cell or geometry.prob_hi takes them from "
+                     "the level-0 wrfinput file, but erf.nc_init_file_0 is not given");
+    }
+    std::string fname;
+    pp_erf.get("nc_init_file_0", fname, 0);
+
+    amrex::Vector<int> n_cell;
+    amrex::Real len_x, len_y, z_top;
+    read_domain_from_wrfinput(fname, n_cell, len_x, len_y, z_top);
+
+    if (need_n_cell) {
+        pp_amr.addarr("n_cell", n_cell);
+        amrex::Print() << "amr.n_cell from " << fname << ": "
+                       << n_cell[0] << " " << n_cell[1] << " " << n_cell[2] << std::endl;
+    }
+    if (need_prob_hi) {
+        amrex::Vector<amrex::Real> lo(AMREX_SPACEDIM, amrex::Real(0));
+        if (!pp_geom.queryarr("prob_lo", lo)) {
+            pp_geom.addarr("prob_lo", lo);
+        }
+        amrex::Vector<amrex::Real> hi{lo[0] + len_x, lo[1] + len_y, z_top};
+        pp_geom.addarr("prob_hi", hi);
+        amrex::Print() << "geometry.prob_hi from " << fname << ": "
+                       << hi[0] << " " << hi[1] << " " << hi[2] << std::endl;
+    }
+}
+#endif
 
 /**
  * Function to set the refine_grid_layout flags to (1,1,0) by default
@@ -51,7 +100,7 @@ void add_par () {
    // those solves cannot do is split one contiguous column at a box seam.)  Setting
    // amr.no_box_split_dir = -1 in the inputs file restores the amrex behavior of
    // allowing grids to be chopped in every direction; ERF::ReadParameters rejects
-   // that if any level uses erf.substepping_type = Implicit.
+   // that if any level uses erf.timestepping_type = RK3_ImplicitSubstep.
    int no_box_split_dir = 2;
    pp.queryAdd("no_box_split_dir",no_box_split_dir);
 
@@ -159,6 +208,10 @@ void add_par () {
    if (has_erf_is_periodic) {
       pp_geometry.addarr("is_periodic", erf_is_periodic);
    }
+
+#ifdef ERF_USE_NETCDF
+   add_domain_from_wrfinput();
+#endif
 }
 
 #ifdef ERF_HAS_FORTRAN
@@ -172,7 +225,7 @@ static void erf_flush_fortran_units () {}
  * Make a run that leaves through exit() before amrex::Finalize report failure.
  *
  * A normal run calls amrex::Finalize before main returns, so a process that reaches
- * exit() while AMReX is still initialised has stopped part-way -- with no final
+ * exit() while AMReX is still initialized has stopped part-way -- with no final
  * plotfile or checkpoint -- whatever status it asked for. The ways in are a Fortran STOP
  * in a coupled library (Noah-MP has 27, all exit status 0) and the exit() calls left in
  * ERF itself, some of which also pass 0. Run under Open MPI's launcher such a run is
@@ -190,7 +243,7 @@ static void erf_flush_fortran_units () {}
  * notices (Open MPI does; srun without --kill-on-bad-exit and some PMI setups may not).
  * So the trap calls MPI_Abort to tear the whole job down, guarded so that an MPI whose
  * own MPI_Abort ends in exit() (MPICH, Cray MPICH) cannot re-enter it, and skipped when
- * MPI is not initialised or already finalised.
+ * MPI is not initialized or already finalized.
  *
  * std::_Exit is the only way to change the status from here, and it skips the rest of the
  * exit sequence, which is what would flush the output buffers. Standard output is fully
@@ -206,7 +259,7 @@ void install_exit_trap ()
             std::cerr.flush();
             erf_flush_fortran_units();
             std::fflush(nullptr);
-            std::fputs("ERF: exit() was called while AMReX was still initialised, so the run "
+            std::fputs("ERF: exit() was called while AMReX was still initialized, so the run "
                        "stopped before finishing; the reason should be printed above (a "
                        "Fortran STOP in a coupled library such as Noah-MP, an error exit in "
                        "ERF, or an amrex::Abort under an MPI whose MPI_Abort calls exit()). "
@@ -236,8 +289,8 @@ void install_exit_trap ()
 int main (int argc, char* argv[])
 {
 
-// For the early exits below, which all come before amrex::Initialize (and, with
-// WW3 coupling, before amrex::MPMD::Initialize): MPI is ours to finalize.
+// For the early exits below, which all come before amrex::Initialize: MPI is ours
+// to finalize.
 auto finalize_mpi_and_return = [](int code) {
 #ifdef AMREX_USE_MPI
     MPI_Finalize();
@@ -261,6 +314,12 @@ auto finalize_mpi_and_return = [](int code) {
         return finalize_mpi_and_return(1);
     }
 
+    for (auto i = 1; i < argc; i++) {
+        if (std::string(argv[i]) == "--validate-input") {
+            return finalize_mpi_and_return(erf_preflight::run(argc, argv));
+        }
+    }
+
     // Look for "-h" or "--help" flag and print usage
     for (auto i = 1; i < argc; i++) {
         const std::string param(argv[i]);
@@ -273,8 +332,21 @@ auto finalize_mpi_and_return = [](int code) {
 
     if (argc >= 2) {
         for (auto i = 1; i < argc; i++) {
-            if (std::string(argv[i]) == "--describe") {
-                ERF::writeBuildInfo(std::cout);
+            const std::string option(argv[i]);
+            if (option == "--describe" || option == "--describe-json" || option == "--describe-yaml") {
+                int rank = 0;
+#ifdef AMREX_USE_MPI
+                MPI_Comm_rank(MPI_COMM_WORLD, &rank);
+#endif
+                if (rank == 0) {
+                    if (option == "--describe-json") {
+                        ERF::writeBuildInfoJSON(std::cout);
+                    } else if (option == "--describe-yaml") {
+                        ERF::writeBuildInfoYAML(std::cout);
+                    } else {
+                        ERF::writeBuildInfo(std::cout);
+                    }
+                }
                 return finalize_mpi_and_return(0);
             }
         }
@@ -290,12 +362,7 @@ auto finalize_mpi_and_return = [](int code) {
         return finalize_mpi_and_return(1);
     }
 
-#ifdef ERF_USE_WW3_COUPLING
-    MPI_Comm comm = amrex::MPMD::Initialize(argc, argv);
-    amrex::Initialize(argc,argv,true,comm,add_par);
-#else
     amrex::Initialize(argc,argv,true,MPI_COMM_WORLD,add_par);
-#endif
 
     install_exit_trap();
 
@@ -303,14 +370,6 @@ auto finalize_mpi_and_return = [](int code) {
     if (argc > 1 && std::string(argv[1]).find('=') == std::string::npos) {
         CheckForDuplicateInputs(argv[1]);
     }
-
-#ifdef ERF_USE_KOKKOS
-    // Initialize kokkos
-    if (!Kokkos::is_initialized()) {
-        Kokkos::initialize(Kokkos::InitializationSettings()
-                           .set_device_id(amrex::Gpu::Device::deviceId()));
-    }
-#endif
 
     // Save the inputs file name for later.
     if (!strchr(argv[1], '=')) {
@@ -346,21 +405,17 @@ auto finalize_mpi_and_return = [](int code) {
 
     // destroy timer for profiling
     BL_PROFILE_VAR_STOP(pmain);
-#ifdef ERF_USE_WW3_COUPLING
-    MPI_Barrier(MPI_COMM_WORLD);
-#endif
 
 #ifdef ERF_USE_KOKKOS
-    Kokkos::finalize();
+    // Kokkos is initialized only by what uses it (the Kokkos backend of RRTMGP), so
+    // only then is it finalized; by now everything that holds Kokkos views is gone
+    if (Kokkos::is_initialized()) {
+        Kokkos::finalize();
+    }
 #endif
 
     amrex::Finalize();
 #ifdef AMREX_USE_MPI
-#ifdef ERF_USE_WW3_COUPLING
-    // MPI was initialized above, before amrex::MPMD::Initialize, so MPMD::Finalize
-    // frees its communicator but leaves MPI_Finalize to us.
-    amrex::MPMD::Finalize();
-#endif
     MPI_Finalize();
 #endif
 }

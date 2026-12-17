@@ -14,7 +14,7 @@ using namespace amrex;
 
 #ifdef ERF_USE_NETCDF
 
-namespace {
+namespace erf_detail_ReadFromMetgrid {
 
 void
 canonicalize_metgrid_missing_values (const std::string& fname,
@@ -80,6 +80,7 @@ canonicalize_metgrid_missing_values (const std::string& fname,
 }
 
 } // namespace
+using namespace erf_detail_ReadFromMetgrid;
 
 Box
 read_subdomain_from_metgrid (int /*lev*/, const std::string& fname, int& ratio, int& klo, int& khi)
@@ -135,6 +136,8 @@ read_from_metgrid (int lev, int /*itime*/,
 {
     Print() << "Loading header data from NetCDF file at level " << lev << std::endl;
 
+    int NC_nlev = 0; // the number of met_em levels
+
     if (ParallelDescriptor::IOProcessor()) {
         auto ncf = ncutils::NCFile::open(fname, NC_CLOBBER | NC_NETCDF4);
 
@@ -148,6 +151,17 @@ read_from_metgrid (int lev, int /*itime*/,
             std::vector<Real> attr;
             ncf.get_attr("DX", attr); NC_dx = attr[0];
             ncf.get_attr("DY", attr); NC_dy = attr[0];
+        }
+
+        // Count the levels from GHT itself, (Time, levels, south_north, west_east), rather
+        // than from the name of its level dimension, so that a file whose dimension is not
+        // called num_metgrid_levels is still read in full
+        if (ncf.has_var("GHT")) {
+            const std::vector<size_t> shape = ncf.var("GHT").shape();
+            if (shape.size() == 4) { NC_nlev = static_cast<int>(shape[1]); }
+        }
+        if (NC_nlev == 0 && ncf.has_dim("num_metgrid_levels")) {
+            NC_nlev = static_cast<int>(ncf.dim("num_metgrid_levels").len());
         }
 
         ncf.close();
@@ -196,6 +210,15 @@ read_from_metgrid (int lev, int /*itime*/,
     ParallelDescriptor::Bcast(&NC_epochTime, 1, ioproc);
     ParallelDescriptor::Bcast(&NC_dx,        1, ioproc);
     ParallelDescriptor::Bcast(&NC_dy,        1, ioproc);
+    ParallelDescriptor::Bcast(&NC_nlev,      1, ioproc);
+
+    if (NC_nlev <= 0) {
+        Abort("Could not find the number of levels of GHT in " + fname);
+    }
+    if (NC_nlev > METGRID_MAX_LEVELS) {
+        Abort(fname + " has " + std::to_string(NC_nlev) + " levels; the metgrid interpolation "
+              "holds at most " + std::to_string(METGRID_MAX_LEVELS));
+    }
 
     // The date string, so that every rank has the same value
     int date_len = ParallelDescriptor::IOProcessor() ? static_cast<int>(NC_dateTime.size()) : 0;
@@ -234,8 +257,16 @@ read_from_metgrid (int lev, int /*itime*/,
     // Read the netcdf file and fill these FABs
     Print() << "Building initial FABS from file " << fname << std::endl;
 
+    // The met_em levels have nothing to do with ERF's cells in z, but the reader takes the
+    // levels 0 .. min(domain.bigEnd(2), levels-1) of a 3D field, so ask it for all of them.
+    // With only nz+1 of them, a file written top-down (model-level input such as HRRR's native
+    // levels) kept the surface and its highest levels and lost the lowest, and one written
+    // bottom-up lost its highest, which with few cells in z can lie below the model top.
+    Box read_domain = domain;
+    read_domain.setBig(2, std::max(domain.bigEnd(2), domain.smallEnd(2) + NC_nlev - 1));
+
     Vector<int> success; success.resize(NC_fabs.size());
-    BuildFABsFromNetCDFFile<FArrayBox,Real>(domain, fname, NC_fnames, NC_fdim_types, NC_fabs, success);
+    BuildFABsFromNetCDFFile<FArrayBox,Real>(read_domain, fname, NC_fnames, NC_fdim_types, NC_fabs, success);
 
     for (int i = 0; i < success.size(); ++i) {
         if (success[i] != 1) { continue; }
@@ -274,6 +305,7 @@ read_from_metgrid (int lev, int /*itime*/,
     // Read the netcdf file and fill these IABs
     Print() << "Building initial IABS from file " << fname << std::endl;
     Vector<int> success_i; success_i.resize(NC_iabs.size());
+    // LANDMASK is 2D, so ERF's domain (rather than read_domain) is right here
     BuildFABsFromNetCDFFile<IArrayBox,int>(domain, fname, NC_inames, NC_idim_types, NC_iabs, success_i);
     for (int i = 0; i < success_i.size(); i++) {
         flag_lmask = (NC_inames[i] == "LANDMASK" && success_i[i] == 1) ? 1 : 0;
@@ -285,24 +317,7 @@ read_from_metgrid (int lev, int /*itime*/,
     Print() << " flag_msf:   " << flag_msf << std::endl;
     Print() << " flag_lmask: " << flag_lmask << std::endl;
 
-    // TODO: FIND OUT IF WE NEED TO DIVIDE VELS BY MAPFAC
-    //
-    // Convert the velocities using the map factors
-    //
-    //const Box& uubx = NC_xvel_fab.box();
-    // const Array4<Real>    u_arr = NC_xvel_fab.array();
-    // const Array4<Real> msfu_arr = NC_msfu_fab.array();
-    //ParallelFor(uubx, [=] AMREX_GPU_DEVICE (int , int , int )
-    //{
-    //    u_arr(i,j,k) /= msfu_arr(i,j,0);
-    //});
-
-    //const Box& vvbx = NC_yvel_fab.box();
-    // const Array4<Real>    v_arr = NC_yvel_fab.array();
-    // const Array4<Real> msfv_arr = NC_msfv_fab.array();
-    //ParallelFor(vvbx, [=] AMREX_GPU_DEVICE (int , int , int )
-    //{
-    //    v_arr(i,j,k) /= msfv_arr(i,j,0);
-    //});
+    // The met_em winds are physical (grid-relative) velocities, which is what ERF's
+    // xvel and yvel hold, so they are not divided by the map factors
 }
 #endif // ERF_USE_NETCDF

@@ -2,7 +2,7 @@
 
 using namespace amrex;
 
-namespace {
+namespace erf_detail_AdvanceLSM {
 
 void update_slm_precipitation (MultiFab& precip,
                                const SurfacePrecipAccumulationSources& sources,
@@ -46,6 +46,7 @@ void update_slm_precipitation (MultiFab& precip,
 }
 
 }
+using namespace erf_detail_AdvanceLSM;
 
 void ERF::advance_lsm (int lev,
                        MultiFab& cons_in,
@@ -54,6 +55,7 @@ void ERF::advance_lsm (int lev,
                        const double& time,
                        const double& dt_advance)
 {
+    BL_PROFILE("ERF::advance_lsm()");
     if (solverChoice.lsm_type != LandSurfaceType::None) {
         // Fill boundaries before getting cell-centered velocities
         xvel_in.FillBoundary(geom[lev].periodicity());
@@ -70,6 +72,7 @@ void ERF::advance_lsm (int lev,
             lsm.set_LSM_precip_input(lev, precip[lev].get());
         }
 
+        lsm.set_LSM_latitude_input(lev, lat_m[lev].get());
         lsm.set_LSM_terrain_inputs(lev, tsk_lev, lmask_lev);
         if (solverChoice.lsm_type == LandSurfaceType::NOAHMP) {
             // Typed surface-precip accumulation sources from the active microphysics
@@ -82,11 +85,15 @@ void ERF::advance_lsm (int lev,
             const SurfacePrecipAccumulationSources precip_sources =
                 micro ? micro->Get_Surface_Precip_Accumulation_Ptrs(lev)
                       : SurfacePrecipAccumulationSources{};
+            // The land model alone, apart from the halo fills around it, so a profile
+            // separates the land-point work from the communication.
+            BL_PROFILE("ERF::advance_lsm()::scheme");
             lsm.Advance(lev, cons_in, xvel_in, yvel_in,
                         SFS_hfx3_lev[lev].get(), SFS_q1fx3_lev[lev].get(),
                         precip_sources, time, dt_advance, istep[0],
                         lsm.Get_LSM_Update_Status(0), z_phys_nd[lev].get());
         } else {
+            BL_PROFILE("ERF::advance_lsm()::scheme");
             lsm.Advance(lev, dt_advance, t_new[lev], start_time);
         }
         lsm.Update_State_Vars_Lev(lev, cons_in);

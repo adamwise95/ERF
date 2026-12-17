@@ -2,6 +2,7 @@
 #include <cmath>
 #include <filesystem>
 #include <fstream>
+#include <limits>
 #include <memory>
 #include <string>
 #include <utility>
@@ -17,6 +18,7 @@
 #include <AMReX_RealBox.H>
 #include <AMReX_Reduce.H>
 #include <AMReX_Utility.H>
+#include <AMReX_VisMF.H>
 
 #include <gtest/gtest.h>
 
@@ -85,13 +87,14 @@ void set_category_ramps (amrex::MultiFab& veg, amrex::MultiFab& soil)
 }
 
 /**
- * Returns the largest flux magnitude found at the non-land cells of a mask.
+ * Returns how many non-land cells of a mask hold a flux other than lsm_undefined,
+ * i.e. how many of them SLM wrote to.
  */
-amrex::Real max_flux_at_non_land_cells (const amrex::MultiFab& flux_mf,
-                                        const amrex::iMultiFab& landmask)
+int count_written_non_land_cells (const amrex::MultiFab& flux_mf,
+                                  const amrex::iMultiFab& landmask)
 {
-    amrex::ReduceOps<amrex::ReduceOpMax> reduce_op;
-    amrex::ReduceData<amrex::Real> reduce_data(reduce_op);
+    amrex::ReduceOps<amrex::ReduceOpSum> reduce_op;
+    amrex::ReduceData<int> reduce_data(reduce_op);
     using ReduceTuple = typename decltype(reduce_data)::Type;
 
     for (amrex::MFIter mfi(flux_mf, amrex::TilingIfNotGPU()); mfi.isValid(); ++mfi) {
@@ -100,13 +103,13 @@ amrex::Real max_flux_at_non_land_cells (const amrex::MultiFab& flux_mf,
         const auto mask = landmask.const_array(mfi);
         reduce_op.eval(bx, reduce_data,
                        [=] AMREX_GPU_DEVICE (int i, int j, int k) -> ReduceTuple {
-            return (mask(i, j, k) == 0) ? amrex::Math::abs(flux(i, j, k)) : amrex::Real(0.0);
+            return (mask(i, j, k) == 0 && flux(i, j, k) != lsm_undefined) ? 1 : 0;
         });
     }
 
-    amrex::Real max_flux = amrex::get<0>(reduce_data.value());
-    amrex::ParallelDescriptor::ReduceRealMax(max_flux);
-    return max_flux;
+    int count = amrex::get<0>(reduce_data.value());
+    amrex::ParallelDescriptor::ReduceIntSum(count);
+    return count;
 }
 
 struct SLMTestState {
@@ -147,6 +150,119 @@ struct SLMTestState {
     }
 };
 
+/**
+ * Points SLM at the Noah-MP table for the lifetime of the object, which initialization from
+ * WRFInput or metgrid requires, and removes the settings afterwards.
+ */
+class ScopedSLMParameterFile
+{
+public:
+    ScopedSLMParameterFile ()
+    {
+        const std::filesystem::path table =
+            std::filesystem::path(__FILE__).parent_path() / ".." / ".." / ".." / ".." /
+            "Submodules" / "Noah-MP" / "parameters" / "NoahmpTable.TBL";
+        amrex::ParmParse pp("slm");
+        pp.add("use_parameter_file", true);
+        pp.add("parameter_file", table.lexically_normal().string());
+    }
+
+    ~ScopedSLMParameterFile ()
+    {
+        amrex::ParmParse pp("slm");
+        pp.remove("use_parameter_file");
+        pp.remove("parameter_file");
+    }
+};
+
+/**
+ * Makes amrex::Abort throw amrex::RuntimeError for the life of the object.
+ */
+class ScopedThrowOnAbort
+{
+public:
+    ScopedThrowOnAbort () : m_saved(amrex::system::throw_exception)
+    {
+        amrex::system::throw_exception = true;
+    }
+    ~ScopedThrowOnAbort () { amrex::system::throw_exception = m_saved; }
+    ScopedThrowOnAbort (const ScopedThrowOnAbort&) = delete;
+    ScopedThrowOnAbort& operator= (const ScopedThrowOnAbort&) = delete;
+
+private:
+    bool m_saved;
+};
+
+/**
+ * Vegetation parameters that init_landtype must take from the MODIS block of NoahmpTable.TBL.
+ */
+struct ExpectedLandParams {
+    int landtype;
+    amrex::Real ztop;
+    amrex::Real z0;
+    amrex::Real khai_l;
+    amrex::Real rc_min;
+    amrex::Real rgl;
+    amrex::Real hs_rc;
+    int vegetype;
+};
+
+const std::vector<ExpectedLandParams>& expected_land_params ()
+{
+    static const std::vector<ExpectedLandParams> params{
+        { 1, 20.0, 1.09,  0.010, 125.0,  30.0, 47.35, 1},
+        { 2, 20.0, 1.10,  0.010, 150.0,  30.0, 41.69, 1},
+        { 3, 18.0, 0.85,  0.010, 150.0,  30.0, 47.35, 1},
+        { 4, 16.0, 0.80,  0.250, 100.0,  30.0, 54.53, 1},
+        { 5, 16.0, 0.80,  0.250, 125.0,  30.0, 51.93, 1},
+        { 6,  1.1, 0.20,  0.010, 300.0, 100.0, 42.00, 1},
+        { 7,  1.1, 0.06,  0.010, 170.0, 100.0, 39.18, 1},
+        { 8, 13.0, 0.60,  0.010, 300.0, 100.0, 42.00, 1},
+        { 9, 10.0, 0.50,  0.010,  70.0,  65.0, 54.53, 1},
+        {10,  1.0, 0.12, -0.300,  40.0, 100.0, 36.35, 1},
+        {11,  5.0, 0.30, -0.025,  70.0,  65.0, 55.97, 1},
+        {12,  2.0, 0.15, -0.300,  40.0, 100.0, 36.25, 1},
+        {13, 10.0, 1.00, -0.300,   0.0,   0.0,  0.0,  0},
+        {14,  1.5, 0.14, -0.300,  40.0, 100.0, 36.25, 1},
+        {18,  4.0, 0.30,  0.250, 150.0, 100.0, 42.00, 1},
+        {19,  2.0, 0.20,  0.250, 150.0, 100.0, 42.00, 1},
+        {20,  0.5, 0.03,  0.250, 200.0, 100.0, 42.00, 1}};
+    return params;
+}
+
+/**
+ * Reads a 2D field that SLM wrote to a checkpoint and returns its minimum and maximum.
+ */
+std::pair<amrex::Real, amrex::Real>
+read_checkpoint_range (const std::filesystem::path& checkpoint, const int lev,
+                       const std::string& name)
+{
+    amrex::MultiFab mf;
+    // VisMF only splits paths on '/', so avoid the backslashes std::filesystem uses on Windows
+    amrex::VisMF::Read(mf, (checkpoint / ("Level_" + std::to_string(lev)) /
+                            ("SLM_" + name)).generic_string());
+    return {mf.min(0), mf.max(0)};
+}
+
+/**
+ * Returns the value of an SLM field at one cell, from whichever rank owns it. The cell may
+ * be in a z ghost layer, as the surface plane k = 0 is.
+ */
+amrex::Real value_at (const amrex::MultiFab& mf, const amrex::IntVect& iv)
+{
+    amrex::Real v = std::numeric_limits<amrex::Real>::lowest();
+    for (amrex::MFIter mfi(mf); mfi.isValid(); ++mfi) {
+        if (amrex::grow(mfi.validbox(), 2, mf.nGrow(2)).contains(iv)) {
+            amrex::FArrayBox fab(amrex::Box(iv, iv), 1, amrex::The_Pinned_Arena());
+            fab.copy<amrex::RunOn::Device>(mf[mfi], amrex::Box(iv, iv), 0, amrex::Box(iv, iv), 0, 1);
+            amrex::Gpu::streamSynchronize();
+            v = fab(iv);
+        }
+    }
+    amrex::ParallelDescriptor::ReduceRealMax(v);
+    return v;
+}
+
 void configure_slm_parameters ()
 {
     amrex::ParmParse pp("slm");
@@ -171,6 +287,20 @@ void configure_slm_parameters ()
         amrex::Real(0.0), amrex::Real(0.0), amrex::Real(0.0),
         amrex::Real(0.0), amrex::Real(0.0), amrex::Real(0.0),
         amrex::Real(1.0)});
+}
+
+/**
+ * Sets one cell of an SLM field (all ranks call it; the rank that owns the cell sets it).
+ */
+void set_cell_value (amrex::MultiFab& mf, const amrex::IntVect& iv, const amrex::Real value)
+{
+    for (amrex::MFIter mfi(mf); mfi.isValid(); ++mfi) {
+        if (!mfi.validbox().contains(iv)) { continue; }
+        auto arr = mf.array(mfi);
+        amrex::ParallelFor(amrex::Box(iv, iv), [=] AMREX_GPU_DEVICE (int i, int j, int k) noexcept {
+            arr(i, j, k) = value;
+        });
+    }
 }
 
 amrex::BoxArray make_surface_box_array (const amrex::BoxArray& soil_boxes)
@@ -392,6 +522,13 @@ protected:
     SolverChoice solver_choice;
     LandSurface land_surface;
 };
+
+void advance_land_level (LandSurface& land_surface, SLMTestState& state, int nsteps,
+                         amrex::Real time_offset = amrex::Real(0.0),
+                         int terrain_landmask = 1,
+                         const amrex::MultiFab* latitude = nullptr,
+                         amrex::Real start_time = amrex::Real(0.0));
+void set_level_atmosphere (SLMTestState& state);
 
 TEST_F(SLMInterfaceTest, ExposesCurrentStateAndFluxContract)
 {
@@ -831,7 +968,9 @@ TEST_F(SLMInterfaceTest, AdvancesMixedLandAndNonLandCells)
     ASSERT_FALSE(q_flux->contains_nan());
     ASSERT_FALSE(olen->contains_nan());
 
-    EXPECT_EQ(max_flux_at_non_land_cells(*t_flux, *landmask[0][0]), amrex::Real(0.0));
+    // SLM fluxes start at lsm_undefined and SLM never writes them at non-land cells,
+    // so the SurfaceLayer falls back to MOST there
+    EXPECT_EQ(count_written_non_land_cells(*t_flux, *landmask[0][0]), 0);
 }
 
 TEST_F(SLMInterfaceTest, AcceptsNonIntegralAndRestartLikeTimes)
@@ -935,6 +1074,7 @@ TEST_F(SLMInterfaceTest, InitializesIndependentMultilevelSLMState)
 
 TEST_F(SLMInterfaceTest, TransfersRawInputStateFromLevelZero)
 {
+    ScopedSLMParameterFile parameter_file;
     initialize_multilevel(2, InitType::WRFInput);
     seed_transfer_state(0, amrex::Real(285.0), amrex::Real(290.0),
                         amrex::Real(0.4), amrex::Real(3.0));
@@ -958,6 +1098,7 @@ TEST_F(SLMInterfaceTest, TransfersRawInputStateFromLevelZero)
 // on a coastline become 12, cropland).
 TEST_F(SLMInterfaceTest, TransfersCategoriesPiecewiseConstant)
 {
+    ScopedSLMParameterFile parameter_file;
     initialize_multilevel(3, InitType::WRFInput);
 
     // On level 1 (4 x 4) a ramp of categories 1, 4, 7, 10 in x for the vegetation type and
@@ -991,6 +1132,51 @@ TEST_F(SLMInterfaceTest, TransfersCategoriesPiecewiseConstant)
         }
     }
     EXPECT_GT(n_checked, 0);
+}
+
+// Motivation (erf-model/ERF#5558): SLM keeps the vegetation fraction and its range in the
+// surface plane k = 0 and the top soil layer, but a level made from another gets only the soil
+// layers. The k = 0 plane kept the 1 (fraction) and 0 (range) of Init, and the fraction 1 was
+// then copied over the transferred one, so the canopy covered every cell of the new level.
+// The source differs across its two columns of coarse cells, so each fine cell must also take
+// its own coarse cell's side.
+TEST_F(SLMInterfaceTest, ProcessedTransferKeepsTheVegetationFraction)
+{
+    initialize_multilevel(2);
+    seed_transfer_state(0, amrex::Real(290.0), amrex::Real(290.0),
+                        amrex::Real(0.3), amrex::Real(0.0));
+    struct Field { const char* name; amrex::Real west, east; };
+    const Field fields[] = {{"veg_frac", 0.30, 0.50}, {"veg_frac_min", 0.10, 0.20},
+                            {"veg_frac_max", 0.60, 0.80}};
+    for (const Field& f : fields) {
+        auto* mf = get_slm_data(land_surface, 0, f.name);
+        for (int j = 0; j < 2; ++j) {
+            set_cell_value(*mf, amrex::IntVect(AMREX_D_DECL(0, j, -1)), f.west);
+            set_cell_value(*mf, amrex::IntVect(AMREX_D_DECL(1, j, -1)), f.east);
+        }
+    }
+
+    land_surface.Initialize_From_Source(1, 0, amrex::IntVect(2),
+                                         LSMTransferMode::ProcessedState);
+
+    for (const Field& f : fields) {
+        const auto* mf = get_slm_data(land_surface, 1, f.name);
+        amrex::Real west_max = std::numeric_limits<amrex::Real>::lowest();
+        amrex::Real east_min = std::numeric_limits<amrex::Real>::max();
+        for (int i = 0; i < 4; ++i) {
+            for (int j = 0; j < 4; ++j) {
+                const amrex::Real top = value_at(*mf, amrex::IntVect(AMREX_D_DECL(i, j, -1)));
+                const amrex::Real sfc = value_at(*mf, amrex::IntVect(AMREX_D_DECL(i, j, 0)));
+                EXPECT_EQ(sfc, top) << f.name << " at (" << i << ", " << j << ")";
+                EXPECT_GE(top, f.west) << f.name << " at (" << i << ", " << j << ")";
+                EXPECT_LE(top, f.east) << f.name << " at (" << i << ", " << j << ")";
+                if (i < 2) { west_max = std::max(west_max, top); }
+                else       { east_min = std::min(east_min, top); }
+            }
+        }
+        // The fine cells over the west coarse column are not the east column's values
+        EXPECT_LT(west_max, east_min) << f.name;
+    }
 }
 
 TEST_F(SLMInterfaceTest, TransfersProcessedStateFromLevelZero)
@@ -1129,6 +1315,802 @@ TEST_F(SLMInterfaceTest, ReadsDirectSLMCheckpointIntoFreshSLM)
     }
 
     std::filesystem::remove_all(checkpoint);
+}
+
+// Motivation: SLM used to remap every WRF land category above 16 to 14.  Each category now
+// reaches init_landtype unchanged and takes its parameters from the Noah-MP MODIS table.
+TEST_F(SLMInterfaceTest, LandTypesTakeParametersFromNoahMPTable)
+{
+    const std::filesystem::path checkpoint = erf_gtest_temp_path("erf_slm_unit_landtypes");
+    const amrex::Real tol = amrex::Real(1.0e-5);
+
+    for (const auto& expected : expected_land_params()) {
+        initialize_multilevel(2);
+        seed_transfer_state(0, amrex::Real(290.0), amrex::Real(290.0),
+                            amrex::Real(0.4), amrex::Real(0.0));
+        get_slm_data(land_surface, 0, "vegtype")->setVal(expected.landtype);
+        land_surface.Initialize_From_Source(1, 0, amrex::IntVect(2),
+                                             LSMTransferMode::ProcessedState);
+
+        std::filesystem::remove_all(checkpoint);
+        std::filesystem::create_directories(checkpoint / "Level_1");
+        land_surface.WriteCheckpoint(1, checkpoint.string());
+
+        const std::string label = "landtype " + std::to_string(expected.landtype);
+        const std::vector<std::pair<std::string, amrex::Real>> fields{
+            {"landtype", amrex::Real(expected.landtype)},
+            {"ztop", expected.ztop},
+            {"z0_sfc", expected.z0},
+            {"Khai_L", expected.khai_l},
+            {"Rc_min", expected.rc_min},
+            {"Rgl", expected.rgl},
+            {"hs_rc", expected.hs_rc}};
+        for (const auto& [name, value] : fields) {
+            const auto [lo, hi] = read_checkpoint_range(checkpoint, 1, name);
+            EXPECT_NEAR(lo, value, tol) << name << " min for " << label;
+            EXPECT_NEAR(hi, value, tol) << name << " max for " << label;
+        }
+
+        const auto [disp_lo, disp_hi] = read_checkpoint_range(checkpoint, 1, "disp_hgt");
+        EXPECT_NEAR(disp_lo, amrex::Real(0.65) * expected.ztop, tol) << label;
+        EXPECT_NEAR(disp_hi, amrex::Real(0.65) * expected.ztop, tol) << label;
+
+        if (expected.vegetype == 1) {
+            // A vegetated type has a nonzero Rgl, so the radiation stress term cannot divide by zero
+            EXPECT_GT(read_checkpoint_range(checkpoint, 1, "Rgl").first, amrex::Real(0.0)) << label;
+        }
+    }
+    std::filesystem::remove_all(checkpoint);
+}
+
+// Motivation (erf-model/ERF#5557): WRF's urban local climate zones (LU_INDEX and IVGTYP
+// 51-61, from use_wudapt_lcz) stopped SLM at the start. They are urban, so SLM takes them as
+// urban and built-up (class 13), also on a level made from it, and also when that level is
+// made from one whose categories were never normalized; vegtype then holds class 13 too,
+// since radiation_noahmp indexes its tables with it. A category that is neither MODIS nor a
+// zone, or is not finite, still stops the run.
+TEST_F(SLMInterfaceTest, UrbanLocalClimateZonesAreUrban)
+{
+    ScopedSLMParameterFile parameter_file;
+    ScopedThrowOnAbort throw_on_abort;
+    const amrex::IntVect top_lcz(AMREX_D_DECL(0, 0, -1));
+    const amrex::IntVect top_grass(AMREX_D_DECL(1, 1, -1));
+
+    for (const int zone : {51, 55, 61}) {
+        initialize_multilevel(2, InitType::WRFInput);
+        auto& level = *multilevel_states[0];
+        level.cons.setVal(amrex::Real(1.0), Rho_comp, 1);
+        level.cons.setVal(amrex::Real(300.0), RhoTheta_comp, 1);
+        level.cons.setVal(amrex::Real(0.01), RhoQ1_comp, 1);
+        seed_transfer_state(0, amrex::Real(295.0), amrex::Real(295.0),
+                            amrex::Real(0.2), amrex::Real(0.0));
+        // The category is in the top soil layer, where the wrfinput reader writes it; the
+        // fourth column stays grassland
+        auto* vegtype = get_slm_data(land_surface, 0, "vegtype");
+        for (const auto& iv : {top_lcz, amrex::IntVect(AMREX_D_DECL(1, 0, -1)),
+                               amrex::IntVect(AMREX_D_DECL(0, 1, -1))}) {
+            set_cell_value(*vegtype, iv, amrex::Real(zone));
+        }
+
+        testing::internal::CaptureStdout();
+        land_surface.Update_Lsm_Vars_Lev(0, level.cons, level.uvel, level.vvel);
+        const std::string log = testing::internal::GetCapturedStdout();
+
+        EXPECT_EQ(value_at(*vegtype, top_lcz), amrex::Real(13.0)) << "zone " << zone;
+        EXPECT_EQ(value_at(*vegtype, top_grass), amrex::Real(10.0)) << "zone " << zone;
+        if (amrex::ParallelDescriptor::IOProcessor()) {
+            EXPECT_NE(log.find("hold a WRF urban local climate zone (51-61)"), std::string::npos)
+                << log;
+        }
+
+        EXPECT_NO_THROW(land_surface.Initialize_From_Source(1, 0, amrex::IntVect(2),
+                                                            LSMTransferMode::ProcessedState))
+            << "zone " << zone;
+        EXPECT_EQ(value_at(*get_slm_data(land_surface, 1, "vegtype"),
+                           amrex::IntVect(AMREX_D_DECL(0, 0, -1))), amrex::Real(13.0))
+            << "zone " << zone;
+    }
+
+    // A level made from one that still holds the zone as read
+    for (const int zone : {51, 61}) {
+        initialize_multilevel(2, InitType::WRFInput);
+        seed_transfer_state(0, amrex::Real(295.0), amrex::Real(295.0),
+                            amrex::Real(0.2), amrex::Real(0.0));
+        set_cell_value(*get_slm_data(land_surface, 0, "vegtype"), top_lcz, amrex::Real(zone));
+        EXPECT_NO_THROW(land_surface.Initialize_From_Source(1, 0, amrex::IntVect(2),
+                                                            LSMTransferMode::ProcessedState))
+            << "zone " << zone;
+        EXPECT_EQ(value_at(*get_slm_data(land_surface, 1, "vegtype"), top_lcz), amrex::Real(13.0))
+            << "zone " << zone << " made from a level that was not normalized";
+    }
+
+    {
+        initialize_multilevel(1, InitType::WRFInput);
+        seed_transfer_state(0, amrex::Real(295.0), amrex::Real(295.0),
+                            amrex::Real(0.2), amrex::Real(0.0));
+        set_cell_value(*get_slm_data(land_surface, 0, "vegtype"), top_lcz,
+                       std::numeric_limits<amrex::Real>::quiet_NaN());
+        auto& level = *multilevel_states[0];
+        try {
+            land_surface.Update_Lsm_Vars_Lev(0, level.cons, level.uvel, level.vvel);
+            ADD_FAILURE() << "expected an abort for a NaN vegetation category";
+        } catch (const amrex::RuntimeError& e) {
+            const std::string msg(e.what());
+            EXPECT_NE(msg.find("1 cells of level 0 hold others, none of them finite"),
+                      std::string::npos) << msg;
+        }
+    }
+
+    for (const int bad : {22, 50, 62}) {
+        initialize_multilevel(1, InitType::WRFInput);
+        seed_transfer_state(0, amrex::Real(295.0), amrex::Real(295.0),
+                            amrex::Real(0.2), amrex::Real(0.0));
+        auto* vegtype = get_slm_data(land_surface, 0, "vegtype");
+        set_cell_value(*vegtype, top_lcz, amrex::Real(bad));
+        auto& level = *multilevel_states[0];
+        try {
+            land_surface.Update_Lsm_Vars_Lev(0, level.cons, level.uvel, level.vvel);
+            ADD_FAILURE() << "expected an abort for vegetation category " << bad;
+        } catch (const amrex::RuntimeError& e) {
+            const std::string msg(e.what());
+            EXPECT_NE(msg.find("urban local climate zone 51-61; 1 cells of level 0 hold others, "
+                               "from " + std::to_string(bad) + " to " + std::to_string(bad)),
+                      std::string::npos) << msg;
+        }
+    }
+}
+
+TEST_F(SLMInterfaceTest, CanopyWaterCapacityUsesLAIAndSAIOnly)
+{
+    initialize_multilevel(2);
+    seed_transfer_state(0, amrex::Real(290.0), amrex::Real(290.0),
+                        amrex::Real(0.4), amrex::Real(0.0));
+    land_surface.Initialize_From_Source(1, 0, amrex::IntVect(2),
+                                         LSMTransferMode::ProcessedState);
+
+    // seed_transfer_state sets LAI to 2 and SAI starts at 0, so no trunk term from
+    // canopy height and basal area is added
+    const std::filesystem::path checkpoint = erf_gtest_temp_path("erf_slm_unit_mwmx");
+    std::filesystem::remove_all(checkpoint);
+    std::filesystem::create_directories(checkpoint / "Level_1");
+    land_surface.WriteCheckpoint(1, checkpoint.string());
+
+    const auto [lo, hi] = read_checkpoint_range(checkpoint, 1, "mw_mx");
+    EXPECT_NEAR(lo, amrex::Real(0.2), amrex::Real(1.0e-6));
+    EXPECT_NEAR(hi, amrex::Real(0.2), amrex::Real(1.0e-6));
+    std::filesystem::remove_all(checkpoint);
+}
+
+TEST_F(SLMInterfaceTest, CheckpointOmitsRemovedBAIAndAlbedoFields)
+{
+    const std::filesystem::path checkpoint = erf_gtest_temp_path("erf_slm_unit_removed");
+    std::filesystem::remove_all(checkpoint);
+    std::filesystem::create_directories(checkpoint / "Level_0");
+    land_surface.WriteCheckpoint(0, checkpoint.string());
+
+    const std::filesystem::path level = checkpoint / "Level_0";
+    EXPECT_TRUE(std::filesystem::exists(level / "SLM_ztop_H"));
+    for (const char* removed : {"BAI", "albedovis_v", "albedonir_v", "albedovis_s",
+                                "albedonir_s"}) {
+        EXPECT_FALSE(std::filesystem::exists(level / (std::string("SLM_") + removed + "_H")))
+            << removed;
+    }
+    std::filesystem::remove_all(checkpoint);
+}
+
+TEST_F(SLMInterfaceTest, InitialSurfaceAlbedosAreDefault)
+{
+    land_surface.Update_Lsm_Vars_Lev(0, state->cons, state->uvel, state->vvel);
+    for (const char* name : {"alb_nir_sfc", "alb_vis_sfc", "alb_nir_sfc_diff",
+                             "alb_vis_sfc_diff"}) {
+        const auto* albedo = get_slm_data(land_surface, 0, name);
+        int n_checked = 0;
+        for (amrex::MFIter mfi(*albedo); mfi.isValid(); ++mfi) {
+            if (mfi.validbox().contains(amrex::IntVect(AMREX_D_DECL(0, 0, -1)))) {
+                EXPECT_NEAR(albedo->const_array(mfi)(0, 0, -1), amrex::Real(0.2),
+                            amrex::Real(1.0e-6)) << name;
+                ++n_checked;
+            }
+        }
+        EXPECT_EQ(n_checked, 1) << name;
+    }
+}
+
+TEST_F(SLMInterfaceTest, ProcessedStateRejectsCategoriesOutsideRange)
+{
+    ScopedThrowOnAbort throw_on_abort;
+    for (const int bad : {-1, 22}) {
+        initialize_multilevel(2);
+        seed_transfer_state(0, amrex::Real(290.0), amrex::Real(290.0),
+                            amrex::Real(0.4), amrex::Real(0.0));
+        get_slm_data(land_surface, 0, "vegtype")->setVal(bad);
+        try {
+            land_surface.Initialize_From_Source(1, 0, amrex::IntVect(2),
+                                                 LSMTransferMode::ProcessedState);
+            ADD_FAILURE() << "expected an abort for category " << bad;
+        } catch (const amrex::RuntimeError& e) {
+            EXPECT_NE(std::string(e.what()).find("[0, 21]"), std::string::npos) << e.what();
+        }
+    }
+}
+
+TEST_F(SLMInterfaceTest, WRFInputRequiresParameterFile)
+{
+    ScopedThrowOnAbort throw_on_abort;
+    for (const InitType init_type : {InitType::WRFInput, InitType::Metgrid}) {
+        try {
+            initialize_multilevel(1, init_type);
+            ADD_FAILURE() << "expected an abort without slm.use_parameter_file";
+        } catch (const amrex::RuntimeError& e) {
+            EXPECT_NE(std::string(e.what()).find("use_parameter_file"), std::string::npos)
+                << e.what();
+        }
+    }
+}
+
+TEST_F(SLMInterfaceTest, MonthlyLaiAndSaiInputsMustBeSuppliedTogether)
+{
+    ScopedThrowOnAbort throw_on_abort;
+    amrex::ParmParse pp("slm");
+    pp.add("interpolate_lai", true);
+
+    for (const char* input : {"lai", "sai"}) {
+        pp.add(input, "0.0");
+        try {
+            initialize_multilevel(1);
+            ADD_FAILURE() << "expected an abort when only slm." << input << " is supplied";
+        } catch (const amrex::RuntimeError& e) {
+            EXPECT_NE(std::string(e.what()).find("slm.lai and slm.sai"), std::string::npos)
+                << e.what();
+        }
+        pp.remove(input);
+    }
+
+    pp.remove("interpolate_lai");
+}
+
+TEST_F(SLMInterfaceTest, SeasonalLaiRejectsUsgsLandCategories)
+{
+    ScopedSLMParameterFile parameter_file;
+    ScopedThrowOnAbort throw_on_abort;
+    amrex::ParmParse pp("slm");
+    pp.add("interpolate_lai", true);
+    pp.add("veg_dataset", "usgs");
+    try {
+        initialize_multilevel(1);
+        ADD_FAILURE() << "expected an abort for USGS seasonal LAI/SAI";
+    } catch (const amrex::RuntimeError& e) {
+        EXPECT_NE(std::string(e.what()).find("interpolate_lai requires"), std::string::npos)
+            << e.what();
+    }
+    pp.remove("veg_dataset");
+    pp.remove("interpolate_lai");
+}
+
+// plt_lsm writes the WRF-compatible 3-D lai field, while plt_lsm_2D writes SLM's
+// local LAI.  The surface plane must follow the seasonal update rather than retain
+// the value copied from the initial input state. This also verifies that the
+// parameter-file climatology supplies both tables without explicit slm.lai/slm.sai.
+TEST_F(SLMInterfaceTest, SeasonalLaiSynchronizesWrfCompatibleSurfaceField)
+{
+    ScopedSLMParameterFile parameter_file;
+    amrex::ParmParse pp("slm");
+    pp.add("interpolate_lai", true);
+    initialize_multilevel(1);
+
+    auto& level = *multilevel_states[0];
+    set_level_atmosphere(level);
+    get_slm_data(land_surface, 0, "vegtype")->setVal(10.0);
+    get_slm_data(land_surface, 0, "soiltype")->setVal(1.0);
+    get_slm_data(land_surface, 0, "lai")->setVal(9.0);
+    advance_land_level(land_surface, level, 1);
+
+    const auto* lai = get_slm_data(land_surface, 0, "lai");
+    const amrex::IntVect surface(AMREX_D_DECL(0, 0, -1));
+    EXPECT_NEAR(value_at(*lai, surface), amrex::Real(0.4), amrex::Real(1.0e-6));
+
+    // Noah-MP centers its equally spaced monthly climatology values at mid-month.
+    // On 16 June at noon in its 365-day calendar, category 10 is 0.973973 of
+    // the way from May (LAI = 1.2, SAI = 0.3) to June (LAI = 3.0, SAI = 0.4).
+    const amrex::Real june_16_noon = amrex::Real(166.5 * 86400.0);
+    advance_land_level(land_surface, level, 1, june_16_noon - amrex::Real(0.3));
+    const amrex::Real may_weight = amrex::Real(5.5) - amrex::Real(12.0) * amrex::Real(166.5) / amrex::Real(365.0);
+    const amrex::Real expected_lai = may_weight * amrex::Real(1.2) +
+                                     (amrex::Real(1.0) - may_weight) * amrex::Real(3.0);
+    const amrex::Real expected_sai = may_weight * amrex::Real(0.3) +
+                                     (amrex::Real(1.0) - may_weight) * amrex::Real(0.4);
+    EXPECT_NEAR(value_at(*lai, surface), expected_lai, amrex::Real(1.0e-6));
+
+    // mw_mx is calculated from both fields, so this independently verifies that
+    // the parameter-file SAI table is loaded and interpolated with LAI.
+    const std::filesystem::path checkpoint = erf_gtest_temp_path("erf_slm_unit_seasonal_lai");
+    std::filesystem::remove_all(checkpoint);
+    std::filesystem::create_directories(checkpoint / "Level_0");
+    land_surface.WriteCheckpoint(0, checkpoint.string());
+    const auto [mw_mx_lo, mw_mx_hi] = read_checkpoint_range(checkpoint, 0, "mw_mx");
+    const amrex::Real expected_mw_mx = amrex::Real(0.1) * (expected_lai + expected_sai);
+    EXPECT_NEAR(mw_mx_lo, expected_mw_mx, amrex::Real(1.0e-6));
+    EXPECT_NEAR(mw_mx_hi, expected_mw_mx, amrex::Real(1.0e-6));
+    std::filesystem::remove_all(checkpoint);
+
+    pp.remove("interpolate_lai");
+}
+
+// Noah-MP shifts the table climatology by half a year below the equator.  Check
+// both signs in one update so a latitude field that is ignored, or a domain-wide
+// rather than per-column shift, fails the test.
+TEST_F(SLMInterfaceTest, SeasonalLaiUsesPerColumnHemisphere)
+{
+    ScopedSLMParameterFile parameter_file;
+    amrex::ParmParse pp("slm");
+    pp.add("interpolate_lai", true);
+    initialize_multilevel(1);
+
+    auto& level = *multilevel_states[0];
+    set_level_atmosphere(level);
+    get_slm_data(land_surface, 0, "vegtype")->setVal(10.0);
+    get_slm_data(land_surface, 0, "soiltype")->setVal(1.0);
+    const auto* lai = get_slm_data(land_surface, 0, "lai");
+    const amrex::BoxArray surface_boxes = make_surface_box_array(lai->boxArray());
+    amrex::MultiFab latitude(surface_boxes, lai->DistributionMap(), 1, amrex::IntVect(0));
+    latitude.setVal(amrex::Real(-30.0));
+    set_cell_value(latitude, amrex::IntVect(AMREX_D_DECL(0, 0, 0)), amrex::Real(30.0));
+
+    const amrex::Real june_16_noon = amrex::Real(166.5 * 86400.0);
+    advance_land_level(land_surface, level, 1, june_16_noon - amrex::Real(0.3), 1, &latitude);
+
+    const amrex::Real north_weight = amrex::Real(5.5) - amrex::Real(12.0) * amrex::Real(166.5) / amrex::Real(365.0);
+    const amrex::Real expected_north = north_weight * amrex::Real(1.2) +
+                                       (amrex::Real(1.0) - north_weight) * amrex::Real(3.0);
+    // A half-year shift gives day 349, which lies between November (0.5) and
+    // December (0.4) for MODIS category 10.
+    const amrex::Real south_weight = amrex::Real(11.5) - amrex::Real(12.0) * amrex::Real(349.0) / amrex::Real(365.0);
+    const amrex::Real expected_south = south_weight * amrex::Real(0.5) +
+                                       (amrex::Real(1.0) - south_weight) * amrex::Real(0.4);
+    const amrex::Real expected_north_sai = north_weight * amrex::Real(0.3) +
+                                           (amrex::Real(1.0) - north_weight) * amrex::Real(0.4);
+    const amrex::Real expected_south_sai = south_weight * amrex::Real(0.4) +
+                                           (amrex::Real(1.0) - south_weight) * amrex::Real(0.4);
+    EXPECT_NEAR(value_at(*lai, amrex::IntVect(AMREX_D_DECL(0, 0, -1))),
+                expected_north, amrex::Real(1.0e-6));
+    EXPECT_NEAR(value_at(*lai, amrex::IntVect(AMREX_D_DECL(1, 0, -1))),
+                expected_south, amrex::Real(1.0e-6));
+    // mw_mx is 0.1 * (LAI + SAI), and its extrema retain the separate north
+    // and south values in this two-column setup.  This verifies that SAI uses
+    // the same per-column phase shift even though it is not an ERF I/O field.
+    const std::filesystem::path checkpoint = erf_gtest_temp_path("erf_slm_unit_hemisphere_lai");
+    std::filesystem::remove_all(checkpoint);
+    std::filesystem::create_directories(checkpoint / "Level_0");
+    land_surface.WriteCheckpoint(0, checkpoint.string());
+    const auto [mw_mx_lo, mw_mx_hi] = read_checkpoint_range(checkpoint, 0, "mw_mx");
+    const amrex::Real expected_north_mw_mx = amrex::Real(0.1) *
+        (expected_north + expected_north_sai);
+    const amrex::Real expected_south_mw_mx = amrex::Real(0.1) *
+        (expected_south + expected_south_sai);
+    EXPECT_NEAR(mw_mx_lo, expected_south_mw_mx, amrex::Real(1.0e-6));
+    EXPECT_NEAR(mw_mx_hi, expected_north_mw_mx, amrex::Real(1.0e-6));
+    std::filesystem::remove_all(checkpoint);
+
+    pp.remove("interpolate_lai");
+}
+
+TEST_F(SLMInterfaceTest, SeasonalLaiUsesScalarLatitudeFallback)
+{
+    ScopedSLMParameterFile parameter_file;
+    amrex::ParmParse pp("slm");
+    pp.add("interpolate_lai", true);
+    solver_choice.latitude = amrex::Real(-30.0);
+    initialize_multilevel(1);
+
+    auto& level = *multilevel_states[0];
+    set_level_atmosphere(level);
+    get_slm_data(land_surface, 0, "vegtype")->setVal(10.0);
+    get_slm_data(land_surface, 0, "soiltype")->setVal(1.0);
+    const auto* lai = get_slm_data(land_surface, 0, "lai");
+
+    const amrex::Real june_16_noon = amrex::Real(166.5 * 86400.0);
+    advance_land_level(land_surface, level, 1, june_16_noon - amrex::Real(0.3));
+
+    // With no per-column latitude field, a negative erf.latitude selects the
+    // same half-year shift that Noah-MP uses in the Southern Hemisphere.
+    const amrex::Real south_weight = amrex::Real(11.5) -
+        amrex::Real(12.0) * amrex::Real(349.0) / amrex::Real(365.0);
+    const amrex::Real expected_south = south_weight * amrex::Real(0.5) +
+        (amrex::Real(1.0) - south_weight) * amrex::Real(0.4);
+    EXPECT_NEAR(value_at(*lai, amrex::IntVect(AMREX_D_DECL(0, 0, -1))),
+                expected_south, amrex::Real(1.0e-6));
+
+    pp.remove("interpolate_lai");
+}
+
+TEST_F(SLMInterfaceTest, SeasonalLaiRejectsLatitudeLayoutMismatch)
+{
+    ScopedSLMParameterFile parameter_file;
+    ScopedThrowOnAbort throw_on_abort;
+    amrex::ParmParse pp("slm");
+    pp.add("interpolate_lai", true);
+    initialize_multilevel(1);
+
+    const amrex::Box one_cell(amrex::IntVect(AMREX_D_DECL(0, 0, 0)),
+                              amrex::IntVect(AMREX_D_DECL(0, 0, 0)));
+    const amrex::BoxArray bad_boxes(one_cell);
+    const amrex::DistributionMapping bad_dm(bad_boxes);
+    amrex::MultiFab bad_latitude(bad_boxes, bad_dm, 1, amrex::IntVect(0));
+    try {
+        land_surface.set_LSM_latitude_input(0, &bad_latitude);
+        ADD_FAILURE() << "expected an abort for a latitude layout mismatch";
+    } catch (const amrex::RuntimeError& e) {
+        EXPECT_NE(std::string(e.what()).find("same 2-D layout"), std::string::npos)
+            << e.what();
+    }
+
+    pp.remove("interpolate_lai");
+}
+
+// Noah-MP uses the calendar year's length in the monthly-coordinate transform.
+// The December assertion detects the table-index wrap, while the leap-day
+// assertion detects treating every year as 365 days.
+TEST_F(SLMInterfaceTest, SeasonalLaiWrapsYearAndUsesLeapYearLength)
+{
+    ScopedSLMParameterFile parameter_file;
+    amrex::ParmParse pp("slm");
+    pp.add("interpolate_lai", true);
+    initialize_multilevel(1);
+
+    auto& level = *multilevel_states[0];
+    set_level_atmosphere(level);
+    get_slm_data(land_surface, 0, "vegtype")->setVal(10.0);
+    get_slm_data(land_surface, 0, "soiltype")->setVal(1.0);
+    const auto* lai = get_slm_data(land_surface, 0, "lai");
+    const amrex::IntVect surface(AMREX_D_DECL(0, 0, -1));
+    const std::filesystem::path checkpoint = erf_gtest_temp_path("erf_slm_unit_calendar_lai");
+    std::filesystem::remove_all(checkpoint);
+    std::filesystem::create_directories(checkpoint / "Level_0");
+
+    // 31 December 1970 at noon: interpolate December SAI = 0.4 toward
+    // January SAI = 0.3, using Noah-MP's 365-day coordinate.
+    const amrex::Real december_31_noon = amrex::Real(364.5 * 86400.0);
+    advance_land_level(land_surface, level, 1, december_31_noon - amrex::Real(0.3));
+    const amrex::Real december_weight = amrex::Real(12.5) -
+        amrex::Real(12.0) * amrex::Real(364.5) / amrex::Real(365.0);
+    const amrex::Real expected_december_sai = december_weight * amrex::Real(0.4) +
+        (amrex::Real(1.0) - december_weight) * amrex::Real(0.3);
+    land_surface.WriteCheckpoint(0, checkpoint.string());
+    const auto [december_mw_mx_lo, december_mw_mx_hi] =
+        read_checkpoint_range(checkpoint, 0, "mw_mx");
+    const amrex::Real expected_december_mw_mx = amrex::Real(0.1) *
+        (amrex::Real(0.4) + expected_december_sai);
+    EXPECT_NEAR(december_mw_mx_lo, expected_december_mw_mx, amrex::Real(1.0e-6));
+    EXPECT_NEAR(december_mw_mx_hi, expected_december_mw_mx, amrex::Real(1.0e-6));
+
+    // 29 February 1972 at noon.  1972-01-01 is 63,072,000 seconds after the
+    // Unix epoch and this date is day 59.5 in a 366-day year.
+    const amrex::Real leap_year_start = amrex::Real(63072000.0);
+    const amrex::Real leap_day_noon = amrex::Real(59.5 * 86400.0);
+    advance_land_level(land_surface, level, 1, leap_day_noon - amrex::Real(0.3),
+                       1, nullptr, leap_year_start);
+    const amrex::Real february_weight = amrex::Real(2.5) -
+        amrex::Real(12.0) * amrex::Real(59.5) / amrex::Real(366.0);
+    const amrex::Real expected_february_sai = amrex::Real(0.3);
+    const amrex::Real expected_february_lai = february_weight * amrex::Real(0.5) +
+        (amrex::Real(1.0) - february_weight) * amrex::Real(0.6);
+    EXPECT_NEAR(value_at(*lai, surface), expected_february_lai, amrex::Real(1.0e-6));
+    land_surface.WriteCheckpoint(0, checkpoint.string());
+    const auto [february_mw_mx_lo, february_mw_mx_hi] =
+        read_checkpoint_range(checkpoint, 0, "mw_mx");
+    const amrex::Real expected_february_mw_mx = amrex::Real(0.1) *
+        (expected_february_lai + expected_february_sai);
+    EXPECT_NEAR(february_mw_mx_lo, expected_february_mw_mx, amrex::Real(1.0e-6));
+    EXPECT_NEAR(february_mw_mx_hi, expected_february_mw_mx, amrex::Real(1.0e-6));
+    std::filesystem::remove_all(checkpoint);
+
+    pp.remove("interpolate_lai");
+}
+
+TEST_F(SLMInterfaceTest, SeasonalLaiLeavesWaterInputFieldUnchanged)
+{
+    ScopedSLMParameterFile parameter_file;
+    amrex::ParmParse pp("slm");
+    pp.add("interpolate_lai", true);
+    initialize_multilevel(1);
+
+    auto& level = *multilevel_states[0];
+    set_level_atmosphere(level);
+    auto* lai = get_slm_data(land_surface, 0, "lai");
+    lai->setVal(9.0);
+    advance_land_level(land_surface, level, 1, amrex::Real(0.0), 0);
+
+    const amrex::IntVect surface(AMREX_D_DECL(0, 0, -1));
+    EXPECT_NEAR(value_at(*lai, surface), amrex::Real(9.0), amrex::Real(1.0e-6));
+    pp.remove("interpolate_lai");
+}
+
+// Motivation: ISLTYP 17-19 used to fall into the default case, which set sand = clay = -100%
+// and made the thermal soil properties wrong.  Categories 8 and 9 follow the STAS table.
+TEST_F(SLMInterfaceTest, SoilCategoriesSetSandAndClay)
+{
+    ScopedSLMParameterFile parameter_file;
+    struct SoilCase { int type; amrex::Real sand; amrex::Real clay; };
+    const std::vector<SoilCase> cases{
+        {1, 92.0, 3.0}, {8, 20.0, 40.0}, {9, 32.0, 34.0}, {16, 0.1, 0.1},
+        {17, 20.0, 60.0}, {18, 0.1, 0.1}, {19, 92.0, 3.0}};
+
+    for (const auto& c : cases) {
+        initialize_multilevel(2, InitType::WRFInput);
+        seed_transfer_state(0, amrex::Real(290.0), amrex::Real(290.0),
+                            amrex::Real(0.4), amrex::Real(0.0));
+        get_slm_data(land_surface, 0, "soiltype")->setVal(c.type);
+        land_surface.Initialize_From_Source(1, 0, amrex::IntVect(2),
+                                             LSMTransferMode::ProcessedState);
+
+        for (const char* name : {"sand", "clay"}) {
+            const amrex::Real expected = (std::string(name) == "sand") ? c.sand : c.clay;
+            const auto* mf = get_slm_data(land_surface, 1, name);
+            EXPECT_NEAR(mf->min(0), expected, amrex::Real(1.0e-4))
+                << name << " min for soil type " << c.type;
+            EXPECT_NEAR(mf->max(0), expected, amrex::Real(1.0e-4))
+                << name << " max for soil type " << c.type;
+        }
+    }
+}
+
+TEST_F(SLMInterfaceTest, SoilCategoriesOutsideRangeAbortOnLandOnly)
+{
+    ScopedSLMParameterFile parameter_file;
+    ScopedThrowOnAbort throw_on_abort;
+
+    for (const int bad : {0, 20}) {
+        initialize_multilevel(2, InitType::WRFInput);
+        seed_transfer_state(0, amrex::Real(290.0), amrex::Real(290.0),
+                            amrex::Real(0.4), amrex::Real(0.0));
+        get_slm_data(land_surface, 0, "soiltype")->setVal(bad);
+        try {
+            land_surface.Initialize_From_Source(1, 0, amrex::IntVect(2),
+                                                 LSMTransferMode::ProcessedState);
+            ADD_FAILURE() << "expected an abort for soil category " << bad;
+        } catch (const amrex::RuntimeError& e) {
+            const std::string msg(e.what());
+            EXPECT_NE(msg.find("[1, 19]"), std::string::npos) << msg;
+            EXPECT_NE(msg.find("min = " + std::to_string(bad)), std::string::npos) << msg;
+        }
+    }
+
+    // Water cells (vegetation type 17) with soil type 14 or 0 must not abort
+    for (const int water_soil : {14, 0}) {
+        initialize_multilevel(2, InitType::WRFInput);
+        seed_transfer_state(0, amrex::Real(290.0), amrex::Real(290.0),
+                            amrex::Real(0.4), amrex::Real(0.0));
+        get_slm_data(land_surface, 0, "vegtype")->setVal(17);
+        get_slm_data(land_surface, 0, "soiltype")->setVal(water_soil);
+        EXPECT_NO_THROW(land_surface.Initialize_From_Source(
+            1, 0, amrex::IntVect(2), LSMTransferMode::ProcessedState))
+            << "water cell with soil type " << water_soil;
+    }
+}
+
+
+/**
+ * Couples level 0 of the fixture to its atmosphere, all of it land, and advances it by
+ * nsteps steps of 0.3 s.
+ */
+void advance_land_level (LandSurface& land_surface, SLMTestState& state, const int nsteps,
+                         const amrex::Real time_offset, const int terrain_landmask,
+                         const amrex::MultiFab* latitude, const amrex::Real start_time)
+{
+    const auto lsm_box = get_slm_data(land_surface, 0, "tsurf")->boxArray();
+    const auto lsm_dm = get_slm_data(land_surface, 0, "tsurf")->DistributionMap();
+    const auto surface_box = make_surface_box_array(lsm_box);
+
+    amrex::Vector<amrex::Vector<std::unique_ptr<amrex::MultiFab>>> sst(1);
+    amrex::Vector<amrex::Vector<std::unique_ptr<amrex::iMultiFab>>> landmask(1);
+    sst[0].resize(1);
+    landmask[0].resize(1);
+    sst[0][0] = std::make_unique<amrex::MultiFab>(surface_box, lsm_dm, 1, amrex::IntVect(0));
+    landmask[0][0] = std::make_unique<amrex::iMultiFab>(surface_box, lsm_dm, 1, amrex::IntVect(0));
+    sst[0][0]->setVal(301.0);
+    landmask[0][0]->setVal(terrain_landmask);
+
+    amrex::MultiFab precip(surface_box, lsm_dm, 1, amrex::IntVect(0));
+    precip.setVal(0.0);
+
+    for (int n = 0; n < nsteps; ++n) {
+        land_surface.Update_Lsm_Vars_Lev(0, state.cons, state.uvel, state.vvel);
+        land_surface.set_LSM_latitude_input(0, latitude);
+        land_surface.set_LSM_terrain_inputs(0, sst, landmask);
+        land_surface.set_LSM_precip_input(0, &precip);
+        const amrex::Real t = time_offset + amrex::Real(0.3) * (n + 1);
+        land_surface.Advance(0, amrex::Real(0.3), t, start_time);
+    }
+}
+
+/**
+ * Gives every soil layer of a level the thickness (DZS) and the depth of its center (ZS) that a
+ * wrfinput file holds, as layers of 0.25 m.
+ */
+void seed_wrfinput_soil_layers (LandSurface& land_surface, const int lev)
+{
+    auto* thickness = get_slm_data(land_surface, lev, "soil_thickness");
+    auto* depth = get_slm_data(land_surface, lev, "node_z");
+    for (amrex::MFIter mfi(*thickness); mfi.isValid(); ++mfi) {
+        auto dz = thickness->array(mfi);
+        auto z = depth->array(mfi);
+        amrex::ParallelFor(mfi.validbox(), [=] AMREX_GPU_DEVICE (int i, int j, int k) noexcept {
+            dz(i, j, k) = amrex::Real(0.25);
+            z(i, j, k) = amrex::Real(0.25) * (amrex::Real(-k) - amrex::Real(0.5));
+        });
+    }
+}
+
+/**
+ * Gives level 0 a state the atmosphere can be coupled to: the fixture's sounding, set as in
+ * SetUp, on the level's own grid.
+ */
+void set_level_atmosphere (SLMTestState& state)
+{
+    state.cons.setVal(1.0);
+    state.cons.setVal(amrex::Real(1.0), Rho_comp, 1);
+    state.cons.setVal(amrex::Real(300.0), RhoTheta_comp, 1);
+    state.cons.setVal(amrex::Real(0.01), RhoQ1_comp, 1);
+    state.uvel.setVal(0.1);
+    state.vvel.setVal(0.1);
+}
+
+/**
+ * Starts level 0 of the fixture from a synthetic wrfinput state: the reference atmosphere,
+ * grassland on 0.25 m soil layers at 295 K and SMOIS 0.2 m3/m3, with the parameter table.
+ */
+void seed_wrfinput_level (LandSurface& land_surface, SLMTestState& state)
+{
+    set_level_atmosphere(state);
+    get_slm_data(land_surface, 0, "tsurf")->setVal(295.0);
+    get_slm_data(land_surface, 0, "tsoil")->setVal(295.0);
+    get_slm_data(land_surface, 0, "wsoil")->setVal(0.2);
+    get_slm_data(land_surface, 0, "vegtype")->setVal(10.0);
+    get_slm_data(land_surface, 0, "soiltype")->setVal(1.0);
+    get_slm_data(land_surface, 0, "lai")->setVal(2.0);
+    get_slm_data(land_surface, 0, "veg_frac")->setVal(1.0);
+    get_slm_data(land_surface, 0, "veg_frac_min")->setVal(0.0);
+    get_slm_data(land_surface, 0, "veg_frac_max")->setVal(0.0);
+    seed_wrfinput_soil_layers(land_surface, 0);
+}
+
+// Motivation (erf-model/ERF#5555): real.exe can leave SMOIS on land slightly negative. Its
+// wetness raised to a fractional power in soil_water made the column's soil state NaN within
+// a few steps. SLM now takes such a value as 0, says how many there were, and stays finite.
+TEST_F(SLMInterfaceTest, NegativeInitialSoilMoistureIsTakenAsZero)
+{
+    ScopedSLMParameterFile parameter_file;
+    initialize_multilevel(1, InitType::WRFInput);
+    auto& level = *multilevel_states[0];
+    seed_wrfinput_level(land_surface, level);
+    // The top two soil layers and the bottom one (k = -7) of one column
+    auto* wsoil = get_slm_data(land_surface, 0, "wsoil");
+    const std::vector<amrex::IntVect> seeded{amrex::IntVect(AMREX_D_DECL(1, 0, -1)),
+                                             amrex::IntVect(AMREX_D_DECL(1, 0, -2)),
+                                             amrex::IntVect(AMREX_D_DECL(1, 0, -7))};
+    set_cell_value(*wsoil, seeded[0], amrex::Real(-0.005));
+    set_cell_value(*wsoil, seeded[1], amrex::Real(-0.0067));
+    set_cell_value(*wsoil, seeded[2], amrex::Real(-0.01));
+
+    testing::internal::CaptureStdout();
+    land_surface.Update_Lsm_Vars_Lev(0, level.cons, level.uvel, level.vvel);
+    const std::string log = testing::internal::GetCapturedStdout();
+
+    if (amrex::ParallelDescriptor::IOProcessor()) {
+        EXPECT_NE(log.find("SMOIS of the initial file is slightly negative in 3 land soil cells"),
+                  std::string::npos) << log;
+    }
+    for (const auto& iv : seeded) {
+        EXPECT_EQ(value_at(*wsoil, iv), amrex::Real(0.0)) << iv;
+    }
+
+    advance_land_level(land_surface, level, 5);
+    EXPECT_GE(wsoil->min(0), amrex::Real(0.0));
+    for (const char* name : {"wsoil", "tsoil", "tsurf"}) {
+        EXPECT_FALSE(get_slm_data(land_surface, 0, name)->contains_nan()) << name;
+    }
+}
+
+// Motivation (erf-model/ERF#5555): only round-off is taken as 0. A SMOIS that is not a
+// volumetric water content (a fill value, a broken field) and a TSLB that is not a soil
+// temperature stop the run at the start, naming the field.
+TEST_F(SLMInterfaceTest, InitialSoilStateOutsideRangeStops)
+{
+    ScopedSLMParameterFile parameter_file;
+    ScopedThrowOnAbort throw_on_abort;
+    struct Case { const char* field; amrex::Real value; const char* expect; };
+    const Case cases[] = {
+        {"wsoil", std::numeric_limits<amrex::Real>::quiet_NaN(),
+         "SMOIS of the initial file is not a soil moisture in 1 land soil cells of level 0 "
+         "(none of them finite"},
+        {"wsoil", -1.0, "SMOIS of the initial file is not a soil moisture in 1 land soil cells "
+                        "of level 0 (from -1 to -1 m3/m3)"},
+        {"wsoil", -0.0101, "SMOIS of the initial file is not a soil moisture in 1"},
+        {"wsoil", 1.5, "SMOIS of the initial file is not a soil moisture in 1 land soil cells "
+                       "of level 0 (from 1.5 to 1.5 m3/m3)"},
+        {"wsoil", lsm_undefined, "SMOIS of the initial file is not a soil moisture in 1"},
+        {"tsoil", std::numeric_limits<amrex::Real>::quiet_NaN(),
+         "TSLB of the initial file is not a soil temperature in 1"},
+        {"tsoil", 400.0, "TSLB of the initial file is not a soil temperature in 1 land soil cells "
+                         "of level 0 (from 400 to 400 K)"},
+    };
+    for (const Case& c : cases) {
+        initialize_multilevel(1, InitType::WRFInput);
+        auto& level = *multilevel_states[0];
+        seed_wrfinput_level(land_surface, level);
+        set_cell_value(*get_slm_data(land_surface, 0, c.field),
+                       amrex::IntVect(AMREX_D_DECL(0, 1, -3)), c.value);
+        try {
+            land_surface.Update_Lsm_Vars_Lev(0, level.cons, level.uvel, level.vvel);
+            ADD_FAILURE() << "expected an abort for " << c.field << " = " << c.value;
+        } catch (const amrex::RuntimeError& e) {
+            EXPECT_NE(std::string(e.what()).find(c.expect), std::string::npos)
+                << c.field << " = " << c.value << ": " << e.what();
+        }
+    }
+}
+
+// Motivation (erf-model/ERF#5555): the solve of soil_water kept every layer but the bottom
+// one non-negative, so a negative bottom wetness reached the heat capacity, the drainage and
+// the output. It is now kept non-negative like the others.
+TEST_F(SLMInterfaceTest, BottomSoilLayerStaysNonNegative)
+{
+    ScopedSLMParameterFile parameter_file;
+    initialize_multilevel(1, InitType::WRFInput);
+    auto& level = *multilevel_states[0];
+    seed_wrfinput_level(land_surface, level);
+    advance_land_level(land_surface, level, 1);
+
+    auto* wsoil = get_slm_data(land_surface, 0, "wsoil");
+    const amrex::IntVect bottom(AMREX_D_DECL(1, 1, -7));
+    set_cell_value(*wsoil, bottom, amrex::Real(-0.004));
+    advance_land_level(land_surface, level, 1);
+    EXPECT_GE(value_at(*wsoil, bottom), amrex::Real(0.0));
+    EXPECT_FALSE(wsoil->contains_nan());
+}
+
+// Motivation (erf-model/ERF#5554): a NaN soil state made the Newton step of the ground skin
+// temperature NaN, which the limit on the step turned into +5 K per iteration, and the device
+// assert meant to catch it does nothing in a GPU release build. A soil state that turns NaN
+// during the run now stops it at the start of the next step, naming the cell, before any
+// kernel reads it.
+TEST_F(SLMInterfaceTest, NonFiniteSoilStateStopsWithTheCell)
+{
+    ScopedThrowOnAbort throw_on_abort;
+    advance_land_level(land_surface, *state, 1);
+    ASSERT_FALSE(get_slm_data(land_surface, 0, "tsurf")->contains_nan());
+
+    set_cell_value(*get_slm_data(land_surface, 0, "tsoil"),
+                   amrex::IntVect(AMREX_D_DECL(1, 1, -1)),
+                   std::numeric_limits<amrex::Real>::quiet_NaN());
+    try {
+        advance_land_level(land_surface, *state, 1);
+        ADD_FAILURE() << "expected an abort for a NaN soil temperature";
+    } catch (const amrex::RuntimeError& e) {
+        const std::string msg(e.what());
+        EXPECT_NE(msg.find("the soil state is not finite at level 0, cell (i, j, k) = (1, 1, -1)"),
+                  std::string::npos) << msg;
+    }
+}
+
+// Motivation (erf-model/ERF#5554): the check inside the Newton loop stays as the backstop for
+// a balance that turns NaN from the air above a finite soil column.
+TEST_F(SLMInterfaceTest, NonFiniteGroundBalanceStopsWithTheCell)
+{
+    ScopedThrowOnAbort throw_on_abort;
+    advance_land_level(land_surface, *state, 1);
+    ASSERT_FALSE(get_slm_data(land_surface, 0, "tsurf")->contains_nan());
+
+    set_cell_value(state->cons, amrex::IntVect(AMREX_D_DECL(1, 1, 0)),
+                   std::numeric_limits<amrex::Real>::quiet_NaN());
+    try {
+        advance_land_level(land_surface, *state, 1);
+        ADD_FAILURE() << "expected an abort for a NaN reference-level air temperature";
+    } catch (const amrex::RuntimeError& e) {
+        const std::string msg(e.what());
+        EXPECT_NE(msg.find("the ground energy balance is not finite at level 0, "
+                           "cell (i, j) = (1, 1)"), std::string::npos) << msg;
+    }
 }
 
 } // namespace

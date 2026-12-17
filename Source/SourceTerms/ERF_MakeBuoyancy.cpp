@@ -16,7 +16,8 @@ using namespace amrex;
  * used by the dry-momentum equation. Compressible selector values 1--4
  * select density, temperature (2 and 3 are identical), or potential-
  * temperature formulations. Anelastic flow dispatches to its active dry
- * or moist kernel independently of the stored selector.
+ * or moist kernel independently of the stored selector. Pseudo-incompressible
+ * flow evolves the density and always uses selector 1, the density departure.
  *
  * @param[in]  lev           level
  * @param[in]  S_data        current solution
@@ -28,7 +29,8 @@ using namespace amrex;
  * @param[in]  base_state    base state
  * @param[in]  n_qstate      Number of moist variables used by the current model
  * @param[in]  ebfact        Container of EB information
- * @param[in]  anelastic     Are we solving the anelastic equations (1 if yes, 0 if no)
+ * @param[in]  anelastic     Are we solving the anelastic equations (1 if yes, 0 if no; a pseudo-incompressible
+ *                           level passes 0 and uses the density departure, buoyancy_type 1)
  */
 
 void make_buoyancy (int lev,
@@ -63,9 +65,12 @@ void make_buoyancy (int lev,
     {
         Box tbz = mfi.tilebox();
 
-        // We don't compute a source term for z-momentum on the bottom or top boundary
-        if (tbz.smallEnd(2) == klo) tbz.growLo(2,-1);
-        if (tbz.bigEnd(2)   == khi) tbz.growHi(2,-1);
+        // We don't compute a source term for z-momentum on the bottom or top boundary unless
+        // the dycore treats z as periodic
+        if (!solverChoice.dycore_periodic_z(geom.isPeriodic(2), lev)) {
+            if (tbz.smallEnd(2) == klo) tbz.growLo(2,-1);
+            if (tbz.bigEnd(2)   == khi) tbz.growHi(2,-1);
+        }
 
         const Array4<const Real> & cell_data  = S_data[IntVars::cons].array(mfi);
         const Array4<const Real> & cell_prim  = S_prim.array(mfi);

@@ -30,6 +30,17 @@ The following problems are currently tested in the CI:
 | AnelasticWallDiffusion_X/Y/Z  | 8 12 17  |NoSlipWall|NoSlipWall| NoSlipWall | None  | rotated stationary linear-theta |
 |                               |          |          |          |            |       | wall-diffusion tests            |
 +-------------------------------+----------+----------+----------+------------+-------+---------------------------------+
+| ImmersedLES2LevAverageDown    | 16 8  20 | Periodic | Periodic | NoSlipWall | None  | two-level immersed LES; coarse  |
+| (and _Plain)                  |          |          |          | SlipWall   |       | cells vs fluid-mass fine average|
++-------------------------------+----------+----------+----------+------------+-------+---------------------------------+
+| ImmersedLES2LevHeatBalance    | 16 8  20 | Periodic | Periodic | NoSlipWall | None  | two-level immersed LES, patch   |
+| (and _Freeze, _LogLaw)        |          |          |          | SlipWall   |       | edges cross the surface; mean   |
+|                               |          |          |          |            |       | theta holds (implicit proj.)    |
++-------------------------------+----------+----------+----------+------------+-------+---------------------------------+
+| ImmersedForm7Equivalence      | 8 8 50   | Periodic | Periodic | MOST       | None  | neutral k-eqn ABL: fraction-    |
+| (and _Legacy)                 | 8 8 52   |          |          | SlipWall   |       | stress law over a face-aligned  |
+|                               |          |          |          |            |       | immersed plane vs flat ground   |
++-------------------------------+----------+----------+----------+------------+-------+---------------------------------+
 | CouetteFlow_x                 | 32 4  16 | Periodic | Periodic | NoSlipWall | None  | inhomogeneous                   |
 |                               |          |          |          | NoSlipWall |       | bc at zhi (u = 2)               |
 +-------------------------------+----------+----------+----------+------------+-------+---------------------------------+
@@ -42,6 +53,10 @@ The following problems are currently tested in the CI:
 +-------------------------------+----------+----------+----------+------------+-------+---------------------------------+
 | MoistDiffusion_ImplicitCF     | 4 4 32   | Periodic | Periodic | SlipWall   | None  | as CouetteFlow_ImplicitCF, for  |
 |                               |          |          |          | SlipWall   |       | the implicit moisture solve     |
++-------------------------------+----------+----------+----------+------------+-------+---------------------------------+
+| TwoWay_FourLevels_PartialDepth| 40 28 40 | Periodic | Periodic | SlipWall   | None  | four levels, two-way coupling;  |
+|                               |          |          |          | SlipWall   |       | levels 1 and 2 are made from    |
+|                               |          |          |          |            |       | scratch twice (iterate_grids)   |
 +-------------------------------+----------+----------+----------+------------+-------+---------------------------------+
 | DensityCurrent                | 256 4 64 | Symmetry | Periodic | SlipWall   | None  | +gravity                        |
 |                               |          | Outflow  |          | SlipWall   |       |                                 |
@@ -530,6 +545,30 @@ Test Location: `Tests/test_files/MoistDiffusion_ImplicitCF`_
 
 .. _`Tests/test_files/MoistDiffusion_ImplicitCF`: https://github.com/erf-model/ERF/tree/development/Tests/test_files/MoistDiffusion_ImplicitCF
 
+Four levels made from scratch twice, with two-way coupling
+----------------------------------------------------------
+
+A uniform anelastic flow on four levels (``amr.ref_ratio_vect = 2 2 1`` on each), every refined
+level stopping below the domain top, with two-way coupling.  With ``amr.iterate_grids`` (the
+default) AMReX builds the levels one at a time and then regenerates them all from level 0 once the
+finest level exists; levels 1 and 2 grow by the proper-nesting buffer in that pass and are made
+from scratch a second time, while level 3 sits well inside level 2 and is not.  When level 2 is
+made again it has to rebuild the flux register on its interface with level 3, which was built from
+its first grids, and fill its own ghost cells, which the second tagging pass would otherwise fill
+from a level 1 whose ghost cells are still empty
+(`erf-model/ERF#4988 <https://github.com/erf-model/ERF/issues/4988>`_).  The test requires the run
+log to show that second pass (level 2 made from scratch twice, level 3 once) and the uniform flow to
+stay uniform on every level over three steps (``plt00000`` against ``plt00003``).  A register left
+on the old grids stops the first step with an assertion in ``getAdvFluxReg``; without the ghost
+fill the initial state is several m/s from uniform and the multigrid pressure solve fails in the
+second step.
+
+Test Location: `Tests/test_files/TwoWay_FourLevels_PartialDepth`_
+
+.. _`Tests/test_files/TwoWay_FourLevels_PartialDepth`: https://github.com/erf-model/ERF/tree/development/Tests/test_files/TwoWay_FourLevels_PartialDepth
+
+Problem Location: ``Exec/CanonicalTests/ABL``
+
 Poiseuille Flow (x-direction)
 -----------------------------
 
@@ -598,7 +637,26 @@ whose boxes are split in z, and check that the wall distance is the height
 above the bottom wall. ``RANS_Neutral_Hill_2D_Realizability`` runs the
 ridge twice, without and with the realizability cap of the closure
 (``erf.rans_realizability``), and pins the capped viscosity and diffusivity
-to their closed form cell by cell (``check_realizability.py``). The flat cases run with the MLMG projection
+to their closed form cell by cell (``check_realizability.py``).
+``RANS_Stable_ABL_Flat_LongTail`` runs the stable flat case from
+``input_sounding_shear`` (a shear of 0.02 1/s above 100 m) twice, without
+and with the long-tail stable mixing of the closure
+(``erf.rans_long_tail_length = 30``), pins the viscosity and diffusivity to
+:math:`\rho \max(c_\mu k^{1/2} l, K_m)` and
+:math:`\rho \max(c_\mu' k^{1/2} l, K_h)` cell by cell with :math:`K_m` and
+:math:`K_h` written out from the published form, compares the stored
+:math:`N^2` and :math:`S` with the plotted profiles, and requires the mixing
+to be active (``check_long_tail.py``).
+``RANS_Neutral_ABL_Flat_LogShear`` runs the neutral flat case for one step from a
+logarithmic wind profile with ``erf.rans_shear_stencil = central`` and with
+``log_law``, and pins the shear of the closure to each stencil, to
+:math:`u_*/(\kappa (z + z_0))` for ``log_law``, and the difference of the
+production of k to the difference of the two shears (``check_log_shear.py``).
+``RANS_Neutral_ABL_Flat_LogShear_Stretched`` repeats the pair on stretched
+layers with boxes cut in the vertical, and
+``RANS_Neutral_ABL_Flat_LogShear_Fitted`` on a terrain-fitted mesh over flat
+ground, so that each mesh branch of the strain calculation is run.
+The flat cases run with the MLMG projection
 (``erf.use_fft=false``); the terrain-fitted cases need the FFT-preconditioned
 projection and are registered only when the build enables FFT
 (``ERF_ENABLE_FFT``).
@@ -629,7 +687,7 @@ no gold file; label ``restart-parity``). Every run has a time limit of its own,
 so a restart whose first step never finishes fails with a message. Until
 September 2026 the restart path handed the microphysics its minimum cell
 height only on terrain-fitted meshes; on a constant-dz mesh the sedimentation
-substep count of the first restarted step was computed from an uninitialised
+substep count of the first restarted step was computed from an uninitialized
 value and the step never finished. Only the schemes that size their
 sedimentation substeps from that height are affected, namely Kessler
 (``ERF_Kessler.cpp``) and SAM (``ERF_PrecipFall.cpp``, ``ERF_IceFall.cpp``);
@@ -684,7 +742,11 @@ tiles. The plotfiles after 10 steps must agree to a relative tolerance of 1e-9
 the command line: the Deardorff closure, once with ``erf.vert_implicit = false``
 and once with the implicit vertical solve that ERF uses by default; the k-eqn
 closure with its PBL-height length cap; the MYNN25, MYNNEDMF, MYJ and native
-SHOC PBL schemes; Kessler microphysics on a moist sounding; and Smagorinsky on a
+SHOC PBL schemes; MYNNEDMF again with ``erf.mynnedmf.coupling = tendency``
+(``MYNNEDMF_Tendency``), in which the scheme's column solve, mass-flux transport
+included, updates the state itself, and with ``erf.most.pblh_calc = MYNNEDMF`` and
+``erf.most.include_wstar = true``, so that the scheme's PBL height reaches the
+surface fluxes; Kessler microphysics on a moist sounding; and Smagorinsky on a
 stretched mesh whose levels are chosen so that they sum to the top of the domain.
 With the FFT build, two more run the anelastic MidPoint integrator with the
 Deardorff closure and with Kessler microphysics.
@@ -707,15 +769,18 @@ Test Location: `Tests/test_files/Closure_BoxParity`_
 
 Conservation across coarse/fine boundaries
 ------------------------------------------
-The ``Conservation_*`` tests (label ``conservation``, no gold file) run a two-level deck with
-two-way coupling in a closed domain: slip walls in z, periodic in x and y. They require the
-composite integral of a scalar to be the same at the start and the end of the run
-(``Tests/RunConservation.cmake``). The integral is the one ERF prints every step with
-``erf.sum_interval = 1`` (``RHO SCALAR SL/ML`` or ``RHO QTOTAL SL/ML``, see
-``erf.sum_interval`` in :ref:`Inputs <examples-of-usage-9>`). It weights each cell by
-:math:`\det J/(m_x m_y)` and masks the covered cells, so it is the quantity the discretization
-conserves on any mesh and with any refinement ratio. The two values must agree to 12
-significant digits in double precision and to 5 in single precision.
+The ``Conservation_*`` tests (label ``conservation``, no gold file) run a closed domain and
+require an integral that ERF prints every step with ``erf.sum_interval = 1`` to be the same at the
+start and the end of the run (``Tests/RunConservation.cmake``; see ``erf.sum_interval`` in
+:ref:`Inputs <examples-of-usage-9>`). Most run a two-level deck with two-way coupling, slip walls
+in z and periodic in x and y, and check the composite integral of a scalar (``RHO SCALAR SL/ML``
+or ``RHO QTOTAL SL/ML``); the ``Conservation_TerrainSlipWall_*`` and
+``Conservation_SlipWall*_Flat`` tests below run one level and check ``MASS``. The integral weights
+each cell by :math:`\det J/(m_x m_y)` and masks the covered cells, so it is the quantity the
+discretization conserves on any mesh and with any refinement ratio. The two values must agree to
+12 significant digits in double precision and to 5 in single precision (the
+``Conservation_TerrainSlipWall_*`` and ``Conservation_SlipWall*_Flat`` tests are registered in
+double precision only).
 
 That holds only if the reflux at the coarse/fine faces includes the diffusive fluxes, both the
 explicit ones and the implicit part of the vertical ones (erf-model/ERF#4323). Before that fix
@@ -754,9 +819,62 @@ here. It goes through the same functions as that of moisture.
 EB runs do not reflux diffusive fluxes, and ERF warns when two-way coupling is used with EB and
 diffusion.
 
-Test Location: `Tests/test_files/MoistDiffusion_ImplicitCF`_, `Tests/test_files/ScalarDiffusion_Reflux`_
+The ``Conservation_TerrainSlipWall_*`` tests run the ``TerrainSlipWall_Mass`` deck on one level:
+a closed, fully compressible 1 km x 1 km x 500 m box (slip walls on all six faces) over terrain
+that slopes into its walls, where a 10 K warm bubble sets up a flow for 40 steps, and require
+the domain mass not to change. ``RidgeX`` has a ridge in x (a Witch of Agnesi 100 m high with a
+half-width of 150 m, still about 8 m high and sloping at the x walls), ``RidgeY`` the same ridge
+in y, and ``Hill`` a radial hill. Over terrain that slopes normal to a wall, the terrain term of
+the horizontal pressure gradient is not zero on the wall face; until the acoustic substeps kept
+the normal momentum on wall faces at its stage value (zero on a slip wall), they carried mass
+through the walls (3e-11 to 1e-10 relative in these runs), which the boundary fill only hid by
+resetting the momentum after each substep.
+
+``Conservation_SlipWallTheta_Flat`` and ``Conservation_SlipWallRayleigh_Flat`` run the same deck
+without terrain. The first gives ``theta = 290`` on the four side walls, against about 300 K
+inside: the ghost cells of (rho theta) are then not an even reflection, so the pressure gradient
+on the wall faces is not zero even on a flat mesh. The second damps u and v toward the 5 / 3 m/s
+wind of ``input_sounding_wind`` with fast Rayleigh damping, which is not zero on a wall face
+where u = 0. Until the substep without terrain also kept the wall faces at their stage value,
+the mass changed by 2.7e-8 and 4.1e-6 relative in these runs.
+
+Test Location: `Tests/test_files/MoistDiffusion_ImplicitCF`_,
+`Tests/test_files/ScalarDiffusion_Reflux`_, `Tests/test_files/TerrainSlipWall_Mass`_
 
 .. _`Tests/test_files/ScalarDiffusion_Reflux`: https://github.com/erf-model/ERF/tree/development/Tests/test_files/ScalarDiffusion_Reflux
+
+.. _`Tests/test_files/TerrainSlipWall_Mass`: https://github.com/erf-model/ERF/tree/development/Tests/test_files/TerrainSlipWall_Mass
+
+Mass Source
+-----------
+The ``MassSource_*`` tests (with Python, not Windows) check the localized mass source
+(:ref:`sec:MassSourceInputs`). The ``MassSource`` deck injects a constant 1.0e4 kg/s, with the
+tracer on, from the cells within 100 m of the center of a closed 1 km x 1 km x 500 m box (slip
+walls on all six faces) and less than 100 m above the ground, for 20 fully compressible steps.
+Nothing enters or leaves, so ``Tests/check_mass_source.py`` requires the domain mass ERF prints
+to grow by the mass injected and the tracer integral, zero at the start, to equal it, both to
+1e-9 relative in double precision; where a theta is given it also requires the
+:math:`\rho\theta` integral to grow by theta times the mass injected.
+
+- ``Flat`` runs the deck as it stands (and checks :math:`\rho\theta` with the uniform 300 K).
+- ``Hill`` runs over a cos\ :sup:`4` hill 100 m high and 800 m across on the terrain-fitted mesh
+  (so the source volume includes the terrain metric; the hill is flat where it meets the walls).
+- ``Stretched`` runs on a stretched mesh (``erf.initial_dz = 10``, ratio 1.1).
+- ``SplitZ`` splits the grids in z (without acoustic substepping), so some boxes do not reach
+  the ground.
+- ``RateTable`` reads a table that ramps to 1.0e4 kg/s over 5 s and holds it to 8 s (55000 kg),
+  which only a source evaluated at the right stage times integrates exactly.
+- ``Theta`` injects at ``erf.mass_source.theta = 280``, and ``NoTracer`` with the tracer off,
+  where the scalar integral must stay zero.
+- ``AMR``, ``AMR_Away``, ``AMR_Aloft`` and ``AMR_Cut`` refine a patch, coupled two-way, that
+  holds the whole source region, none of it, the column above it but not the region, and half
+  of it; the composite mass must grow by the mass injected in each.
+
+``MassSource_Anelastic_Abort`` requires ERF to stop at start-up when the deck is run anelastic.
+
+Test Location: `Tests/test_files/MassSource`_
+
+.. _`Tests/test_files/MassSource`: https://github.com/erf-model/ERF/tree/development/Tests/test_files/MassSource
 
 Terrain Poisson operator at Neumann faces
 -----------------------------------------
@@ -796,7 +914,12 @@ patches meeting across a periodic boundary), and in double precision
 ``TerrainPoisson_Abort_MLMGNotConverged`` (MLMG stops with a message naming the inputs to
 change). In FFT builds ``TerrainPoisson_Hill_SolverAgreement``,
 ``TerrainPoisson_SlopingWalls_SolverAgreement`` and ``TerrainPoisson_OutflowFace_SolverAgreement``
-compare FFT-GMRES on one box with MLMG on split boxes, to 1e-8.
+compare FFT-GMRES on one box with MLMG on split boxes, to 1e-8. ``TerrainPoisson_StretchedWalls_SolverAgreement``
+and ``TerrainPoisson_PartialDepthStretched_SolverAgreement`` make the same comparison on a mesh
+stretched in z (first layer 20 m, ratio 1.1), the first inside slip walls and the second with a
+refined level that covers k = 4 to 11 of 16 layers, so that the slope term at the bottom and at the
+top of a region is taken with the same spacing by both operators
+(:ref:`subsec:TerrainStretchedTopSide`).
 
 Test Location: `Tests/test_files/TerrainPoisson_Hill`_
 
@@ -835,6 +958,21 @@ column, and with ``erf.v = 1`` the sampler prints the level it chose for each
 station. The deck lowers ``erf.station_buffer_steps`` to 2, well below its
 default of 100, so that a ten-step run exercises the flush path and, on the
 restart, the header check that fires with the first flush of the restarted run.
+
+``SamplerStartTime`` runs the same deck, with a vertical line and a horizontal
+plane added, without and with ``erf.line_sampling_start_time``,
+``erf.plane_sampling_start_time`` and ``erf.station_sampling_start_time``
+(``Tests/RunSamplerStartTime.cmake``). With them a sampler must write nothing
+before its start time, the station row at the initial condition included, and
+from then on what the run without them writes at the same steps: the line and
+plane plotfiles are compared at zero tolerance and the station rows as text, and
+so is the final plotfile, since a start time must not change the answer. The
+line is written every 2 steps and starts at a time it is written at; the plane is
+written at an interval in time and starts between two of its times, so that the
+test also pins that a start time does not shift the samples after it. Both tests
+set a time step of 0.125 s, so that the times are exact. ``StationSampling_StartTime_Restart``
+restarts from a checkpoint written before the stations' start time, when no
+station file exists yet, and requires the series of the run in one piece.
 
 Test Location: `Tests/test_files/StationSampling`_
 
@@ -901,3 +1039,74 @@ Test Location: `Tests/test_files/EkmanSpiral`_
 Problem Location: `Exec/CanonicalTests/EkmanSpiral`_
 
 .. _`Exec/CanonicalTests/EkmanSpiral`: https://github.com/erf-model/ERF/tree/development/Exec/CanonicalTests/EkmanSpiral
+
+.. _sec:TilingInvariance:
+
+Tiling and threading invariance
+-------------------------------
+A loop that iterates correctly over ``MFIter`` tiles does the same arithmetic on
+every cell as the untiled loop, only visiting the cells in a different order. So
+changing the tile size or the number of OpenMP threads must not change the
+answer, not even in the last bit. The tests labeled ``tiling`` check this. They
+are not part of the ``regression`` label, because each runs its deck six to ten
+times and is meant for an OpenMP build:
+
+.. code-block:: bash
+
+   cmake -DERF_ENABLE_OPENMP=ON -DERF_ENABLE_MPI=ON ...
+   ctest -L tiling
+
+A label selects tests but does not exclude them, so a plain ``ctest`` runs this
+suite too. Use ``ctest -LE tiling`` to leave it out.
+
+Each test (``Tests/RunTilingInvariance.cmake``, registered in
+``Tests/TilingInvariance.cmake``) runs one deck
+
+#. untiled on one thread, which is the reference;
+#. on one thread with each of several tile sizes (by default ``1024000 8 8``,
+   ``8 8 1024000`` and ``4 4 4``), which catches a loop that reads or writes
+   outside its tile, or that reads what another tile has already written;
+#. twice on ``ERF_TILING_THREADS`` threads (4 by default) with the last tile
+   size, which catches races between threads;
+
+and requires every plotfile to equal the reference with ``fcompare`` at zero
+tolerance. Agreement between two runs proves nothing if neither is really tiled
+or if the fields compared are constant. So a test also fails if a tile size
+splits no level-0 box in a direction it limits, or if a field listed in its
+``VARYING`` argument is uniform in the reference.
+
+To show that a change meant to enable tiling or threading changes no answers,
+set ``ERF_TILING_REFERENCE_EXE`` to an ``erf_exec`` built from the code before
+the change:
+
+.. code-block:: bash
+
+   ERF_TILING_REFERENCE_EXE=/path/to/old/erf_exec ctest -L tiling
+
+Each test then also runs the deck untiled with that executable, and the result
+must be identical.
+
+Some decks cannot be tile-size invariant. That's not because of an ERF loop but
+because AMReX's sums and dot products (``FabArray::sum``, ``Dot``) add up one
+tile at a time, so their rounding follows the tile size. MLMG and its BiCGStab
+bottom solver use these sums, and BiCGStab can turn a difference in the last bit
+of a dot product into a difference as large as its stopping tolerance, by
+stopping after a different number of iterations. Decks registered with
+``TILE_DEPENDENT_SUMS`` (currently the pseudo-incompressible and four-level
+anelastic decks) are therefore compared only at equal tile sizes. Every run sets
+``amrex.regtest_reduction=1``, so those sums depend on the tile size and not on
+the thread count. The threaded runs must equal the one-thread run with the same
+tile size. With ``ERF_TILING_REFERENCE_EXE`` set, the old executable is run with
+every tile size as well, and each run must equal the new one with the same tile
+size.
+
+Most decks under ``Exec`` set ``fabarray.mfiter_tile_size = 1024 1024 1024``,
+which turns tiling off. The tests override it on the command line.
+
+This suite is separate from the tiling parity tests registered with
+``add_test_tiling_parity`` (``Tests/RunTilingParity.cmake``), such as
+``ABL_MRF_Tiling`` and ``ABL_MYNN25_Tiling``. Those are part of the ``regression``
+label and run in CI. Each compares one run at the default CPU tile size with an
+untiled one, within the regression tolerance, without setting the thread count.
+They compare the 2D plotfile as well, so they cover 2D fields such as ``pblh`` and
+``u_star``. This suite does not write a 2D plotfile.

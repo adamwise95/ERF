@@ -1,3 +1,5 @@
+#include <algorithm>
+#include <limits>
 #include <cmath>
 #include <vector>
 
@@ -16,6 +18,7 @@
 #include <ERF_IndexDefines.H>
 #include <ERF_RadStruct.H>
 #include <ERF_TwoStreamColumn.H>
+#include <ERF_SEBNestForcing.H>
 
 // Two-stream column unit-test contract
 // ------------------------------------
@@ -59,6 +62,12 @@ namespace {
     constexpr int kNz = 8;
     constexpr amrex::Real kDz = 100.0;
     constexpr amrex::Real kSigma = 5.670374419e-8;
+    // 1e-12 and 1e-9 where a single-precision result is good only to a few ulp: in single
+    //    precision they become a small multiple of the epsilon of amrex::Real
+    //    (erf-model/ERF#5605); in double they are unchanged
+    constexpr amrex::Real kRealEps = std::numeric_limits<amrex::Real>::epsilon();
+    constexpr amrex::Real kTightTol = std::max(amrex::Real(1.0e-12), amrex::Real(64.0) * kRealEps);
+    constexpr amrex::Real kLooseTol = std::max(amrex::Real(1.0e-9),  amrex::Real(64.0) * kRealEps);
 
     struct ColumnResult {
         std::vector<amrex::Real> q_sw;
@@ -75,6 +84,9 @@ namespace {
         amrex::Real lw_net_surface = 0.0;
         amrex::Real lw_up_toa = 0.0;
         amrex::Real sw_down_toa = 0.0;
+        // The direct beam reaching the ground (the sweep's scratch at the surface
+        // interface; zero when the sun is down)
+        amrex::Real beam_surface = 0.0;
     };
 
     // Run the sweep for a column with uniform density `rho` and uniform
@@ -112,7 +124,7 @@ namespace {
         qheating.setVal<amrex::RunOn::Device>(0.0);
         fluxes.setVal<amrex::RunOn::Device>(0.0);
 
-        amrex::Gpu::DeviceVector<amrex::Real> scalars(6, 0.0);
+        amrex::Gpu::DeviceVector<amrex::Real> scalars(7, 0.0);
         amrex::Real* scalar_ptr = scalars.data();
         const auto state_arr = state.const_array();
         const auto qheating_arr = qheating.array();
@@ -193,11 +205,14 @@ namespace {
             scalar_ptr[3] = lw_net;
             scalar_ptr[4] = lw_up;
             scalar_ptr[5] = sw_toa;
+            // The scratch beam is written only on a lit column with the shortwave on.
+            scalar_ptr[6] = (rad_choice.sw_enabled && sw_toa > amrex::Real(0.0))
+                ? scratch_arr(i, j, 0, TwoStreamScratch::F_DIR) : amrex::Real(0.0);
         });
         amrex::Gpu::streamSynchronize();
 
         ColumnResult result;
-        std::vector<amrex::Real> host_scalars(6);
+        std::vector<amrex::Real> host_scalars(7);
         amrex::Gpu::copy(amrex::Gpu::deviceToHost, scalars.begin(), scalars.end(), host_scalars.begin());
         result.max_heating = host_scalars[0];
         result.sw_surface = host_scalars[1];
@@ -205,6 +220,7 @@ namespace {
         result.lw_net_surface = host_scalars[3];
         result.lw_up_toa = host_scalars[4];
         result.sw_down_toa = host_scalars[5];
+        result.beam_surface = host_scalars[6];
 
         amrex::FArrayBox host_q(bx, 2, amrex::The_Pinned_Arena());
         host_q.copy<amrex::RunOn::Device>(qheating);
@@ -280,8 +296,8 @@ TEST(TwoStreamColumn, TemperatureComesFromExnerFunction)
     EXPECT_NEAR(theta_back, theta, 1.0e-8 * theta);
 
     // Defensive fallbacks for unphysical input.
-    EXPECT_EQ(get_temperature_from_rhotheta(-1.0, rho), 288.15);
-    EXPECT_EQ(get_temperature_from_rhotheta(rho * theta, 0.0), 288.15);
+    EXPECT_EQ(get_temperature_from_rhotheta(-1.0, rho), amrex::Real(288.15));
+    EXPECT_EQ(get_temperature_from_rhotheta(rho * theta, 0.0), amrex::Real(288.15));
 }
 
 // Motivation: an uninitialized heterogeneous t_sfc uses ERF's undefined
@@ -442,7 +458,7 @@ TEST(TwoStreamColumn, ShortwaveHeatingDecreasesFromTopToSurface)
     const amrex::Real mu0 = rc.fixed_solar_zenith_angle;
     const amrex::Real expected = rc.fixed_total_solar_irradiance * mu0 * std::exp(-kNz * rc.tau_per_layer / mu0)
                                  * (1.0 - rc.surface_albedo_sw);
-    EXPECT_NEAR(r.sw_surface, expected, 1.0e-9 * expected);
+    EXPECT_NEAR(r.sw_surface, expected, kLooseTol * expected);
     EXPECT_GT(r.max_heating, 0.0);
 }
 
@@ -465,9 +481,9 @@ TEST(TwoStreamColumn, LongwaveCoolsToSpaceFromTheTopLayer)
     // Surface: F_up(0) = sigma T^4, F_down(0) = sigma T^4 (1 - exp(-tau_col)).
     const amrex::Real B = kSigma * T * T * T * T;
     const amrex::Real tau_col = kNz * rc.tau_lw_per_layer;
-    EXPECT_NEAR(r.lw_net_surface, B * std::exp(-tau_col), 1.0e-9 * B);
+    EXPECT_NEAR(r.lw_net_surface, B * std::exp(-tau_col), kLooseTol * B);
     // Outgoing LW at the top: sigma T^4 from the (isothermal) column.
-    EXPECT_NEAR(r.lw_up_toa, B, 1.0e-9 * B);
+    EXPECT_NEAR(r.lw_up_toa, B, kLooseTol * B);
 }
 
 TEST(TwoStreamColumn, HeatingRatesArePotentialTemperatureTendencies)
@@ -496,7 +512,7 @@ TEST(TwoStreamColumn, HeatingRatesArePotentialTemperatureTendencies)
     const amrex::Real theta = getThgivenRandT(rho, T_air, RdoCp);
     const amrex::Real exner = getExnergivenRTh(rho * theta, RdoCp);
     EXPECT_LT(exner, 1.0);   // the test state sits below p_0
-    EXPECT_NEAR(r.q_sw[kNz - 1], dTdt / exner, 1.0e-9 * dTdt / exner);
+    EXPECT_NEAR(r.q_sw[kNz - 1], dTdt / exner, kLooseTol * dTdt / exner);
     // The stored value must NOT be the raw temperature tendency.
     EXPECT_GT(r.q_sw[kNz - 1], dTdt * (1.0 + 1.0e-6));
 }
@@ -559,7 +575,7 @@ TEST(TwoStreamColumn, GraySurfaceReflectsDownwellingLongwave)
     const amrex::Real B = kSigma * T * T * T * T;
     const amrex::Real tau_col = kNz * rc.tau_lw_per_layer;
     const amrex::Real expected = rc.surface_emissivity_lw * B * std::exp(-tau_col);
-    EXPECT_NEAR(r.lw_net_surface, expected, 1.0e-9 * B);
+    EXPECT_NEAR(r.lw_net_surface, expected, kLooseTol * B);
 
     // Without the reflected term the surface would appear to absorb roughly
     // (1 - eps) B, i.e. a net flux of order -0.5 B. Guard against that.
@@ -613,18 +629,18 @@ TEST(TwoStreamColumn, CloudBandIsLocatedByLayerCenterHeight)
 
     // Inside the band: base + cloud enhancement for the cloudy column only.
     EXPECT_TRUE(is_cloud_level(500.0, P()));
-    EXPECT_NEAR(tau_layer_value(500.0, rc.tau_per_layer, P(), true), 0.55, 1.0e-12);
-    EXPECT_NEAR(tau_layer_value(500.0, rc.tau_per_layer, P(), false), 0.05, 1.0e-12);
+    EXPECT_NEAR(tau_layer_value(500.0, rc.tau_per_layer, P(), true), 0.55, kTightTol);
+    EXPECT_NEAR(tau_layer_value(500.0, rc.tau_per_layer, P(), false), 0.05, kTightTol);
     // Band edges are inclusive; outside the band the base value is returned.
     EXPECT_TRUE(is_cloud_level(300.0, P()));
     EXPECT_TRUE(is_cloud_level(700.0, P()));
     EXPECT_FALSE(is_cloud_level(299.9, P()));
     EXPECT_FALSE(is_cloud_level(700.1, P()));
-    EXPECT_NEAR(tau_layer_value(900.0, rc.tau_per_layer, P(), true), 0.05, 1.0e-12);
+    EXPECT_NEAR(tau_layer_value(900.0, rc.tau_per_layer, P(), true), 0.05, kTightTol);
 
     // Constant profile ignores the band entirely.
     rc.tau_profile_type = TauProfileType::Constant;
-    EXPECT_NEAR(tau_layer_value(500.0, rc.tau_per_layer, P(), true), 0.05, 1.0e-12);
+    EXPECT_NEAR(tau_layer_value(500.0, rc.tau_per_layer, P(), true), 0.05, kTightTol);
 
     // Cloud scattering properties follow the same band test.
     rc.tau_profile_type = TauProfileType::CloudLayer;
@@ -632,8 +648,8 @@ TEST(TwoStreamColumn, CloudBandIsLocatedByLayerCenterHeight)
     rc.cloud_asymmetry_factor = 0.85;
     amrex::Real omega = -1.0, g = -1.0;
     select_scattering_props(500.0, P(), true, omega, g);
-    EXPECT_EQ(omega, 0.9);
-    EXPECT_EQ(g, 0.85);
+    EXPECT_EQ(omega, amrex::Real(0.9));
+    EXPECT_EQ(g, amrex::Real(0.85));
     select_scattering_props(900.0, P(), true, omega, g);
     EXPECT_EQ(omega, rc.single_scattering_albedo);
     EXPECT_EQ(g, rc.asymmetry_factor);
@@ -642,12 +658,12 @@ TEST(TwoStreamColumn, CloudBandIsLocatedByLayerCenterHeight)
 TEST(TwoStreamColumn, DynamicOpticalDepthIsLinearInMoisture)
 {
     // Zero coefficients reproduce the static value exactly.
-    EXPECT_EQ(diagnose_tau_dynamic(0.05, 0.01, 0.001, 0.0, 0.0), 0.05);
+    EXPECT_EQ(diagnose_tau_dynamic(0.05, 0.01, 0.001, 0.0, 0.0), amrex::Real(0.05));
     // Linear in qv and qc.
-    EXPECT_NEAR(diagnose_tau_dynamic(0.05, 0.01, 0.001, 10.0, 200.0), 0.05 + 0.1 + 0.2, 1.0e-12);
+    EXPECT_NEAR(diagnose_tau_dynamic(0.05, 0.01, 0.001, 10.0, 200.0), 0.05 + 0.1 + 0.2, kTightTol);
     // Negative or non-finite mixing ratios contribute nothing.
-    EXPECT_EQ(diagnose_tau_dynamic(0.05, -0.01, -1.0, 10.0, 200.0), 0.05);
-    EXPECT_EQ(diagnose_tau_dynamic(0.05, std::nan(""), 0.0, 10.0, 200.0), 0.05);
+    EXPECT_EQ(diagnose_tau_dynamic(0.05, -0.01, -1.0, 10.0, 200.0), amrex::Real(0.05));
+    EXPECT_EQ(diagnose_tau_dynamic(0.05, std::nan(""), 0.0, 10.0, 200.0), amrex::Real(0.05));
     // Clamped to the physical range.
     EXPECT_EQ(diagnose_tau_dynamic(0.05, 1.0, 1.0, 1.0e3, 1.0e3), 100.0);
 }
@@ -670,8 +686,8 @@ TEST(TwoStreamColumn, MoistureHelpersGuardMissingComponents)
     moist.setVal<amrex::RunOn::Host>(600.0, bx, RhoTheta_comp, 1);
     moist.setVal<amrex::RunOn::Host>(0.02, bx, RhoQ1_comp, 1);
     moist.setVal<amrex::RunOn::Host>(0.004, bx, RhoQ2_comp, 1);
-    EXPECT_NEAR(get_qv_from_state(0, 0, 0, moist.const_array()), 0.01, 1.0e-15);
-    EXPECT_NEAR(get_qc_from_state(0, 0, 0, moist.const_array()), 0.002, 1.0e-15);
+    EXPECT_NEAR(get_qv_from_state(0, 0, 0, moist.const_array()), amrex::Real(0.01), 1.0e-15);
+    EXPECT_NEAR(get_qc_from_state(0, 0, 0, moist.const_array()), amrex::Real(0.002), 1.0e-15);
 
     // Negative stored values are treated as zero.
     moist.setVal<amrex::RunOn::Host>(-0.02, bx, RhoQ1_comp, 1);
@@ -698,8 +714,8 @@ TEST(TwoStreamColumn, MassBasedLongwaveIsIndependentOfVerticalResolution)
     // LW is far from zero; both must not depend on the layering.
     const amrex::Real B_s = kSigma * 300.0 * 300.0 * 300.0 * 300.0;
     EXPECT_GT(coarse.lw_net_surface, 0.05 * B_s);
-    EXPECT_NEAR(coarse.lw_up_toa, fine.lw_up_toa, 1.0e-9 * B_s);
-    EXPECT_NEAR(coarse.lw_net_surface, fine.lw_net_surface, 1.0e-9 * B_s);
+    EXPECT_NEAR(coarse.lw_up_toa, fine.lw_up_toa, kLooseTol * B_s);
+    EXPECT_NEAR(coarse.lw_net_surface, fine.lw_net_surface, kLooseTol * B_s);
 
     // With the fixed per-layer value instead, refining the grid quadruples
     // the column optical depth and changes the fluxes.
@@ -736,10 +752,10 @@ TEST(TwoStreamColumn, MassBasedLongwaveOpticalDepthFollowsTheMassPath)
     // Cloud term: Stephens (1978) emissivity 1 - exp(-0.158 LWP[g/m^2]).
     const amrex::Real lwp_g = rho * qc * dz * 1.0e3;
     const amrex::Real tau_cloud = tau - rho * dz * (2.0e-4 + 0.05 * qv);
-    EXPECT_NEAR(1.0 - std::exp(-tau_cloud), 1.0 - std::exp(-0.158 * lwp_g), 1.0e-12);
+    EXPECT_NEAR(1.0 - std::exp(-tau_cloud), 1.0 - std::exp(-0.158 * lwp_g), kTightTol);
 
     // The SW band is unaffected by the LW option.
-    EXPECT_EQ(diagnose_layer_tau(0, 0, 0, dz, 25.0, state.const_array(), 0.05, true, false, p), 0.05);
+    EXPECT_EQ(diagnose_layer_tau(0, 0, 0, dz, 25.0, state.const_array(), 0.05, true, false, p), amrex::Real(0.05));
     // Disabled: the fixed per-layer value is returned.
     rc.lw_mass_absorption_enable = false;
     EXPECT_EQ(diagnose_layer_tau(0, 0, 0, dz, 25.0, state.const_array(), 1.0, false, false,
@@ -787,9 +803,9 @@ TEST(TwoStreamColumn, TopOfAtmosphereIrradianceScalesTheShortwave)
     const amrex::Real f = 1.034;   // perihelion
     p.S0 = f * rc.fixed_total_solar_irradiance;
     const ColumnResult on = run_uniform_column(rc, 1.0, 290.0, kNz, kDz, 0.0, 0.0, nullptr, &p);
-    EXPECT_NEAR(on.sw_surface, f * ref.sw_surface, 1.0e-9 * ref.sw_surface);
-    EXPECT_NEAR(on.sw_up_toa, f * ref.sw_up_toa, 1.0e-9 * ref.sw_up_toa);
-    EXPECT_NEAR(on.sw_down_toa, f * ref.sw_down_toa, 1.0e-9 * ref.sw_down_toa);
+    EXPECT_NEAR(on.sw_surface, f * ref.sw_surface, kLooseTol * ref.sw_surface);
+    EXPECT_NEAR(on.sw_up_toa, f * ref.sw_up_toa, kLooseTol * ref.sw_up_toa);
+    EXPECT_NEAR(on.sw_down_toa, f * ref.sw_down_toa, kLooseTol * ref.sw_down_toa);
     EXPECT_NEAR(ref.sw_down_toa, rc.fixed_total_solar_irradiance * rc.fixed_solar_zenith_angle, 1.0e-9);
 }
 
@@ -833,8 +849,8 @@ TEST(TwoStreamColumn, InterfaceFluxesMatchTheSurfaceAndTopDiagnostics)
     const RadChoice rc = base_choice();
     const ColumnResult r = run_uniform_column(rc, 1.0, 290.0);
     const amrex::Real alb = rc.surface_albedo_sw;   // direct and diffuse albedo are equal here
-    EXPECT_NEAR(r.sw_surface, (1.0 - alb) * r.flux_sw_dn[0], 1.0e-9 * r.sw_surface);
-    EXPECT_NEAR(r.flux_sw_up[0], alb * r.flux_sw_dn[0], 1.0e-9 * r.sw_surface);
+    EXPECT_NEAR(r.sw_surface, (1.0 - alb) * r.flux_sw_dn[0], kLooseTol * r.sw_surface);
+    EXPECT_NEAR(r.flux_sw_up[0], alb * r.flux_sw_dn[0], kLooseTol * r.sw_surface);
     EXPECT_NEAR(r.flux_lw_up[0] - r.flux_lw_dn[0], r.lw_net_surface, 1.0e-9 * std::abs(r.lw_net_surface));
     // The beam weakens on the way down, level by level, from the incident
     // flux at the top-of-atmosphere level nz.
@@ -850,7 +866,7 @@ TEST(TwoStreamColumn, InterfaceFluxesMatchTheSurfaceAndTopDiagnostics)
     EXPECT_GT(r.flux_lw_up[0], 0.0);
     // Air and black surface at one temperature: the upward LW is sigma T^4 at
     // every level, so the surface and top values agree ...
-    EXPECT_NEAR(r.flux_lw_up[0], r.flux_lw_up[kNz], 1.0e-9 * r.flux_lw_up[0]);
+    EXPECT_NEAR(r.flux_lw_up[0], r.flux_lw_up[kNz], kLooseTol * r.flux_lw_up[0]);
     // ... and a colder atmosphere absorbs part of the surface emission on the
     // way up, so the outgoing flux at the top is the smaller one.
     const ColumnResult cold = run_uniform_column(rc, 1.0, 270.0);
@@ -860,7 +876,7 @@ TEST(TwoStreamColumn, InterfaceFluxesMatchTheSurfaceAndTopDiagnostics)
 
 // Motivation: a SurfaceLayer value is potential temperature, while the
 // longwave boundary emits absolute temperature. The conversion must use the
-// physical surface pressure, not the uncorrected cell-centre pressure.
+// physical surface pressure, not the uncorrected cell-center pressure.
 TEST(TwoStreamColumn, SurfaceLayerPotentialTemperatureIsConvertedBeforeEmission)
 {
     // The surface layer hands the sweep a potential temperature (MOST works in
@@ -903,9 +919,9 @@ TEST(TwoStreamColumn, MassModelShortwaveIsIndependentOfVerticalResolution)
 
     const ColumnResult coarse = run_uniform_column(rc, rho, 290.0, 8, 100.0, qv);
     const ColumnResult fine   = run_uniform_column(rc, rho, 290.0, 32, 25.0, qv);
-    EXPECT_NEAR(coarse.sw_surface, fine.sw_surface, 1.0e-9 * incident);
-    EXPECT_NEAR(coarse.sw_up_toa, fine.sw_up_toa, 1.0e-9 * incident);
-    EXPECT_NEAR(coarse.lw_up_toa, fine.lw_up_toa, 1.0e-9 * incident);
+    EXPECT_NEAR(coarse.sw_surface, fine.sw_surface, kLooseTol * incident);
+    EXPECT_NEAR(coarse.sw_up_toa, fine.sw_up_toa, kLooseTol * incident);
+    EXPECT_NEAR(coarse.lw_up_toa, fine.lw_up_toa, kLooseTol * incident);
     // The column absorbs something (vapor) and scatters something (Rayleigh).
     EXPECT_LT(coarse.sw_surface, (1.0 - rc.surface_albedo_sw) * incident);
     EXPECT_GT(coarse.sw_up_toa, 0.0);
@@ -948,24 +964,24 @@ TEST(TwoStreamColumn, MassModelLayerOpticsAreExtinctionWeighted)
                       t_cld = path * 150.0 * qc;
     const amrex::Real ext = t_abs + t_ray + t_vap + t_cld;
     const amrex::Real sca = t_ray + 0.9999 * t_cld;
-    EXPECT_NEAR(tau, ext, 1.0e-12);
-    EXPECT_NEAR(omega, sca / ext, 1.0e-12);
-    EXPECT_NEAR(g, 0.85 * 0.9999 * t_cld / sca, 1.0e-12);
+    EXPECT_NEAR(tau, ext, kTightTol);
+    EXPECT_NEAR(omega, sca / ext, kTightTol);
+    EXPECT_NEAR(g, 0.85 * 0.9999 * t_cld / sca, kTightTol);
 
     // The longwave band takes the LW mass path in this model.
     diagnose_layer_optics(0, 0, 0, dz, 25.0, state.const_array(), 1.0, false, false, p, tau, omega, g);
-    EXPECT_NEAR(tau, path * (rc.lw_kabs_dry + rc.lw_kabs_vapor * qv + rc.lw_kabs_cloud * qc), 1.0e-12);
+    EXPECT_NEAR(tau, path * (rc.lw_kabs_dry + rc.lw_kabs_vapor * qv + rc.lw_kabs_cloud * qc), kTightTol);
     EXPECT_EQ(omega, 0.0);
 
-    // Per-layer model: unchanged behaviour (fixed tau, input scattering props).
+    // Per-layer model: unchanged behavior (fixed tau, input scattering props).
     rc.tau_model = TauModel::PerLayer;
     rc.single_scattering_albedo = 0.3;
     rc.asymmetry_factor = 0.5;
     diagnose_layer_optics(0, 0, 0, dz, 25.0, state.const_array(), 0.05, true, false,
                           make_two_stream_params(rc, RdoCp), tau, omega, g);
-    EXPECT_EQ(tau, 0.05);
-    EXPECT_EQ(omega, 0.3);
-    EXPECT_EQ(g, 0.5);
+    EXPECT_EQ(tau, amrex::Real(0.05));
+    EXPECT_EQ(omega, amrex::Real(0.3));
+    EXPECT_EQ(g, amrex::Real(0.5));
 }
 
 TEST(TwoStreamColumn, MassModelRayleighOnlyColumnAbsorbsNothing)
@@ -1000,7 +1016,7 @@ TEST(TwoStreamColumn, MassModelCloudWaterBrightensTheColumn)
 }
 
 // Motivation: the layer thickness on a non-uniform grid was the
-// centre-to-centre spacing, with the top layer copying the one below, so
+// center-to-center spacing, with the top layer copying the one below, so
 // the mass path rho dz did not add up to the column. With the thickness
 // taken between the interfaces of z_phys_nd, a constant-density column has
 // the same total optical depth however it is layered, and the mass model
@@ -1030,9 +1046,9 @@ TEST(TwoStreamColumn, MassModelIsIndependentOfTheStretching)
 
     const ColumnResult uniform   = run_uniform_column(rc, rho, 290.0, nz, height / nz);
     const ColumnResult stretched = run_uniform_column(rc, rho, 290.0, nz, height / nz, 0.0, 0.0, &faces);
-    EXPECT_NEAR(uniform.sw_surface, stretched.sw_surface, 1.0e-9 * incident);
-    EXPECT_NEAR(uniform.sw_up_toa,  stretched.sw_up_toa,  1.0e-9 * incident);
-    EXPECT_NEAR(uniform.lw_up_toa,  stretched.lw_up_toa,  1.0e-9 * incident);
+    EXPECT_NEAR(uniform.sw_surface, stretched.sw_surface, kLooseTol * incident);
+    EXPECT_NEAR(uniform.sw_up_toa,  stretched.sw_up_toa,  kLooseTol * incident);
+    EXPECT_NEAR(uniform.lw_up_toa,  stretched.lw_up_toa,  kLooseTol * incident);
     // and the column really is stretched: the top layer heats less per unit
     // depth than the bottom one would if the layering were uniform.
     EXPECT_NE(uniform.q_sw[nz - 1], stretched.q_sw[nz - 1]);
@@ -1086,9 +1102,9 @@ TEST(TwoStreamColumn, DynamicOpticalDepthSurvivesPrognosticCloudFraction)
 
     // cf = 1 here, so the prognostic and fixed cloud fractions give the same
     // band enhancement, and the dynamic term adds coeff_qv * qv = 0.1 on top.
-    EXPECT_NEAR(h[0], 0.05 + 0.5, 1.0e-12);
-    EXPECT_NEAR(h[1] - h[0], rc.tau_sw_coeff_qv * qv, 1.0e-12);
-    EXPECT_NEAR(h[1], h[2], 1.0e-12);
+    EXPECT_NEAR(h[0], 0.05 + 0.5, kTightTol);
+    EXPECT_NEAR(h[1] - h[0], rc.tau_sw_coeff_qv * qv, kTightTol);
+    EXPECT_NEAR(h[1], h[2], kTightTol);
 }
 
 // Motivation: the qc term of the prognostic cloud fraction was
@@ -1097,14 +1113,14 @@ TEST(TwoStreamColumn, DynamicOpticalDepthSurvivesPrognosticCloudFraction)
 // at which the term alone saturates.
 TEST(TwoStreamColumn, CloudFractionLiquidWaterTermIsAThreshold)
 {
-    EXPECT_NEAR(diagnose_cloud_fraction_from_rh_qc(0.0, 1.0e-3, 0.0, 1.0, 1.0e-3), 1.0, 1.0e-12);
-    EXPECT_NEAR(diagnose_cloud_fraction_from_rh_qc(0.0, 5.0e-4, 0.0, 1.0, 1.0e-3), 0.5, 1.0e-12);
-    EXPECT_NEAR(diagnose_cloud_fraction_from_rh_qc(0.0, 0.0,    0.0, 1.0, 1.0e-3), 0.0, 1.0e-12);
+    EXPECT_NEAR(diagnose_cloud_fraction_from_rh_qc(0.0, 1.0e-3, 0.0, 1.0, 1.0e-3), 1.0, kTightTol);
+    EXPECT_NEAR(diagnose_cloud_fraction_from_rh_qc(0.0, 5.0e-4, 0.0, 1.0, 1.0e-3), 0.5, kTightTol);
+    EXPECT_NEAR(diagnose_cloud_fraction_from_rh_qc(0.0, 0.0,    0.0, 1.0, 1.0e-3), 0.0, kTightTol);
     // RH and qc terms add and saturate at 1
-    EXPECT_NEAR(diagnose_cloud_fraction_from_rh_qc(0.9, 5.0e-4, 0.8, 1.0, 1.0e-3), 1.0, 1.0e-12);
+    EXPECT_NEAR(diagnose_cloud_fraction_from_rh_qc(0.9, 5.0e-4, 0.8, 1.0, 1.0e-3), 1.0, kTightTol);
 }
 
-// Motivation (erf-model/ERF#4456): the Magnus saturation vapour pressure
+// Motivation (erf-model/ERF#4456): the Magnus saturation vapor pressure
 // used T - b with T in kelvin where the Celsius form needs (T - T0) + b,
 // so e_sat was hundreds of times too large above freezing and RH clamped
 // to 1 for any moist cell. A parcel at half saturation must give RH = 0.5.
@@ -1133,4 +1149,54 @@ TEST(TwoStreamColumn, RelativeHumidityStaysBoundedWhenSaturationPressureExceedsP
     const amrex::Real qv = 0.01;
     const amrex::Real rh = compute_relative_humidity(qv, 300.0, 3000.0);
     EXPECT_NEAR(rh, qv / amrex::Real(0.622), 1.0e-5);
+}
+
+// Motivation: a nest whose boxes do not span z takes its ground balance from the
+// parent's downwelling beam, diffuse shortwave and longwave at the ground
+// (seb_nest_net_radiation()). Over the parent's own surface those must give back
+// the parent's net fluxes; over a different surface they must follow the nest's
+// albedo, emissivity and skin. A scattering column with separate direct and diffuse
+// albedo, a gray surface and a skin warmer than the air exercises every term.
+TEST(TwoStreamColumn, NestNetRadiationReproducesTheSweepSurfaceFluxes)
+{
+    RadChoice rc = base_choice();
+    rc.single_scattering_albedo = 0.9;
+    rc.asymmetry_factor = 0.6;
+    rc.surface_albedo_sw = 0.25;
+    rc.surface_albedo_sw_diffuse = 0.6;
+    rc.surface_emissivity_lw = 0.9;
+    const amrex::Real t_skin = 300.0;
+    const ColumnResult r = run_uniform_column(rc, 1.0, 290.0, kNz, kDz, 0.0, 0.0, nullptr, nullptr,
+                                              nullptr, nullptr, &t_skin);
+
+    const amrex::Real beam = r.beam_surface;
+    const amrex::Real diffuse = r.flux_sw_dn[0] - beam;
+    const amrex::Real lw_down = r.flux_lw_dn[0];
+    // Both parts reach the ground, so neither albedo term is vacuous.
+    ASSERT_GT(beam, 0.1 * r.flux_sw_dn[0]);
+    ASSERT_GT(diffuse, 0.1 * r.flux_sw_dn[0]);
+    ASSERT_GT(lw_down, 0.0);
+
+    amrex::Real sw_net = 0.0;
+    amrex::Real lw_net = 0.0;
+    seb_nest_net_radiation(beam, diffuse, lw_down, rc.surface_albedo_sw, rc.surface_albedo_sw_diffuse,
+                           rc.surface_emissivity_lw, t_skin, kSigma, sw_net, lw_net);
+    // Relative tolerance in units of the working precision, so the test holds in single
+    // precision too.
+    const amrex::Real rel = amrex::Real(1024.0) * std::numeric_limits<amrex::Real>::epsilon();
+    // The sweep's absorbed shortwave, and its absorbed longwave (minus the net, up - down)
+    EXPECT_NEAR(sw_net, r.sw_surface, rel * r.sw_surface);
+    EXPECT_NEAR(lw_net, -r.lw_net_surface, rel * std::abs(r.lw_net_surface));
+
+    // A nest surface of its own: a brighter ground absorbs less of the same light, and
+    // a warmer skin emits eps sigma (T1^4 - T0^4) more.
+    amrex::Real sw_bright = 0.0;
+    amrex::Real lw_warm = 0.0;
+    seb_nest_net_radiation(beam, diffuse, lw_down, 0.5, 0.8, rc.surface_emissivity_lw, t_skin + 5.0,
+                           kSigma, sw_bright, lw_warm);
+    EXPECT_NEAR(sw_bright, 0.5 * beam + 0.2 * diffuse, rel * r.flux_sw_dn[0]);
+    const amrex::Real t1 = t_skin + 5.0;
+    EXPECT_NEAR(lw_net - lw_warm,
+                rc.surface_emissivity_lw * kSigma * (t1 * t1 * t1 * t1 - t_skin * t_skin * t_skin * t_skin),
+                rel * lw_down);
 }

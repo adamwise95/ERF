@@ -1,13 +1,39 @@
 #include <ERF.H>
 #include "ERF_Constants.H"
 #include <ERF_Utils.H>
+#include "ERF_PBLModels.H"
 #include "Microphysics/SBM/ERF_SBMStateManager.H"
+#include "Microphysics/SBM/ERF_SBMTransport.H"
 
 #ifdef ERF_USE_WINDFARM
 #include <ERF_WindFarm.H>
 #endif
 
 using namespace amrex;
+
+namespace {
+
+// Add dt * (rho theta) source to S_new at fixed rho.  This lives outside ERF::Advance because
+// nvcc does not allow an extended __device__ lambda inside a private member function.
+void
+apply_rhotheta_forcing_after_step (MultiFab& S_new, const MultiFab& rhotheta_src,
+                                   const bool spatial, const bool prim_vars, const Real dt_r)
+{
+    for (MFIter mfi(S_new, TilingIfNotGPU()); mfi.isValid(); ++mfi)
+    {
+        const Box& bx = mfi.tilebox();
+        const Array4<Real>&       cons_arr = S_new.array(mfi);
+        const Array4<const Real>& src_arr  = rhotheta_src.const_array(mfi);
+        ParallelFor(bx, [=] AMREX_GPU_DEVICE (int i, int j, int k) noexcept
+        {
+            Real src = (spatial) ? src_arr(i,j,k) : src_arr(0,0,k);
+            if (prim_vars) { src *= cons_arr(i,j,k,Rho_comp); }
+            cons_arr(i,j,k,RhoTheta_comp) += dt_r * src;
+        });
+    }
+}
+
+} // namespace
 
 /**
  * Function that advances the solution at one level for a single time step --
@@ -28,8 +54,16 @@ ERF::Advance (int lev, double time, double dt_lev, int iteration, int /*ncycle*/
 
     if (sbm_state_manager) {
         std::string diagnostic;
-        if (!sbm_state_manager->begin_step(lev, time, diagnostic)) {
+        const bool began = lev > 0
+            ? sbm_state_manager->begin_step(lev, time, diagnostic, dt_lev)
+            : sbm_state_manager->begin_step(lev, time, diagnostic);
+        if (!began) {
             Abort("SBM state lifecycle at ERF::Advance: " + diagnostic);
+        }
+        if (!sbm_transport ||
+            !sbm_transport->begin_physical_step(lev, time, time + dt_lev,
+                                                diagnostic)) {
+            Abort("SBM AMR register step lifecycle at ERF::Advance: " + diagnostic);
         }
     }
 
@@ -38,6 +72,18 @@ ERF::Advance (int lev, double time, double dt_lev, int iteration, int /*ncycle*/
     if (!ibseb_after_radiation()) {
         ibseb_advance(lev, time, dt_lev, vars_old[lev][Vars::cons],
                       vars_old[lev][Vars::xvel], vars_old[lev][Vars::yvel], vars_old[lev][Vars::zvel]);
+    }
+
+    // The force-restore hydrology's rain (erf.radiation.seb_precipitation_source =
+    // microphysics): the surface precipitation accumulation at the start of the step, before
+    // the dycore and microphysics change it; its change over the step is the rain the
+    // post-dycore update takes (hydrology_end_step below). A no-op otherwise. A level whose
+    // balance does not run (a nest aloft, or one with buildings; seb_balance_runs()) takes
+    // no rain rate either.
+    if (force_restore_land.active() && seb_balance_runs(lev)) {
+        force_restore_land.hydrology_begin_step(lev, micro ? micro->Get_Surface_Precip_Accumulation_Ptrs(lev)
+                                                       : SurfacePrecipAccumulationSources{},
+                                            geom[lev].Domain().smallEnd(2));
     }
 
     MultiFab& S_old = vars_old[lev][Vars::cons];
@@ -65,14 +111,14 @@ ERF::Advance (int lev, double time, double dt_lev, int iteration, int /*ncycle*/
         // Set ghost cells to bogus values so they aren't uninitialized
         W_old.setBndry(bogus_large_value);
         FillPatchFineLevel(lev, time, {&S_old, &U_old, &V_old, &W_old},
-                           {&S_old, &rU_old[lev], &rV_old[lev], &rW_old[lev]},
-                           base_state[lev], base_state[lev]);
+                           {&S_old, &rU_old[lev], &rV_old[lev], &rW_old[lev]});
     }
 
     // Update the inflow perturbation update time and amplitude
     bool apply_perturbations = true;
     if (solverChoice.use_perturbation(lev))
     {
+        turbPert_resolve_height_bounds(lev);
         if (solverChoice.perturbation_auto) {
             turbPert_update_automatic(lev, time);
         }
@@ -90,6 +136,9 @@ ERF::Advance (int lev, double time, double dt_lev, int iteration, int /*ncycle*/
     {
         if (solverChoice.use_wvel_perturbation(lev)) { // CPM_W
             auto m_ixtype = W_old.boxArray().ixType();
+#ifdef _OPENMP
+#pragma omp parallel if (amrex::Gpu::notInLaunchRegion())
+#endif
             for (MFIter mfi(W_old,TileNoZ()); mfi.isValid(); ++mfi) {
                 Box bx  = mfi.tilebox();
                 const Array4<Real> &cell_data  = W_old.array(mfi);
@@ -103,6 +152,9 @@ ERF::Advance (int lev, double time, double dt_lev, int iteration, int /*ncycle*/
             // The direct perturbation stores a rate, so it adds rate * dt at every step;
             //    CPM stores the increment itself, which it adds once per refresh
             const Real pert_scale = (solverChoice.pert_type[lev] == PerturbationType::Direct) ? Real(dt_lev) : one;
+#ifdef _OPENMP
+#pragma omp parallel if (amrex::Gpu::notInLaunchRegion())
+#endif
             for (MFIter mfi(S_old,TileNoZ()); mfi.isValid(); ++mfi) {
                 Box bx  = mfi.tilebox();
                 const Array4<Real> &cell_data  = S_old.array(mfi);
@@ -134,13 +186,15 @@ ERF::Advance (int lev, double time, double dt_lev, int iteration, int /*ncycle*/
                        W_old, rW_old[lev].nGrowVect(),
                        S_old, rU_old[lev], rV_old[lev], rW_old[lev],
                        Geom(lev).Domain(),
-                       domain_bcs_type, c_vfrac);
+                       domain_bcs_type, c_vfrac, cf_fine_side(lev, S_old));
 
     // configure SurfaceLayer params if needed
     bool updated_prim = false;
     for (OrientationIter oit; oit; ++oit) {
         Orientation ori = oit();
-        if (phys_bc_type[ori] == ERF_BC::surface_layer && m_SurfaceLayer[ori]) {
+        const bool eb_surface_layer = static_cast<int>(ori) == Orientation::zlo() && use_eb_surface_layer();
+        if ((phys_bc_type[ori] == ERF_BC::surface_layer) || eb_surface_layer) {
+            AMREX_ALWAYS_ASSERT(m_SurfaceLayer[ori]);
             if (!updated_prim) {
                 // This only needs to be done once
                 IntVect ng = Theta_prim[lev]->nGrowVect();
@@ -172,7 +226,10 @@ ERF::Advance (int lev, double time, double dt_lev, int iteration, int /*ncycle*/
 #else
             double elapsed_time_since_start_low = time;
 #endif
-            if (static_cast<int>(ori) == Orientation::zlo()) { set_surface_layer_skin(lev); }
+            if (static_cast<int>(ori) == Orientation::zlo()) {
+                set_surface_layer_skin(lev);
+                set_surface_layer_snow_roughness(lev);
+            }
             m_SurfaceLayer[ori]->update_fluxes(lev, time, elapsed_time_since_start_low,
                                                S_old, z_phys_nd[lev], walldist[lev]);
         }
@@ -183,11 +240,30 @@ ERF::Advance (int lev, double time, double dt_lev, int iteration, int /*ncycle*/
     // Update the windfarm sources
     // **************************************************************************************
     if (solverChoice.windfarm_type != WindFarmType::None) {
+        // The actuator disk models write the power output only from level 0
+        windfarm->set_write_power_output(lev == 0);
         advance_windfarm(Geom(lev), dt_lev, S_old,
                          U_old, V_old, W_old, vars_windfarm[lev],
-                         Nturb[lev], SMark[lev], time);
+                         Nturb[lev], SMark[lev],
+                         z_phys_nd[lev].get(), z_phys_cc[lev].get(), time);
     }
 
+#endif
+
+#ifdef ERF_USE_MOVING_BODIES
+    // **************************************************************************************
+    // Advance the structure model (erf.structures.model) over this step of its level,
+    // from the state at the start of the step; its momentum source then holds over the step
+    // **************************************************************************************
+    if (m_structure_model && lev == m_structure_model->level(finest_level)) {
+        advance_structure_model(lev, time, dt_lev, U_old, V_old, W_old, S_old);
+    }
+
+    // On a coarser level, the model's latest source restricted onto this level, held over the
+    // step, so that the air under the finer level feels the force while this level steps
+    if (m_structure_model && lev < m_structure_model->level(finest_level)) {
+        make_structure_coarse_sources(lev);
+    }
 #endif
 
     // **************************************************************************************
@@ -220,15 +296,7 @@ ERF::Advance (int lev, double time, double dt_lev, int iteration, int /*ncycle*/
 
         // Apply SHOC before the dycore so it sees a coherent state.
         Real* w_sub = (solverChoice.custom_w_subsidence) ? d_w_subsid[lev].data() : nullptr;
-        if (solverChoice.turbChoice[lev].uses_eamxx_shoc()) {
-#ifdef ERF_USE_EAMXX_SHOC
-            compute_shoc_tendencies(lev, &S_old, &U_old, &V_old, &W_old, w_sub,
-                                    Tau[lev][TauType::tau13].get(), Tau[lev][TauType::tau23].get(),
-                                    SFS_hfx3_lev[lev].get()       , SFS_q1fx3_lev[lev].get()      ,
-                                    eddyDiffs_lev[lev].get()      , z_phys_nd[lev].get()          ,
-                                    dt_lev);
-#endif
-        } else if (solverChoice.turbChoice[lev].uses_native_shoc()) {
+        if (solverChoice.turbChoice[lev].uses_native_shoc()) {
             compute_native_shoc_tendencies(lev, &S_old, &U_old, &V_old, &W_old, w_sub,
                                            Tau[lev][TauType::tau13].get(), Tau[lev][TauType::tau23].get(),
                                            SFS_hfx3_lev[lev].get()       , SFS_q1fx3_lev[lev].get()      ,
@@ -251,10 +319,40 @@ ERF::Advance (int lev, double time, double dt_lev, int iteration, int /*ncycle*/
                 } else {
                     Vector<MultiFab*> mfs_mom = {&S_old, &rU_old[lev], &rV_old[lev], &rW_old[lev]};
                     FillPatchFineLevel(lev, time, mfs_vel, mfs_mom,
-                                       base_state[lev], base_state[lev],
                                        true, false);
                 }
             }
+        }
+    }
+
+    // **************************************************************************************
+    // Update the "old" state with MYNN-EDMF's column solve (erf.mynnedmf.coupling = tendency)
+    // **************************************************************************************
+    if (solverChoice.turbChoice[lev].pbl_type == PBLType::MYNNEDMF &&
+        solverChoice.turbChoice[lev].mynnedmf_tendencies)
+    {
+        AMREX_ALWAYS_ASSERT(m_SurfaceLayer[Orientation::zlo()] && mynnedmf_state[lev]);
+        ApplyMYNNEDMFTendencies(dt_lev, S_old, U_old, V_old, W_old, Geom(lev),
+                                *m_SurfaceLayer[Orientation::zlo()],
+                                (solverChoice.moisture_type != MoistureType::None), lev,
+                                z_phys_nd[lev].get(), solverChoice.moisture_indices,
+                                qheating_rates[lev].get(), *mynnedmf_state[lev]);
+
+        // As for SHOC: re-fill the updated state and velocities, and the momenta, so the
+        // dycore sees coherent fields
+        Vector<MultiFab*> mfs_vel = {&S_old, &U_old, &V_old, &W_old};
+        if (lev == 0) {
+            FillPatchCrseLevel(lev, time, mfs_vel, false);
+            VelocityToMomentum(U_old, rU_old[lev].nGrowVect(),
+                               V_old, rV_old[lev].nGrowVect(),
+                               W_old, rW_old[lev].nGrowVect(),
+                               S_old, rU_old[lev], rV_old[lev], rW_old[lev],
+                               Geom(lev).Domain(),
+                               domain_bcs_type, c_vfrac);
+        } else {
+            Vector<MultiFab*> mfs_mom = {&S_old, &rU_old[lev], &rV_old[lev], &rW_old[lev]};
+            FillPatchFineLevel(lev, time, mfs_vel, mfs_mom,
+                               true, false);
         }
     }
 
@@ -311,8 +409,8 @@ ERF::Advance (int lev, double time, double dt_lev, int iteration, int /*ncycle*/
         check_vels_for_nans(rU_old[lev],rV_old[lev],rW_old[lev]);
     }
 
-    // We only test on low temp if we have a moisture model because we are protecting against
-    //    the test on low temp inside the moisture models
+    // We only test on low temp if we have a moisture model, whose saturation vapor
+    //    pressure correlations are only fit down to sat_min_fit_t
     if (solverChoice.moisture_type != MoistureType::None) {
         if (verbose > 1) {
             amrex::Print() << "Testing on low temperature before dycore" << std::endl;
@@ -346,8 +444,8 @@ ERF::Advance (int lev, double time, double dt_lev, int iteration, int /*ncycle*/
         check_vels_for_nans(rU_new[lev],rV_new[lev],rW_new[lev]);
     }
 
-    // We only test on low temp if we have a moisture model because we are protecting against
-    //    the test on low temp inside the moisture models
+    // We only test on low temp if we have a moisture model, whose saturation vapor
+    //    pressure correlations are only fit down to sat_min_fit_t
     if (solverChoice.moisture_type != MoistureType::None) {
         if (verbose > 1) {
             amrex::Print() << "Testing on low temperature after dycore" << std::endl;
@@ -359,6 +457,28 @@ ERF::Advance (int lev, double time, double dt_lev, int iteration, int /*ncycle*/
             amrex::Print() << "Testing on negative temperature after dycore" << std::endl;
         }
         check_for_negative_theta(S_new);
+    }
+
+    // **************************************************************************************
+    // With erf.lagged_mp_heating the dycore has added dt * mp_heating, the heating at fixed
+    //    rho after the last step, to (rho theta): take it back out, so that the heating over
+    //    this step is what the updates below give, and keep the state they start from.
+    // **************************************************************************************
+    MultiFab theta_m_before;
+    if (solverChoice.lagged_mp_heating) {
+        remove_lagged_mp_heating(lev, S_new, dt_lev, theta_m_before);
+    }
+
+    // **************************************************************************************
+    // Apply the custom (rho theta) forcing in one update at fixed rho, after the dycore,
+    //    the way microphysics updates theta (erf.custom_rhotheta_forcing_after_step).
+    //    The source was set at the old time inside advance_dycore.
+    // **************************************************************************************
+    if (solverChoice.custom_rhotheta_forcing && solverChoice.custom_rhotheta_forcing_after_step)
+    {
+        apply_rhotheta_forcing_after_step(S_new, *rhotheta_src[lev],
+                                          solverChoice.spatial_rhotheta_forcing,
+                                          solverChoice.custom_forcing_prim_vars, dt_lev);
     }
 
     // **************************************************************************************
@@ -378,7 +498,6 @@ ERF::Advance (int lev, double time, double dt_lev, int iteration, int /*ncycle*/
                 FillPatchFineLevel(lev, t_new[lev],
                                    {&S_new, &U_new, &V_new, &W_new},
                                    {&S_new, &rU_new[lev], &rV_new[lev], &rW_new[lev]},
-                                   base_state[lev], base_state[lev],
                                    /*fillset=*/true, /*cons_only=*/true);
             }
         }
@@ -390,6 +509,11 @@ ERF::Advance (int lev, double time, double dt_lev, int iteration, int /*ncycle*/
             amrex::Print() << "Testing new state for NaNs after advance_microphysics" << std::endl;
             check_state_for_nans(S_new);
         }
+    }
+
+    // The heating at fixed rho of this step, which the dycore will spread over the next one
+    if (solverChoice.lagged_mp_heating) {
+        set_lagged_mp_heating(lev, S_new, dt_lev, theta_m_before);
     }
 
     // **************************************************************************************
@@ -450,18 +574,16 @@ ERF::Advance (int lev, double time, double dt_lev, int iteration, int /*ncycle*/
             // We must fill the ghost cells of these so that the parallel copy works correctly
             state_old[IntVars::xmom].FillBoundary(geom[lev].periodicity());
             state_new[IntVars::xmom].FillBoundary(geom[lev].periodicity());
-            FPr_u[lev].RegisterCoarseData({&state_old[IntVars::xmom], &state_new[IntVars::xmom]},
-                                          {time, time+dt_lev});
-
             state_old[IntVars::ymom].FillBoundary(geom[lev].periodicity());
             state_new[IntVars::ymom].FillBoundary(geom[lev].periodicity());
-            FPr_v[lev].RegisterCoarseData({&state_old[IntVars::ymom], &state_new[IntVars::ymom]},
-                                          {time, time+dt_lev});
+            RegisterCoarseMomentumCF(lev, state_old[IntVars::xmom], state_new[IntVars::xmom],
+                                     state_old[IntVars::ymom], state_new[IntVars::ymom],
+                                     {time, time+dt_lev});
 
             state_old[IntVars::zmom].FillBoundary(geom[lev].periodicity());
             state_new[IntVars::zmom].FillBoundary(geom[lev].periodicity());
-            FPr_w[lev].RegisterCoarseData({&state_old[IntVars::zmom], &state_new[IntVars::zmom]},
-                                          {time, time+dt_lev});
+            RegisterCoarseZMomentumCF(lev, state_old[IntVars::zmom], state_new[IntVars::zmom],
+                                      {time, time+dt_lev});
         }
 
             //
@@ -507,6 +629,15 @@ ERF::Advance (int lev, double time, double dt_lev, int iteration, int /*ncycle*/
                           Tau[lev][TauType::tau12].get(), Tau[lev][TauType::tau13].get(), Tau[lev][TauType::tau23].get());
     }
 
+    // A periodic face velocity is stored twice, at both ends of the domain; make the two copies equal
+    if (solverChoice.face_sync_int > 0 && (istep[lev] % solverChoice.face_sync_int == 0)
+        && geom[lev].isAnyPeriodic())
+    {
+        U_new.OverrideSync(geom[lev].periodicity());
+        V_new.OverrideSync(geom[lev].periodicity());
+        W_new.OverrideSync(geom[lev].periodicity());
+    }
+
 #ifdef ERF_USE_FIRE
     // Advance the fire on the level its grid refines (erf.fire.anchor_level).
     // The coupler hands the engine the wind (before the dycore with passive and
@@ -524,6 +655,34 @@ ERF::Advance (int lev, double time, double dt_lev, int iteration, int /*ncycle*/
                                 *z_phys_cc[lev], ba2d[lev], Geom(lev), precip_sources);
     }
 #endif
+
+#ifdef ERF_USE_FLOOD
+    // Advance the flood on the level its grid refines (erf.flood.anchor_level),
+    // with the wind after the dycore and, when the engine asks for them, the
+    // surface precipitation of this step's microphysics and the surface
+    // pressure of the state after it. Nothing returns.
+    if (m_flood_coupler && lev == m_flood_coupler->level()) {
+        const SurfacePrecipAccumulationSources precip_sources =
+            micro ? micro->Get_Surface_Precip_Accumulation_Ptrs(lev)
+                  : SurfacePrecipAccumulationSources{};
+        FloodSurfacePressureSources pres_sources;
+        pres_sources.cons     = &vars_new[lev][Vars::cons];
+        pres_sources.z_nd     = z_phys_nd[lev].get();
+        pres_sources.z_sfc_nd = (z_phys_nd[lev]) ? z_sfc_nd[lev].get() : nullptr;
+        pres_sources.moist    = (solverChoice.moisture_type != MoistureType::None);
+        m_flood_coupler->advance(time, dt_lev,
+                                 vars_new[lev][Vars::xvel], vars_new[lev][Vars::yvel],
+                                 *z_phys_cc[lev], precip_sources, pres_sources);
+    }
+#endif
+
+    // The force-restore hydrology's rain of the step just taken (hydrology_begin_step above),
+    // before the post-dycore balance step takes it. A no-op without the balance.
+    if (force_restore_land.active() && seb_balance_runs(lev)) {
+        force_restore_land.hydrology_end_step(lev, micro ? micro->Get_Surface_Precip_Accumulation_Ptrs(lev)
+                                                     : SurfacePrecipAccumulationSources{},
+                                          geom[lev].Domain().smallEnd(2), dt_lev);
+    }
 
     // ***********************************************************************************************
     // Two-stream radiation, post-dycore call: reports the cached flux
@@ -556,7 +715,19 @@ ERF::Advance (int lev, double time, double dt_lev, int iteration, int /*ncycle*/
                                lsm, radiation_inputs, noahmp_active,
                                qheating_rates[lev].get(), rad_fluxes[lev].get(),
                                t_surf, sfc_sens_flux, sfc_laten_flux, lat_ptr, lon_ptr,
-                               time + dt_lev + start_time, use_datetime);
+                               time + dt_lev + start_time, use_datetime,
+                               lmask_lev[lev].empty() ? nullptr : lmask_lev[lev][0].get(),
+                               seb_surface_maps(lev));
+    }
+    // RRTMGP driving the force-restore ground, post-dycore: the ground's residual and its
+    // step by dt_lev on the net radiation formed before the dycore (advance_radiation).
+    if (rrtmgp_land.active() && seb_balance_runs(lev)) {
+        const MultiFab* sfc_sens_flux = nullptr;
+        const MultiFab* sfc_laten_flux = nullptr;
+        seb_surface_layer_fluxes(lev, sfc_sens_flux, sfc_laten_flux);
+        rrtmgp_land.post_dycore(lev, istep[lev], dt_lev, lsm, sfc_sens_flux, sfc_laten_flux,
+                                geom[lev].Domain().smallEnd(2), seb_surface_maps(lev),
+                                lmask_lev[lev].empty() ? nullptr : lmask_lev[lev][0].get());
     }
     if (solverChoice.compute_mean_vars) {
         // The interval window is shared by all AMR levels.  Reset it before

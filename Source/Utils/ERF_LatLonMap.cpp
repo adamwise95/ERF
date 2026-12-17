@@ -16,7 +16,7 @@ using namespace amrex;
 
 namespace {
 
-// The centred-difference stencil around (i,j), collapsed to one side at the
+// The centered-difference stencil around (i,j), collapsed to one side at the
 // edge of the domain
 struct GradientStencil
 {
@@ -69,11 +69,11 @@ grid_rotation_from_latlon (const Array4<const Real>& ll, const Box& dom, int i, 
 
 //
 // The grid rotation at every mass point of a level, from that level's lat/lon.
-// The centred difference reads one neighbour in i on each side, so lat/lon are
+// The centered difference reads one neighbor in i on each side, so lat/lon are
 // first copied into a scratch with one ghost cell in x and y; at the edge of the
 // domain the difference collapses to one side, as in grid_rotation_from_latlon.
-// The neighbours come from the ghost cells of lat/lon as well as their valid
-// cells: on a refined level the boxes need not cover the domain, and a neighbour
+// The neighbors come from the ghost cells of lat/lon as well as their valid
+// cells: on a refined level the boxes need not cover the domain, and a neighbor
 // across the edge of a patch, inside the domain, is held only in a ghost cell
 // (filled from the coarser level when the level is made or regridded, and read
 // back from the checkpoint on a restart).
@@ -227,6 +227,26 @@ LatLonMap::locate (Real req_lat, Real req_lon, LatLonLocation& loc) const
     loc.near_lat = out[4]; loc.near_lon = out[5];
     loc.cos_alpha = out[6]; loc.sin_alpha = out[7];
     return static_cast<LatLonStatus>(static_cast<int>(std::lround(out[8])));
+}
+
+LatLonLocation
+LatLonMap::locate_or_abort (Real req_lat, Real req_lon, const std::string& what) const
+{
+    LatLonLocation loc;
+    const LatLonStatus status = locate(req_lat, req_lon, loc);
+    const std::string at = what + " at lat=" + std::to_string(req_lat) +
+                           " long=" + std::to_string(req_lon);
+    if (status == LatLonStatus::Degenerate) {
+        Abort(at + ": the latitude/longitude arrays are degenerate near it, so it cannot be inverted");
+    }
+    const Real xhi = m_problo[0] + m_dom.length(0) * m_dx[0];
+    const Real yhi = m_problo[1] + m_dom.length(1) * m_dx[1];
+    if (status == LatLonStatus::TooFar ||
+        loc.x < m_problo[0] || loc.x > xhi || loc.y < m_problo[1] || loc.y > yhi) {
+        Abort(at + " is outside the domain (the nearest grid point is at lat=" +
+              std::to_string(loc.near_lat) + " long=" + std::to_string(loc.near_lon) + ")");
+    }
+    return loc;
 }
 
 void

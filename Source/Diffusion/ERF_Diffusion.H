@@ -35,6 +35,23 @@ void DiffusionSrcForMom (const amrex::Box& bxx, const amrex::Box& bxy, const amr
                          const amrex::Array4<const amrex::Real>& mf_vy     ,
                          const bool use_stretched_dz, const bool use_variable_dz);
 
+/** \brief Add the nonlocal PBL countergradient source to horizontal momentum RHS. */
+void AddMomCountergradientSrc (const amrex::Box& bxx, const amrex::Box& bxy,
+                               const amrex::Box& domain,
+                               const int level,
+                               const amrex::Array4<      amrex::Real>& rho_u_rhs,
+                               const amrex::Array4<      amrex::Real>& rho_v_rhs,
+                               const amrex::Array4<const amrex::Real>& cell_data,
+                               const amrex::Array4<const amrex::Real>& mu_turb,
+                               const amrex::Array4<const amrex::Real>& detJ,
+                               const amrex::Gpu::DeviceVector<amrex::Real>& stretched_dz_d,
+                               const amrex::GpuArray<amrex::Real, AMREX_SPACEDIM>& dxInv,
+                               const SolverChoice& solverChoice,
+                               const bool use_stretched_dz,
+                               const bool use_variable_dz,
+                               const amrex::Array4<const amrex::Real>& wall_face13 = amrex::Array4<const amrex::Real>{},
+                               const amrex::Array4<const amrex::Real>& wall_face23 = amrex::Array4<const amrex::Real>{});
+
 /** \brief Add embedded-boundary stress-divergence diffusion source terms to the momentum RHS. */
 void DiffusionSrcForMom_EB (const amrex::MFIter& mfi,
                             [[maybe_unused]] const amrex::Box& domain,
@@ -121,11 +138,16 @@ void DiffusionSrcForState_N (const amrex::Box& bx, const amrex::Box& domain,
                              const bool use_SurfLayer,
                              const amrex::Vector<std::unique_ptr<SurfaceLayer>>& SurfLayer,
                              const amrex::Real implicit_fac,
-                             const ScalarDiffusionRefluxViews* reflux_flx = nullptr);
+                             const ScalarDiffusionRefluxViews* reflux_flx = nullptr,
+                             const amrex::Array4<const amrex::Real>& wall_face33 = amrex::Array4<const amrex::Real>{},
+                             const amrex::Array4<const amrex::Real>& wall_hfx = amrex::Array4<const amrex::Real>{},
+                             const amrex::Array4<const amrex::Real>& wall_qfx = amrex::Array4<const amrex::Real>{});
 
 /** \brief Native adapter for regular scalar diffusion on a vertically stretched grid. */
 void DiffusionSrcForState_S (const amrex::Box& bx, const amrex::Box& domain,
                              int start_comp, int num_comp,
+                             const amrex::Array4<const amrex::Real>& u,
+                             const amrex::Array4<const amrex::Real>& v,
                              const amrex::Array4<const amrex::Real>& cell_data,
                              const amrex::Array4<const amrex::Real>& cell_prim,
                              const amrex::Array4<amrex::Real>& cell_rhs,
@@ -160,6 +182,8 @@ void DiffusionSrcForState_S (const amrex::Box& bx, const amrex::Box& domain,
 void DiffusionSrcForState_T (const amrex::Box& bx, const amrex::Box& domain,
                              int start_comp, int num_comp,
                              const bool& rotate,
+                             const amrex::Array4<const amrex::Real>& u,
+                             const amrex::Array4<const amrex::Real>& v,
                              const amrex::Array4<const amrex::Real>& cell_data,
                              const amrex::Array4<const amrex::Real>& cell_prim,
                              const amrex::Array4<amrex::Real>& cell_rhs,
@@ -205,7 +229,6 @@ void ImplicitVerticalFluxForReflux_N (const amrex::Box& bx, const amrex::Box& do
                                       const SolverChoice& solverChoice,
                                       const amrex::Array4<const amrex::Real>& mf_mx,
                                       const amrex::Array4<const amrex::Real>& mf_my,
-                                      const bool use_mrf_countergradient,
                                       const amrex::Array4<      amrex::Real>& zflux);
 
 /** \brief As ImplicitVerticalFluxForReflux_N, on a vertically stretched mesh. */
@@ -217,7 +240,6 @@ void ImplicitVerticalFluxForReflux_S (const amrex::Box& bx, const amrex::Box& do
                                       const SolverChoice& solverChoice,
                                       const amrex::Array4<const amrex::Real>& mf_mx,
                                       const amrex::Array4<const amrex::Real>& mf_my,
-                                      const bool use_mrf_countergradient,
                                       const amrex::Array4<      amrex::Real>& zflux);
 
 /** \brief As ImplicitVerticalFluxForReflux_N, on a terrain-following mesh. */
@@ -231,7 +253,6 @@ void ImplicitVerticalFluxForReflux_T (const amrex::Box& bx, const amrex::Box& do
                                       const amrex::Array4<const amrex::Real>& mf_mx,
                                       const amrex::Array4<const amrex::Real>& mf_my,
                                       const bool implicit_metric,
-                                      const bool use_mrf_countergradient,
                                       const amrex::Array4<      amrex::Real>& zflux);
 
 /** \brief Add state diffusion source terms for embedded-boundary cells. */
@@ -315,11 +336,9 @@ void ComputeStressConsVisc_S (amrex::Box bxcc,
                               amrex::Array4<amrex::Real>& tau23, amrex::Array4<amrex::Real>& tau32,
                               const amrex::Array4<const amrex::Real>& er_arr,
                               const amrex::Array4<const amrex::Real>& mf_mx,
-                              const amrex::Array4<const amrex::Real>& mf_ux,
                               const amrex::Array4<const amrex::Real>& mf_vx,
                               const amrex::Array4<const amrex::Real>& mf_my,
                               const amrex::Array4<const amrex::Real>& mf_uy,
-                              const amrex::Array4<const amrex::Real>& mf_vy,
                               amrex::Array4<amrex::Real>& tau13i,
                               amrex::Array4<amrex::Real>& tau23i);
 
@@ -403,11 +422,9 @@ void ComputeStressVarVisc_S (amrex::Box bxcc,
                              amrex::Array4<amrex::Real>& tau23, amrex::Array4<amrex::Real>& tau32,
                              const amrex::Array4<const amrex::Real>& er_arr,
                              const amrex::Array4<const amrex::Real>& mf_mx,
-                             const amrex::Array4<const amrex::Real>& mf_ux,
                              const amrex::Array4<const amrex::Real>& mf_vx,
                              const amrex::Array4<const amrex::Real>& mf_my,
                              const amrex::Array4<const amrex::Real>& mf_uy,
-                             const amrex::Array4<const amrex::Real>& mf_vy,
                              amrex::Array4<amrex::Real>& tau13i,
                              amrex::Array4<amrex::Real>& tau23i);
 
@@ -545,7 +562,8 @@ void ImplicitDiffForStateLU_N (const amrex::Box& bx,
                                const amrex::BCRec* bc_ptr,
                                const bool use_SurfLayer,
                                const amrex::Real implicit_fac,
-                               const bool use_mrf_countergradient = false);
+                               const amrex::Array4<const amrex::Real>& wall_face = amrex::Array4<const amrex::Real>{},
+                               const amrex::Array4<const amrex::Real>& wall_pin = amrex::Array4<const amrex::Real>{});
 
 /** \brief Apply implicit vertical state diffusion on a vertically stretched grid. */
 void ImplicitDiffForStateLU_S (const amrex::Box& bx,
@@ -561,8 +579,7 @@ void ImplicitDiffForStateLU_S (const amrex::Box& bx,
                                const SolverChoice& solverChoice,
                                const amrex::BCRec* bc_ptr,
                                const bool use_SurfLayer,
-                               const amrex::Real implicit_fac,
-                               const bool use_mrf_countergradient = false);
+                               const amrex::Real implicit_fac);
 
 /** \brief Apply implicit vertical state diffusion on terrain-following coordinates. */
 void ImplicitDiffForStateLU_T (const amrex::Box& bx,
@@ -581,7 +598,6 @@ void ImplicitDiffForStateLU_T (const amrex::Box& bx,
                                const amrex::BCRec* bc_ptr,
                                const bool use_SurfLayer,
                                const amrex::Real implicit_fac,
-                               const bool use_mrf_countergradient = false,
                                const amrex::Array4<const amrex::Real>& mf_mx = {},
                                const amrex::Array4<const amrex::Real>& mf_my = {},
                                const bool implicit_metric = false);
@@ -609,7 +625,7 @@ void ImplicitDiffForMomLU_N (const amrex::Box& bx,
                              const amrex::BCRec* bc_ptr,
                              const bool use_SurfLayer,
                              const amrex::Real implicit_fac,
-                             const bool use_ysu_mom_countergradient);
+                             const amrex::Array4<const amrex::Real>& wall_face = amrex::Array4<const amrex::Real>{});
 
 /** \brief Apply implicit vertical momentum diffusion on a vertically stretched grid. */
 template <int stagdir>
@@ -627,8 +643,7 @@ void ImplicitDiffForMomLU_S (const amrex::Box& bx,
                              const SolverChoice& solverChoice,
                              const amrex::BCRec* bc_ptr,
                              const bool use_SurfLayer,
-                             const amrex::Real implicit_fac,
-                             const bool use_ysu_mom_countergradient);
+                             const amrex::Real implicit_fac);
 
 /** \brief Apply implicit vertical momentum diffusion on terrain-following coordinates. */
 template <int stagdir>
@@ -649,7 +664,6 @@ void ImplicitDiffForMomLU_T (const amrex::Box& bx,
                              const amrex::BCRec* bc_ptr,
                              const bool use_SurfLayer,
                              const amrex::Real implicit_fac,
-                             const bool use_ysu_mom_countergradient,
                              const amrex::Array4<const amrex::Real>& mf_x,
                              const amrex::Array4<const amrex::Real>& mf_y,
                              const bool implicit_metric);

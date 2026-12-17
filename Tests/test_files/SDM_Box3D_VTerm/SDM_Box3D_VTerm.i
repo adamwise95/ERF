@@ -20,7 +20,8 @@ zhi.type = "SlipWall"
 
 # TIME STEP CONTROL
 erf.fixed_dt = 0.00125
-erf.substepping_type = "None"
+erf.fixed_dt_cfl_limit = false  # keep the fixed dt the test was set up with (erf-model/ERF#5238)
+erf.timestepping_type = "RK3_NoSubstepping"
 
 # DIAGNOSTICS & VERBOSITY
 erf.sum_interval   = 1       # timesteps between computing mass

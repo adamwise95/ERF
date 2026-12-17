@@ -28,11 +28,6 @@ rebalance_columns (MultiFab& rho,
                    bool use_sfc)
 {
 
-#ifdef AMREX_USE_FLOAT
-    Real tol  = Real(1.0e-6);
-#else
-    Real tol  = Real(1.0e-10);
-#endif
     Real grav = CONST_GRAV;
 
     // int ncomp    = cons.nComp();
@@ -54,7 +49,7 @@ rebalance_columns (MultiFab& rho,
     // which has not been rebalanced, as given, and the base state would then depend on where
     // the boxes are split.  The boxes are therefore integrated in bands of equal lowest index,
     // bottom up.  The state each column reaches in a cell (pressure, theta, qv, qt and the
-    // cell-centre height) is kept in "below", whose z ghost cells are filled from the bands
+    // cell-center height) is kept in "below", whose z ghost cells are filled from the bands
     // already integrated before the next band starts.  A column whose cell below the box is
     // not covered by this level (the bottom of the domain, or of a refined patch) starts from
     // its own lowest cell.  With a single band nothing is kept and nothing is filled.
@@ -159,7 +154,7 @@ rebalance_columns (MultiFab& rho,
                         F = P_hi + myhalf*rho_tot_hi*grav*dz + C;
 
                         // Do iterations
-                        HSEutils::Newton_Raphson_hse(tol, RdoCp_d, dz,
+                        HSEutils::Newton_Raphson_hse(RdoCp_d, dz,
                                                      grav, C, Th_hi, T_hi,
                                                      qt_hi, qv_hi,
                                                      P_hi, R_hi, F, maintain_Th);
@@ -207,7 +202,7 @@ rebalance_columns (MultiFab& rho,
                     F = P_hi + myhalf*rho_tot_hi*grav*dz + C;
 
                     // Do iterations
-                    HSEutils::Newton_Raphson_hse(tol, RdoCp_d, dz,
+                    HSEutils::Newton_Raphson_hse(RdoCp_d, dz,
                                                  grav, C, Th_hi, T_hi,
                                                  qt_hi, qv_hi,
                                                  P_hi, R_hi, F, maintain_Th);

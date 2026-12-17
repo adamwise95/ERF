@@ -27,7 +27,7 @@
 #include <ERF_DataStruct.H>
 #include <ERF_EOS.H>
 #include <ERF_IndexDefines.H>
-#include <ERF_MicrophysicsUtils.H>
+#include <ERF_SaturationUtils.H>
 #include <ERF_SatAdj.H>
 
 namespace satadj_test {
@@ -349,7 +349,6 @@ inline SolverChoice make_solver_choice (const bool use_shoc)
     SolverChoice sc;
     sc.c_p = Cp_d;
     sc.rdOcp = kRdOcp;
-    sc.use_eamxx_shoc = false;
     sc.use_native_shoc = use_shoc;
     sc.turbChoice.resize(1);
     sc.turbChoice[0].pbl_type = use_shoc ? PBLType::NATIVE_SHOC : PBLType::None;

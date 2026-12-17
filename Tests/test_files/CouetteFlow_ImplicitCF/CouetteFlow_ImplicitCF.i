@@ -15,6 +15,7 @@ erf.prob_name = "Couette Flow"
 
 max_step = 50
 erf.fixed_dt = 0.01          # coarse; the fine level takes two steps of 0.1
+erf.fixed_dt_cfl_limit = false  # keep the fixed dt the test was set up with (erf-model/ERF#5238)
 
 amrex.fpe_trap_invalid = 1
 
@@ -43,7 +44,6 @@ erf.box1.in_box_hi = 4. 4. 8.
 erf.coupling_type  = "TwoWay"
 
 # TIME INTEGRATION
-erf.substepping_type  = Implicit
 erf.vert_implicit_fac = 1        # implicit vertical diffusion in all three RK stages
 
 # The path this test exercises, set explicitly rather than taken from the defaults so that

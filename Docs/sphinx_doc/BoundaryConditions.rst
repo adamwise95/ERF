@@ -46,6 +46,22 @@ and slip wall on the low and high :math:`y`-faces, and
 Note that no keyword is needed for a periodic boundary, here only the
 specification in ``geometry.is_periodic`` is needed.
 
+A domain may also be periodic in :math:`z` (``geometry.is_periodic = 1 1 1``), for example for
+homogeneous isotropic turbulence.  The vertical momentum, the stresses, the pressure gradient and
+the projection treat the bottom and top :math:`z`-faces as periodic on a flat mesh with uniform
+:math:`\Delta z` (``erf.terrain_type = None``, no grid stretching) without immersed buildings,
+in an anelastic run (``erf.compressibility_type = Anelastic``) or a fully compressible one
+advanced without acoustic substeps (``erf.timestepping_type = RK3_NoSubstepping``).  On such a
+mesh a fully compressible run that is periodic in :math:`z` must use ``RK3_NoSubstepping``: the
+acoustic substeps' implicit vertical solve cannot be periodic, and the run stops at startup
+otherwise.  Any other run that is periodic in :math:`z` (with terrain, a stretched mesh,
+immersed buildings, or pseudo-incompressible) still holds the vertical velocity on the bottom and
+top faces at its initial value, as at a wall.
+
+A domain that is periodic in :math:`z` must not use gravity (``erf.use_gravity = false``): the
+hydrostatic base state falls with height and cannot be periodic, so the run stops at startup
+otherwise.
+
 Each of these types of physical boundary condition has a mapping to a mathematical boundary condition
 for each type; this is summarized in the table below.
 
@@ -84,7 +100,17 @@ ERF-specific boundary type for a specified variable gradient. It is supported fo
 ``slipwall`` and ``noslipwall`` faces and for density on compressible ``slipwall`` faces.
 On a terrain-fitted mesh, a scalar with ``foextrap`` at the bottom or top of the domain diffuses
 nothing through that face: the condition is taken as zero flux along the face normal, which on
-sloping terrain is not the same as a zero vertical gradient. The
+sloping terrain is not the same as a zero vertical gradient.
+On a terrain-fitted mesh with terrain that slopes at a lateral face that extrapolates the state
+-- ``outflow``, ``open``, ``ho_outflow``, and ``inflow_outflow`` where the flow leaves
+(``xlo.type = "Outflow"``, ``xhi.type = "HO_Outflow"``, and so on) -- the ghost cells sit at a
+different height than the cells they are filled from. There the base state of the ghost cells is
+rebuilt at their own height, and the conserved state is extrapolated as a perturbation from it:
+the ghost density is the base density plus the density perturbation of the cells inside, and
+every other conserved variable takes the mixing ratio of the cells inside (for theta and the
+vapor, as a perturbation from theta_0 and qv_0), extrapolated as the face extrapolates: at zero
+order, or linearly on an ``ho_outflow`` face. An atmosphere at rest in hydrostatic balance then
+stays at rest, and a uniform scalar stays uniform. The
 ``surface_layer`` condition is an ERF-specific
 boundary type that employs the above set of boundary conditions but also directly specifies the
 subgrid scale diffusive fluxes; see :ref:`sec:surface_layer` for more information.
@@ -105,6 +131,32 @@ xlo.velocity = 1. 0. 0. sets all three componentns the inflow velocity,
 xlo.density       = 1. sets the inflow density,
 xlo.theta         = 300. sets the inflow potential temperature,
 xlo.scalar        = 2. sets the inflow value of the advected scalar
+
+In a compressible run the face values of theta, scalar, qv, qc and KE are made conserved with
+``<face>.density``, and every conserved variable the face does not give enters with the value 0.
+Without ``<face>.density`` the face takes all its conserved variables from the interior, except a
+primitive theta from a ``dirichlet_file`` (see below), which is applied without it.
+
+In an anelastic or pseudo-incompressible run ``<face>.density`` must be omitted on every face
+(ERF stops if it is given), and ERF sets the inflow density itself:
+
+- In an anelastic run it is the density of the first interior cell at the same height, which is
+  the base-state density :math:`\rho_0(z)`, since the density is held at the base state.
+- In a pseudo-incompressible run, on a lateral face that gives a primitive theta
+  (``<face>.theta``, or a ``dirichlet_file`` read as primitive theta) and no ``inflow_profile``,
+  it is :math:`(\rho\theta)_{\rm interior} / \theta_{\rm in}`. The pseudo-incompressible
+  constraint holds :math:`\rho\theta` at :math:`\rho_0\theta_0`, so this is the density that
+  matches the inflow theta, and :math:`\rho\theta` enters as :math:`\rho_0\theta_0 u`. The
+  momentum on the face is formed with this density too. A face that gives no theta takes the
+  density of the first interior cell.
+
+Each of ``<face>.theta``, ``scalar``, ``qv``, ``qc`` and ``KE`` that is given is multiplied by
+this density, on ``inflow`` and ``inflow_outflow`` faces alike.
+A face that gives any of them brings in 0 of every other conserved variable, as a compressible
+face with ``<face>.density`` does, except theta: a face that does not give ``<face>.theta`` takes
+it from the interior. A face that gives none of them takes them all from the interior.
+
+``inflow_outflow`` is supported on x and y faces only; ERF stops if a z face has it.
 
 Non-reflecting inflow
 ^^^^^^^^^^^^^^^^^^^^^
@@ -150,6 +202,101 @@ faces use their own ``theta``.
     xlo.theta               =   300.
     xlo.scalar              =   2.
 
+.. _sec:inflow-profiles:
+
+Terrain-following inflow profiles
+^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^
+
+On a terrain-fitted mesh the ground along an inflow face need not be level.
+``<face>.inflow_profile`` imposes a vertical profile of the wind, and of theta
+and tke where given, as a function of the height above the local ground: every
+boundary cell takes the profile at its own height above the terrain beneath it.
+Theta and tke are taken at the height of the face point of their cell row, since the
+ghost cell holds the value on the face (the diffusion at an open face takes it as the
+face value); the normal velocity is set on the face itself.
+The inflow therefore follows the terrain along the face and the terrain stays on
+the boundary, as WindNinja's inlets do; ``dirichlet_file`` instead holds one
+value per grid level along the whole face, at the heights of the flat grid, and
+ERF stops if the terrain moves the face's levels off those heights. The option applies to ``inflow`` and
+``inflow_outflow`` faces; on an ``inflow_outflow`` face only the cells where the
+flow enters take the profile. Density is ``<face>.density`` when that is given
+and is otherwise extrapolated from the interior; theta and tke are converted to
+conserved form with that density. The vertical velocity keeps its boundary value.
+
+``<face>.inflow_profile = log_law`` tabulates the neutral log law
+
+.. math::
+
+   u(z) = \frac{u_*}{\kappa} \ln\frac{z + z_0}{z_0}, \qquad
+   u_* = \frac{\kappa\, U}{\ln\left((z_{ref} + z_0)/z_0\right)},
+
+with :math:`z` the height above the ground, and prescribes tke
+:math:`= u_*^2/C_{\mu 0}^2` at the ground (the value ``erf.dirichlet_k`` holds in
+the first cell), tapering linearly to zero at ``tke_zscale`` :math:`u_*` with the
+floor used by ``erf.init_tke_from_ustar``. All inflow faces with ``log_law``
+share these parameters:
+
+.. list-table::
+   :header-rows: 1
+
+   * - Parameter
+     - Description
+     - Default
+   * - ``inflow_log_law.speed``
+     - wind speed :math:`U` at ``height`` [m/s]
+     - required
+   * - ``inflow_log_law.height``
+     - reference height :math:`z_{ref}` above the ground [m]
+     - 10
+   * - ``inflow_log_law.direction``
+     - direction the wind blows from [degrees, meteorological]
+     - 270
+   * - ``inflow_log_law.z0``
+     - roughness length [m]
+     - ``erf.most.z0``, else 0.1
+   * - ``inflow_log_law.max_speed``
+     - cap on the speed [m/s]; zero or negative means none
+     - none
+   * - ``inflow_log_law.tke_zscale``
+     - depth of the tke taper in units of :math:`u_*` [s]
+     - 700
+
+``<face>.inflow_profile = file`` reads ``<face>.inflow_profile_file``, a table
+in the layout of kynema-sgf's ``TabulatedProfile``: one row per height above the
+ground, heights strictly increasing. A comment line whose first word is ``z``
+names the columns (``z u v w T tke`` in any order; ``theta`` and ``k`` are
+accepted for ``T`` and ``tke``); other comment lines are ignored. Without such a
+header, four columns are ``z u v T`` and five are ``z u v T tke``. A ``w``
+column is read and not used. Theta and tke are prescribed only when their
+columns are present; otherwise they are extrapolated from the interior.
+
+::
+
+    xlo.type                 = "Inflow"
+    xlo.inflow_profile       = "log_law"
+    inflow_log_law.speed     = 20.0     # m/s at 10 m above the ground
+    inflow_log_law.direction = 285.0    # the wind blows from 285 degrees
+    inflow_log_law.max_speed = 35.0
+
+    yhi.type                 = "Inflow"
+    yhi.inflow_profile       = "file"
+    yhi.inflow_profile_file  = "profile.txt"
+
+To start the interior consistently, ``erf.input_sounding_wind_above_ground = true``
+interpolates the input sounding's winds at the height above the local ground, and
+``erf.input_sounding_theta_above_ground = true`` does the same for theta, which a
+profile file with a ``T`` column also applies above the ground: a capping inversion
+then follows the terrain in the interior as it does on the inflow faces. The
+pressure keeps the sounding's value at the physical height, the density follows
+from it, and each column is rebalanced hydrostatically with the shifted theta.
+Both flags default to false. On a terrain-fitted mesh started from an input
+sounding, ERF prints a warning at start-up when an inflow profile is set and the
+wind flag is off, or when the profile has a ``T`` column and the theta flag is off.
+``Exec/CanonicalTests/Canonical_RANS/Terrain_Inflow_Profile`` exercises the
+option over a raised plateau, an inclined and a declining slope, and a ridge
+across the inflow face, and the theta flag with a capping inversion over the
+incline.
+
 Scalar values at solid walls
 ^^^^^^^^^^^^^^^^^^^^^^^^^^^^
 
@@ -166,8 +313,10 @@ Supported wall inputs are specified in primitive form. On compressible
 ``slipwall`` and ``noslipwall`` faces, same-face ``density`` may
 be supplied so ERF stores the corresponding conserved value. ``density_grad``
 is supported only on compressible ``slipwall`` faces; supplying it on a
-``noslipwall`` face is an input error. Anelastic solid walls must omit both
-``density`` and ``density_grad``.
+``noslipwall`` face is an input error. Anelastic and pseudo-incompressible solid
+walls must omit both ``density`` and ``density_grad``: at an anelastic level the
+density is held at the base state, and a pseudo-incompressible level, which evolves
+the density as a compressible level does, does not support a wall density yet.
 
 For every supported variable, a fixed value and its corresponding gradient on
 the same face are mutually exclusive.
@@ -216,7 +365,8 @@ Couette regression test example, in which we specify
 Density may be prescribed at a solid wall in the same two ways as potential
 temperature: ``<face>.density`` sets a Dirichlet value and ``<face>.density_grad``
 sets a Neumann gradient.  Only one of the two may be given on a face, and neither
-is accepted for an anelastic run, where the density is not a free variable.
+is accepted for an anelastic run, where the density is not a free variable, or (not yet)
+for a pseudo-incompressible run.
 
 For a ``noslipwall`` face in a simulation with an active moisture model, the
 water-vapor mixing ratio may likewise be prescribed with ``<face>.qv``.  It is
@@ -238,31 +388,17 @@ The real BCs are only imposed for :math:`\psi = \left\{ \theta; \; q_v; \; u; \;
 by default, and for :math:`\rho` as well with ``WRFInput`` boundaries (below).
 In the lateral ghost cells, the density when it is not read, the passive
 scalars and the turbulent kinetic energy are extrapolated from the interior with
-zero gradient, and the moisture components not filled from WRF (see the
-hydrometeors below) are set to zero. For compressible ``WRFInput`` boundaries,
-``erf.use_wrf_bdy_density`` (true by default) uses the converted WRF dry-air
+zero gradient, and the moisture components other than :math:`q_v`
+(cloud and precipitating hydrometeors) are set to zero; hydrometeors are
+neither read from ``wrfbdy`` nor nudged toward WRF values. For compressible ``WRFInput`` boundaries,
+``erf.use_wrf_bdy_density`` (true by default when level 0 is FullyCompressible,
+false otherwise) uses the converted WRF dry-air
 density as the target for ``rho``, ``rho*theta``, and ``rho*qv`` and relaxes
 ``rho`` in the Davies zone. Pressure is still diagnosed from the ERF equation
 of state rather than directly nudged. This option is not supported for
-MetGrid-only boundaries, generic boundary-plane input, or anelastic runs.
-
-Cloud hydrometeors are opt-in. With ``erf.use_wrf_bdy_qc_qi = true``, ERF reads
-``QCLOUD`` and, for an ice-capable moisture model, ``QICE`` from ``wrfinput`` and
-all four value/tendency sides of ``wrfbdy``. Their time-interpolated primitive
-values fill density-weighted ``qc``/``qi`` lateral ghost cells. This supplies an
-exterior state to scalar advection; actual inward transport still depends on the
-normal velocity and advection operator. No-ice models neither read nor require
-``QICE``, and precipitating species are not mapped to cloud ice.
-
-Interior Davies relaxation is separate. ``erf.bdy_moist_nudge_type = 3`` relaxes
-active ``qv``, ``qc``, and ``qi`` toward the corresponding WRF targets using the
-existing spatial mask and adds no separate latent heating. Modes 0, 1, and 2 keep
-their legacy behavior, so setting ``use_wrf_bdy_qc_qi = true`` with one of those
-modes enables hydrometeor boundary transport without WRF-targeted hydrometeor
-nudging. Mode 3 requires the new option. Generic boundary-plane and MetGrid-only
-input are unsupported. An existing eight-variable ERFBdy cache remains valid
-when the option is false; enabling it requires regenerating an extended cache
-from ``wrfbdy`` so the appended ``QC`` and ``QI`` fields are present.
+MetGrid-only boundaries, generic boundary-plane input, or anelastic or
+pseudo-incompressible runs (ERF stops if it is set to true when level 0 is not
+FullyCompressible).
 
 .. |wrfbdy| image:: figures/wrfbdy_BCs.png
            :width: 600

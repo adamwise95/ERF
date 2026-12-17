@@ -49,14 +49,14 @@ void launch_helper_kernel (const int ncases,
         const amrex::Real velocity = kessler_terminal_velocity(test_case.rho, test_case.qp);
         const amrex::Real flux = kessler_precip_flux(test_case.rho, velocity, test_case.qp);
         const KesslerFaceState face = kessler_face_state(
-            test_case.face_k, test_case.face_k_hi,
+            test_case.face_k, 0, test_case.face_k_hi,
             test_case.face_rho_km1, test_case.face_rho_k,
             test_case.face_qp_km1, test_case.face_qp_k);
         const amrex::Real sedimentation = kessler_sedimentation_tendency(
             test_case.fz_hi, test_case.fz_lo, test_case.rho, test_case.dJinv, test_case.coef);
         const bool is_small = kessler_is_small_sedimentation_value(test_case.reduced_value);
-        const int substeps = kessler_num_sedimentation_substeps(
-            test_case.reduced_value, test_case.substep_dt, test_case.substep_dz);
+        const int substeps = kessler_num_sedimentation_substeps(kessler_fall_courant(
+            test_case.reduced_value, test_case.substep_dt, test_case.substep_dz, amrex::Real(1.0)));
 
         outputs_ptr[idx] = KernelOutputs{
             sat.dq_vapor_to_cloud,
@@ -107,7 +107,7 @@ KernelOutputs host_reference (const KernelCase& test_case)
     const amrex::Real velocity = kessler_terminal_velocity(test_case.rho, test_case.qp);
     const amrex::Real flux = kessler_precip_flux(test_case.rho, velocity, test_case.qp);
     const KesslerFaceState face = kessler_face_state(
-        test_case.face_k, test_case.face_k_hi,
+        test_case.face_k, 0, test_case.face_k_hi,
         test_case.face_rho_km1, test_case.face_rho_k,
         test_case.face_qp_km1, test_case.face_qp_k);
 
@@ -125,9 +125,10 @@ KernelOutputs host_reference (const KernelCase& test_case)
         kessler_sedimentation_tendency(test_case.fz_hi, test_case.fz_lo,
                                        test_case.rho, test_case.dJinv, test_case.coef),
         static_cast<int>(kessler_is_small_sedimentation_value(test_case.reduced_value)),
-        kessler_num_sedimentation_substeps(test_case.reduced_value,
-                                           test_case.substep_dt,
-                                           test_case.substep_dz)};
+        kessler_num_sedimentation_substeps(kessler_fall_courant(test_case.reduced_value,
+                                                                test_case.substep_dt,
+                                                                test_case.substep_dz,
+                                                                amrex::Real(1.0)))};
 }
 
 } // namespace

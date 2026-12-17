@@ -20,6 +20,14 @@ employs Moeng's formulation for Monin-Obukhov similarity theory (MOST) and ``cus
 specify the fluxes through ``ustar; tstar; qstar``. Currently, the MOST pathway is the primary flux type employed
 in ERF simulations and will be the focus in subsequent sections.
 
+With ``bulk_coeff`` fluxes, and on land cells where a land-surface model supplies the stresses, the roughness
+length is replaced each step by the value diagnosed from the stress by inverting the log law,
+:math:`z_0 = z_{ref} \exp[-(\kappa \overline{u}/u_{\star} + \Psi_m(\zeta))]`, and bounded to
+:math:`10^{-7}\,\mathrm{m} \le z_0 \le \min(1.5\,\mathrm{m}, z_{ref}/2)`. When the stress is zero
+(``erf.most.Cd = 0``, or a land-surface model that returns no momentum flux) :math:`u_{\star}` sits at its
+floor of machine epsilon and the exponent is far beyond the floating-point range; the lower bound is then
+returned without evaluating the exponential, so a run with ``amrex.fpe_trap_overflow = 1`` keeps going.
+
 
 MOST Theory
 ~~~~~~~~~~~~~~~~~~~
@@ -94,6 +102,44 @@ where the constants take the values proposed in `Dyer, Boundary Layer Meteorolog
 .. math::
   \sigma_{\theta}=1, \quad \beta = 5, \quad \gamma_{1}=16, \quad \gamma_{2}=16
 
+The stable side can instead take the quasi-normal scale elimination (QNSE) form of
+`Sukoriansky, Galperin and Perov, Boundary-Layer Meteorology, 2005
+<https://doi.org/10.1007/s10546-004-6848-6>`_ with ``erf.most.stable_functions = qnse``:
+
+.. math::
+  \Phi = \frac{1 + a\,\zeta}{1 + b\,\zeta}, \quad \Psi = -\frac{a - b}{b}\,\mathrm{ln}(1 + b\,\zeta),
+
+with separate coefficients for momentum and heat (``erf.most.qnse_am``, ``erf.most.qnse_bm``,
+``erf.most.qnse_ah``, ``erf.most.qnse_bh``). The QNSE theory gives eddy viscosities and
+diffusivities as functions of the Richardson number; the rational form in :math:`\zeta` and the
+default coefficients, 2.5 and 0.2 for both momentum and heat, are those of ERF's MRF and YSU
+schemes (``erf.qnse_*`` with ``erf.enable_qnse_stable_functions``), not values quoted from the
+paper. The form changes the whole stable side, not only its tail: near neutral
+:math:`\Phi \approx 1 + (a - b)\,\zeta`, a slope of 2.3 with the defaults against the
+Businger-Dyer 5 (observations give 4.7 to 6), so at :math:`\zeta = 0.1` the correction is about
+half the Businger-Dyer one and :math:`u_\star` already moves by a few percent; far from neutral
+:math:`\Phi` tends to :math:`a/b = 12.5`, so the surface stress and heat flux fall off more slowly
+than with the linear form, which is the limit :math:`b \to 0` at :math:`a = \beta`. A choice such
+as :math:`a = 5.2`, :math:`b = 0.2` keeps the Businger-Dyer slope near neutral with a bounded
+:math:`\Phi` (asymptote 26). With :math:`a_h = a_m` and :math:`b_h = b_m`, as in the defaults,
+:math:`\Phi_h = \Phi_m` and the turbulent Prandtl number is 1 on the stable side, as with
+Businger-Dyer; a stability-dependent Prandtl number, the distinguishing feature of QNSE, needs
+heat coefficients of its own. The surface-layer keys are separate from the PBL schemes' keys, which
+the surface layer does not read; ERF prints a warning at start-up when an MRF or YSU run sets
+the two differently. The 2 m and 10 m diagnostics hold :math:`\zeta` at 1 with Businger-Dyer and
+at the kernels' bound of 100 with QNSE, whose fold can lie above 1, so that they evaluate the
+profile at the :math:`\zeta` of the flux.
+The unstable side is Businger-Dyer with either choice. The choice applies to the prescribed-flux
+(Moeng) kernels and to their companions: the surface gradients the PBL schemes take from the MOST
+profile at the first cell, the 2 m and 10 m diagnostics, the surface shear production of the
+MYNN TKE, and the immersed wall laws (the legacy law with ``erf.if_stability_correction`` and the
+``fraction_stress`` law). The prescribed-temperature kernels use the Jimenez (2012) functions on
+both sides and refuse the option, as do the adiabatic kernels and the custom, rico and
+bulk_coeff fluxes, which use no stability function. The IBSEB building faces keep the
+Businger-Dyer functions, and the Cloud Chamber its Jimenez pair. A side-face surface layer
+reads its own ``erf.<face>.most.stable_functions``; the immersed wall laws read the
+unqualified ``erf.most.*`` keys only.
+
 Inverting the equations above, the MOST stability parameter,
 
 .. math::
@@ -156,11 +202,12 @@ with the flux type. Therefore, the MOST implementation in ERF is a specific meth
 
 MOST Inputs
 ~~~~~~~~~~~~~~~~~~~
-To evaluate the fluxes with MOST, the surface rougness parameter :math:`z_{0}` must be specified. This quantity may be considered a constant or may be parameterized through the friction velocity :math:`u_{\star}`. ERF supports five methods for parameterizing the surface roughness: ``constant``, ``charnock``, ``modified_charnock``, ``donelan``, and ``wave_coupled``. The latter four methods parameterize :math:`z_{0} = f(u_{\star})` and are described in `Jimenez & Dudhia, American Meteorological Society, 2018 <https://doi.org/10.1175/JAMC-D-17-0137.1>`_ and `Warner et. al, Ocean Modelling, 2010 <https://doi.org/10.1016/j.ocemod.2010.07.010>`_. The rougness calculation method may be specified with
+To evaluate the fluxes with MOST, the surface rougness parameter :math:`z_{0}` must be specified. This quantity may be considered a constant or may be parameterized through the friction velocity :math:`u_{\star}`. ERF supports five methods for parameterizing the surface roughness: ``constant``, ``charnock``, ``modified_charnock``, ``donelan``, and ``wave_coupled``. The latter four methods parameterize :math:`z_{0} = f(u_{\star})` and are described in `Jimenez & Dudhia, American Meteorological Society, 2018 <https://doi.org/10.1175/JAMC-D-17-0137.1>`_ and `Warner et. al, Ocean Modeling, 2010 <https://doi.org/10.1016/j.ocemod.2010.07.010>`_. The rougness calculation method may be specified with
 
 ::
 
-   erf.most.roughness_type_land = STRING  # Z_0 type over land (constant)
+   erf.most.roughness_type_land = STRING  # Z_0 type over land (constant,
+                                          # vegetation_table)
    erf.most.roughness_type_sea  = STRING  # Z_0 type over water (charnock, coare3.0,
                                           # donelan, modified_charnock, wave_coupled,
                                           # constant)
@@ -170,7 +217,56 @@ input was replaced by these two and now aborts the run if it is present.  The
 complete list of surface-layer inputs, with acceptable values and defaults, is in
 :ref:`sec:SurfaceLayerInputs`.
 
-If the ``charnock`` method is employed, the :math:`a` constant may be specified with ``erf.most.charnock_constant`` (defaults to 0.0185). If the ``modified_charnock`` method is employed, the depth :math:`d` may be specified with ``erf.most.modified_charnock_depth`` (defaults to 30 m). If the ``wave_coupled`` method is employed, the user must provide wave height and mean wavelength data.
+With ``erf.most.roughness_type_sea = constant`` a water column keeps the one domain
+roughness (``erf.most.z0``, or the file below) and takes the momentum and heat fluxes of
+the land formulas; its surface moisture is still the saturation value at the sea surface
+temperature. Until this change the value was accepted when read but stopped the run at
+the first step.
+
+With ``erf.most.roughness_type_land = vegetation_table`` each land column takes the
+roughness of its land-use category (``IVGTYP`` of the initial file, held with
+``erf.radiation.seb_vegetation_type_from_file = true``) from Noah-MP's table:
+
+.. math::
+
+   z_0 = f_v \, z_{0,\mathrm{MVT}}(c) + (1 - f_v) \, z_{0,\mathrm{soil}}
+
+for a category :math:`c` with vegetation, where :math:`f_v` is
+``erf.radiation.seb_vegetation_fraction``, :math:`z_{0,\mathrm{MVT}}` is the category's
+``Z0MVT`` and :math:`z_{0,\mathrm{soil}}` = 0.002 m is ``Z0SOIL``, both from the MODIS
+section of ``NoahmpTable.TBL`` (Noah-MP documentation, https://dx.doi.org/10.5065/ew8g-yr95).
+The weighting by :math:`f_v` is ERF's, the rule of the one domain roughness that
+``seb_vegetation_type`` sets: Noah-MP itself hands the atmosphere :math:`z_{0,\mathrm{MVT}}`
+for a vegetated column and :math:`z_{0,\mathrm{soil}}` for a bare one. Urban (13) and barren tundra (20)
+have no vegetation but a ``Z0MVT`` above zero and take :math:`z_{0,\mathrm{MVT}}`; snow and
+ice (15), barren (16) and water (17) take :math:`z_{0,\mathrm{soil}}`. A water column
+(land mask 0) keeps the sea roughness. Every level takes the map, after a regrid and on a
+restart too. It needs ``erf.radiation_model = TwoStream``, the ``moeng`` or ``rotate``
+flux type on the z-low face and no EB terrain, and it cannot be combined with
+``erf.most.roughness_file_name``.
+
+With ``vegetation_table`` and ``roughness_type_sea = constant``, ``erf.most.z0`` is the
+roughness of the water columns only (a lake or calm sea, for instance
+:math:`2 \times 10^{-4}` m), and the run stops without it: the one land roughness of
+``erf.radiation.seb_vegetation_type`` (or 0.1 m) would otherwise stand for water. With any other sea roughness ``erf.most.z0`` would act on no column, and the run
+stops. Urban columns take :math:`z_0` = 1 m: the run stops when
+the reference height (half the first cell) is not above the largest roughness. The
+surface layer bounds :math:`C - \psi_m`, with :math:`C = \ln(z_\mathrm{ref}/z_0)`, from
+below by :math:`\max(\min(C/2, 1), 1/2)` (``most_bracket_floor``), which caps
+:math:`u_*`. Near the ground the floor is 1/2 and the cap :math:`2 \kappa U`: in neutral and
+stable flow this holds below :math:`e^{1/2} z_0` (about 1.65 m for urban), and in
+unstable flow also at greater heights once :math:`z/L` is negative enough (at
+:math:`z_\mathrm{ref} = e \, z_0` from :math:`z/L \approx -0.2`). Keep the first cell
+center well above the largest roughness of the map; a level refined in z, made at a
+regrid, is checked when it is made. A checkpoint holds :math:`z_0`: a restart without
+``vegetation_table`` keeps the map's values from the checkpoint, as a restart with a new
+``erf.most.z0`` keeps the old one. A restart with the map re-applies it to the land columns
+only: a water column starts from the checkpoint's :math:`z_0`, and with
+``roughness_type_sea = constant`` keeps it, also when the sea roughness type changes to
+``constant`` at the restart. In a domain with no water column,
+``erf.most.z0`` with ``roughness_type_sea = constant`` is still needed, though it acts on no column.
+
+If the ``charnock`` method is employed, the :math:`a` constant may be specified with ``erf.most.charnock_constant`` (defaults to 0.0185). If the ``modified_charnock`` method is employed, the depth :math:`d` may be specified with ``erf.most.modified_charnock_depth`` (defaults to 30 m). If the ``wave_coupled`` method is employed, the significant wave height and mean wavelength come from a wave model (see `COASTER's documentation of the coupling to WW3 <https://coaster-model.readthedocs.io/en/latest/CouplingToWW3.html>`__): a driver such as COASTER supplies them at level 0 only, and the run stops when they are missing on a level where the sea roughness is computed.
 
 While the MOST methods relevant to air-sea interfaces (``charnock``, ``modified_charnock``, and ``wave_coupled``) dynamically compute :math:`z_{0}`, the ``constant`` case can also allow for spatially varying :math:`z_{0}` if an inputs file is employed. More specifically, one may specify
 
@@ -178,7 +274,12 @@ While the MOST methods relevant to air-sea interfaces (``charnock``, ``modified_
 
    erf.most.roughness_file_name    = STRING    #Name of file that contains (x,y,z_0)
 
-in the inputs file and ERF will populate the 2D :math:`z_{0}` array with values contained in the text file.
+in the inputs file. The file contains headerless ``x y z0`` triples, ordered
+with ``x`` varying fastest at ``xlo + i*dx``, ``ylo + j*dy`` for zero-based
+indices. Cover the full horizontal grid with finite, positive ``z0`` in meters.
+Non-EB terrain fills the surface slab; EB extends each value through the
+vertical column, including ghosts. One file supplies level 0 and interpolates
+to finer levels; per-level files preserve sharp material boundaries.
 
 When computing an average :math:`\overline{\phi}` for the MOST boundary, where :math:`\phi` denotes a generic variable, ERF supports a variety of approaches. Specifically, ``planar averages`` and ``local region averages`` may be computed with or without ``time averaging``. With each averaging methodology, the query point :math:`z` may be determined from the following procedures: specified distance :math:`z_{ref}` inward from the selected boundary, specified :math:`k_{index}`, or (when employing terrain-fitted coordinates) specified normal vector length :math:`z_{ref}`. The available inputs to the MOST boundary and their associated data types are
 
@@ -204,7 +305,7 @@ On the surface-temperature moisture path, when no positive
 ``most.surf_moist`` is available, the surface moisture used in the
 thermodynamic MOST state falls back to the atmospheric value.
 
-When neither ``erf.most.zref`` nor ``erf.most.k_arr_in`` is given, a mesh with terrain-fitted coordinates queries :math:`z_{ref} = 10` m above the surface, while a mesh without them uses the center of the first cell. On a vertically stretched mesh (``erf.grid_stretching_ratio`` or ``erf.terrain_z_levels``) that center, and the cell holding a specified :math:`z_{ref}`, come from the actual z levels rather than from a uniform spacing. A query height that lies exactly on a cell face belongs to the cell above the face, or is interpolated across it when ``erf.most.use_interpolation`` is true. The height in use is printed at start-up (``MOST reference height at level ...``). It is always the height above the surface; on the low z face of a constant-dz mesh, however, a value given in ``erf.most.zref`` is read as an absolute z, the height plus ``geometry.prob_lo[2]``, and ``erf.most.k_arr_in`` as an absolute cell index.
+When neither ``erf.most.zref`` nor ``erf.most.k_arr_in`` is given, every mesh uses the center of the first cell above the surface as :math:`z_{ref}`. On a vertically stretched mesh (``erf.grid_stretching_ratio`` or ``erf.terrain_z_levels``) that center, and the cell holding a specified :math:`z_{ref}`, come from the actual z levels rather than from a uniform spacing. On a mesh with terrain-fitted coordinates (which a stretched mesh without ``erf.terrain_type`` becomes) the first cell's height above the surface varies with the terrain, so the default is set column by column: half of the local first-cell thickness, with the query point at that cell's center (no displacement along the surface normal and nothing to interpolate) whichever of ``erf.most.use_normal_vector`` and ``erf.most.use_interpolation`` is set, and on a refined level that level's own first cell. ``erf.most.radius`` must be 0 with the default. A terrain-fitted mesh used to query 10 m above the surface instead; set ``erf.most.zref = 10`` to keep that query. Every terrain-fitted deck without ``erf.most.zref`` changes: when the first cell is thicker than 10 m the same cell's wind is used, but the log law now takes the cell center height rather than 10 m, and when it is thinner the cell changes too. The YSU scheme requires the reference at 10 m, so on a terrain-fitted mesh it needs ``erf.most.zref = 10`` with ``erf.most.use_interpolation = true``. A specified query height that lies exactly on a cell face belongs to the cell above the face, or is interpolated across it when ``erf.most.use_interpolation`` is true. The height in use, or its range over the columns, is printed at start-up (``MOST reference height at level ...``). It is always the height above the surface; on the low z face of a constant-dz mesh, however, a value given in ``erf.most.zref`` is read as an absolute z, the height plus ``geometry.prob_lo[2]``, and ``erf.most.k_arr_in`` as an absolute cell index.
 
 We now consider two concrete examples. To employ an instantaneous ``planar average`` at a specified vertical height above the bottom surface, one would specify:
 
@@ -267,7 +368,116 @@ where :math:`w_*` is the (Deardorff) convective velocity scale and
 :math:`\beta=1.2` (Beljaars 1995, QJRMS). Because :math:`w_*` is computed from the
 boundary layer depth, ``erf.most.include_wstar`` requires ``erf.most.pblh_calc`` to
 name a PBL height scheme; leaving it at its default of ``none`` is an error, since no
-boundary layer depth would ever be diagnosed.
+boundary layer depth would ever be diagnosed. The surface layer diagnoses the
+``MYNN25`` height itself, with any ``erf.pbl_type``, but ``MYNNEDMF``, ``YSU`` and
+``MRF`` take the height from the PBL scheme of the same name, so
+``erf.most.pblh_calc = MYNNEDMF``, ``YSU`` or ``MRF`` requires the same
+``erf.pbl_type`` on every level; any other combination is an error. ``MYNNEDMF`` is
+the scheme's own hybrid :math:`\theta_v` / TKE height (WRF's ``get_pblh``), the one
+it writes to the ``pblh`` plot variable; it is taken from the previous call of the
+scheme, so the fluxes at the start of a run use no *w*\* correction.
+
+.. _sec:MovingSurface:
+
+Moving surface
+~~~~~~~~~~~~~~
+Over an ocean the surface moves with the current, and the stress depends on the wind
+relative to it (e.g. Bye and Wolff 1999, JPO). With
+
+::
+
+   erf.most.surface_current = 0.5 0.2
+
+the water surface moves at :math:`(u_s, v_s)` = (0.5, 0.2) m/s along the grid's x and y
+axes, not east and north: on a rotated or projected grid an earth-relative current must first
+be turned into the grid's directions. The surface layer takes :math:`(u - u_s, v - v_s)`
+wherever it uses the near-surface wind: in the mean speed :math:`|\bar{\mathbf{u}}|` and mean
+components behind :math:`u_*`, the Obukhov length
+and the roughness, in the direction and magnitude of the stresses, and in the wind speed
+of the heat and moisture fluxes. The 10 m wind diagnostics ``u_10m`` and ``v_10m`` are the
+relative wind from the similarity profile plus the current, so they remain winds over the
+ground.
+
+PBL schemes take :math:`u_*`, :math:`\theta_*` and the Obukhov length from the surface layer,
+so these are relative to the surface, while the winds a scheme reads from the grid itself stay
+absolute. The vertical shear does not depend on the frame, since the current is the same at
+every height of a column, but a wind speed does. YSU, for example, forms its surface bulk
+Richardson number from the relative mean speed of the surface layer but those of the levels
+above from the absolute wind, and the countergradient momentum terms of the newer YSU use the
+absolute wind at the lowest level. MRF likewise forms the bulk Richardson numbers of its
+boundary-layer height from the absolute wind. MYNN reads only the shear and the surface-layer
+scales from the wind, so it is consistent with the moving surface.
+
+Only water moves. A face of the lowest cells takes the current where the cells on both sides
+of it are water (land mask 0), and is at rest over land and buildings. A water cell on the
+coast therefore has one face at rest across the coastline, and where the surface layer works at
+cell centers, averaging the two faces of the cell, it sees half the current along that
+direction. A current set with ``erf.most.surface_current`` is uniform and takes no account of
+where the water is: lakes and rivers in the land mask move with it as well as the sea, so it is
+meant for idealized domains and domains whose only water is the ocean. A surface with no water is an error, since the
+current would do nothing; idealized cases are all land unless ``erf.is_land = 0``. The current
+is applied at the z-low face on every level, and is not supported with EB terrain.
+
+With ``erf.use_coupled_currents`` an ocean coupler supplies the current instead, as eastward
+and northward components at the cell centers of the level-0 surface, through
+``ERF::ApplyOceanSurfaceState``. They are turned to the grid axes with the grid orientation
+from the latitude and longitude (a grid without them is taken to be aligned with east) and
+averaged to the faces. A face takes the current where the cells on both sides of it are water
+and covered by the ocean, and is at rest elsewhere, including before the coupler's first call;
+lakes the ocean model does not reach stay at rest. The surface is therefore at rest when ERF
+initializes, so the initial fluxes, and the TKE initialized from :math:`u_{\star}`, use the
+absolute wind; the relative wind takes over from the first step after the coupler's first
+call. A regridded level 0 takes the coupler's last current again. Like the coupled SST, it is
+applied on level 0 only; refined levels are at rest, so their fluxes use the absolute wind and
+differ from level 0's where they meet, and ERF warns at start-up when there are any. The option needs a surface-layer boundary at the
+z-low face, or ERF stops at start-up.
+
+Limits on the similarity solution
+~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~
+In every flux kernel the log-law brackets :math:`C - \psi_m` and :math:`C - \psi_h`, with
+:math:`C = \ln(z_{ref}/z_0)`, are held at or above :math:`C/2` clamped to
+:math:`[1/2,\,1]`. In strongly unstable, weak-wind air over rough ground :math:`\psi` exceeds
+:math:`C`, and without the floor :math:`u_{\star}` turns negative and, for a prescribed heat
+flux, the diagnosed surface temperature falls below the air under an upward flux. The floor
+is 1 wherever :math:`z_{ref} \geq e^2 z_0`, stays under the neutral value :math:`C` wherever
+:math:`z_{ref} \geq e^{1/2} z_0`, and keeps :math:`u_{\star}` positive and finite where the
+roughness length reaches or exceeds :math:`z_{ref}` (:math:`C \leq 0`, e.g. tall canopies on
+a fine vertical grid). The value of the floor is tied to the 0.5 under-relaxation of the
+:math:`u_{\star}` iteration, which converges on the unstable branch only for brackets above
+about 0.8.
+
+With a prescribed surface temperature, :math:`z_{ref}/L` solves
+:math:`z_{ref}/L = Ri_b\,(C - \psi_m)^2/(C - \psi_h)` by under-relaxed iteration. In stable air
+with :math:`z_0` comparable to or above :math:`z_{ref}` the residual of this equation can come
+within the tolerance of zero without crossing it, and the iteration then creeps instead of
+converging. If it has not converged after the maximum number of passes, the constant-roughness
+kernels (``surface_temp`` and its EB counterpart) solve the same equation by bracketing and
+bisection, starting from where the iteration started, instead of stopping the run.
+
+A prescribed *stable* flux (``erf.most.surf_temp_flux`` < 0) can only be carried down to a
+minimum wind at :math:`z_{ref}`: with the Businger-Dyer functions the wind a friction velocity
+supports, :math:`u_{\star}(C + 5\,z_{ref}/L)/\kappa`, is smallest at :math:`z_{ref}/L = C/10`,
+and below that wind the flux has no similarity solution (Basu et al., "An inconvenient 'truth'
+about using sensible heat flux as a surface boundary condition in models under stably
+stratified regimes", Boundary-Layer Meteorol., 2008). Where the bracket floor binds first
+(:math:`C < 1/3`), the minimum is instead where :math:`C + 5\,z_{ref}/L` reaches the floor.
+With the QNSE functions the supported wind is :math:`u_{\star}(C + c\,\mathrm{ln}(1 + b_m z_{ref}/L))/\kappa`
+with :math:`c = (a_m - b_m)/b_m`; its first minimum, found by a safeguarded Newton iteration on
+the bracket where the supported wind falls, sits at a lower wind
+than Businger-Dyer's (0.53 against 0.70 m/s at :math:`z_{ref}` = 4.43 m, :math:`z_0` = 0.5 m and
+a flux of -0.0025 K m/s), and for :math:`C` above :math:`c\,(2 - \mathrm{ln}\,3)` (10.4 with the
+default coefficients) there is none below the bound :math:`z_{ref}/L = 100` of the kernels, which
+then hold :math:`z_{ref}/L` there and reduce the flux as at a fold.
+Wherever the wind is below the minimum, for example under a forest canopy that slows the
+first-cell wind to about 1 m/s, ERF holds :math:`z_{ref}/L` at the fold and applies only the
+virtual heat flux that the wind carries there, which is weaker than the prescribed one. Only
+the downward prescribed components are reduced: a prescribed evaporation flux that offsets
+part of the cooling is applied in full, and so is an upward sensible flux when a prescribed
+condensation flux makes the net flux stable. Prescribing the surface temperature
+(``erf.most.pot_surf_temp``, optionally with ``erf.most.surf_heating_rate`` to cool it in
+time, as the GABLS1 and Stable_ABL_Flat inputs do) avoids this limit. For weak-wind
+convective runs, ``erf.most.include_wstar`` adds the convective velocity scale to the wind and
+keeps the solution away from the bracket floor.
 
 On a refined level, the ``MYNN25`` diagnostic runs on the level's own columns only when its
 grids run from the ground to the top of the domain in every column. A refined region that
@@ -354,7 +564,7 @@ it feeds (``most.include_wstar``) are likewise zlo-only.
 Lateral (x/y) surface-layer boundaries currently require every grid on that
 level to span its full vertical extent.  Grids decomposed in z and
 partial-height refined grids are not supported; configure
-``erf.max_grid_size_z`` accordingly.
+``amr.max_grid_size_z`` accordingly.
 Deardorff LES, RANS, and PBL models, including SHOC, support SurfaceLayer
 only at zlo; they cannot be combined with lateral or upper surface-layer
 boundaries.  Smagorinsky LES, including its 2-D variant, uses the generic
@@ -416,23 +626,29 @@ specified in the SurfaceLayer potential-temperature convention, while
 ``erf.most.abs_surf_temp`` (with ``erf.most.surf_heating_rate`` then a rate of change of
 the absolute temperature) is converted every step with the same diagnosed surface
 pressure. ``erf.most.surf_temp`` is the deprecated spelling of ``erf.most.pot_surf_temp``. SST and
-skin-temperature data from WRFInput, wrflowinp, and Metgrid are normalized to
-that same convention at ingestion; coupled SST is converted when it enters
+skin-temperature data from WRFInput, wrflowinp, and Metgrid are kept as absolute
+temperature and converted the same way, with the current diagnosed surface pressure,
+each time the SurfaceLayer uses them; coupled SST is converted when it enters
 the SurfaceLayer, while Noah-MP's absolute ``t_sfc`` remains owned by the
 radiation path and is not adopted as the SurfaceLayer field.
 
 Notes
 ^^^^^
 
-With ``erf.terrain_type = EB``, SurfaceLayer does not support planar SST/TSK
-from real-data input, coupled-ocean SST, or LSM surface-temperature or
-surface-flux providers because those LSM flux arrays are planar and the helper
-only writes their ``k=0`` slab, while EB MOST consumes surface parameters on
-arbitrary cut-cell ``k``; no 2-D-to-cut-cell mapping is defined. Custom/file-
-driven roughness (``most.roughness_file_name``) is also unsupported under EB
-for the same planar-provider compatibility policy. Ordinary EB SurfaceLayer
-operation using SurfaceLayer-native prescribed or default state remains
-supported.
+With ``erf.terrain_type = EB``, ``erf.eb_boundary_type = SurfaceLayer``
+activates MOST independently of ``zlo.type``, which may remain ``SlipWall``
+when covered by EB terrain. A diffusive closure is required. Prescribe
+roughness with ``erf.most.z0`` or ``erf.most.roughness_file_name``, using
+``erf.is_land = 1`` and ``erf.most.roughness_type_land = constant``.
+
+For any ``zlo.type``, the first ``erf.data_log`` file
+reports ``u_star``, ``t_star``, and ``olen`` as ``nan`` (unavailable).
+The existing surface sum samples the lowest grid plane of the 3D EB fields,
+not the embedded surface; an average over that surface is not implemented.
+
+EB SurfaceLayer does not support sea surface-flux models, planar SST/TSK,
+coupled-ocean SST, or LSM surface-temperature/flux providers. These planar
+providers have no defined mapping to EB cut cells.
 
 - For both flux and sst modes, the time column is reset relative to the simulation elapsed time (t=0s). This might cause issues with simulations initialized with real data, such as WRFInput.
 - The sst mode only applies the surface temperature where there are ocean cells (landmask=0). This can be forced with ``erf.is_land = 0``.

@@ -1,12 +1,15 @@
 #ifndef ERF_SLM_H
 #define ERF_SLM_H
 
+#include <set>
+#include <unordered_set>
 #include <string>
 #include <vector>
 #include <memory>
 #include <ctime>
 
 #include <AMReX_FArrayBox.H>
+#include <AMReX_GpuAtomic.H>
 #include <AMReX_Geometry.H>
 #include <AMReX_MultiFabUtil.H>
 #include <AMReX_iMultiFab.H>
@@ -168,6 +171,44 @@ namespace SLM_DSW {
 using SLMParameterTable = std::unordered_map<std::string, amrex::Vector<std::pair<std::string, amrex::Vector<amrex::Real>>>>;
 
 /**
+ * The first land cell of an SLM step where a kernel met a state it cannot step from, for
+ * AdvanceSLM to stop the run with after the kernels. A device assert does nothing in a GPU
+ * release build (erf-model/ERF#5554), so the kernels record the cell here instead.
+ */
+struct SLMCellFailure {
+    enum Code : int {
+        none = 0,
+        soil_state_not_finite,          // value0 = soil temperature, value1 = soil wetness at k
+        ground_balance_not_finite,      // value0 = ground skin temperature, value1 = top soil temperature
+        reference_below_displacement    // value0 = reference height, value1 = displacement height
+    };
+    int code = none;
+    int i = 0;
+    int j = 0;
+    int k = 0;
+    amrex::Real value0 = 0.0;
+    amrex::Real value1 = 0.0;
+};
+
+/**
+ * Records a failure at (i, j, k) unless another cell has already been recorded.
+ */
+AMREX_GPU_HOST_DEVICE AMREX_FORCE_INLINE
+void slm_record_failure (SLMCellFailure* fail, const int code, const int i, const int j,
+                         const amrex::Real value0, const amrex::Real value1,
+                         const int k = 0) noexcept
+{
+    if (amrex::Gpu::Atomic::CAS(&fail->code, static_cast<int>(SLMCellFailure::none), code)
+        == static_cast<int>(SLMCellFailure::none)) {
+        fail->i = i;
+        fail->j = j;
+        fail->k = k;
+        fail->value0 = value0;
+        fail->value1 = value1;
+    }
+}
+
+/**
  * The Simplified Land-surface Model (SLM) supplies lower-boundary
  * sensible-heat, latent-heat, and momentum fluxes for land cells.
  *
@@ -211,6 +252,7 @@ public:
             "or choose a different erf.land_surface_model.");
 
         use_terrain = sc.terrain_type != TerrainType::None;
+        m_latitude_degrees = sc.latitude;
 
         // Where the initial data come from, which can supply the soil layers (see Init)
         m_init_type = sc.init_type;
@@ -387,6 +429,51 @@ public:
     }
 
     /**
+     * Returns the number of 2D surface state fields SLM carries from one step to the next
+     * outside lsm_fab_vars (canopy and puddle water, canopy, canopy-air and ground temperatures,
+     * snow albedo and age).
+     */
+    int
+    Lsm_Surface_State_Size () override { return static_cast<int>(surface_state_fields().size()); }
+
+    /**
+     * Returns a 2D surface state field of this level.
+     */
+    amrex::MultiFab*
+    Lsm_Surface_State_Ptr (const int& varIdx) override
+    {
+        const auto fields = surface_state_fields();
+        AMREX_ALWAYS_ASSERT(varIdx >= 0 && varIdx < static_cast<int>(fields.size()));
+        return fields[varIdx];
+    }
+
+    /**
+     * Registers a 2D surface state field of the source level.
+     */
+    void
+    Lsm_Set_Source_Surface_State_Ptr (const int& varIdx,
+                                      amrex::MultiFab* source_data_ptr) override
+    {
+        const int n = static_cast<int>(surface_state_fields().size());
+        AMREX_ALWAYS_ASSERT(varIdx >= 0 && varIdx < n);
+        if (static_cast<int>(source_surface_state.size()) != n) {
+            source_surface_state.resize(n, nullptr);
+        }
+        source_surface_state[varIdx] = source_data_ptr;
+    }
+
+    /**
+     * The 2D fields, not in lsm_fab_vars, that hold state from one step to the next: the
+     * checkpoint keeps them, so a level that is made or remade must keep them too (issue 5177).
+     * Everything else SLM holds in 2D is set again from these and the soil at each step.
+     */
+    amrex::Vector<amrex::MultiFab*>
+    surface_state_fields ()
+    {
+        return {&mw, &mws, &t_canop, &t_cas, &q_cas, &t_ground_skin, &albold_noahmp, &tauss_noahmp};
+    }
+
+    /**
      * Returns whether Copy_State_to_Lsm has filled tref, qref and pref.
      */
     bool
@@ -507,6 +594,17 @@ public:
     set_terrain_inputs (const amrex::Vector<std::unique_ptr<amrex::MultiFab>>& sst_in,
                         const amrex::Vector<std::unique_ptr<amrex::iMultiFab>>& lmask_in) override;
 
+    void set_latitude_input (const amrex::MultiFab* latitude_in) override
+    {
+        AMREX_ALWAYS_ASSERT_WITH_MESSAGE(
+            latitude_in == nullptr ||
+            (latitude_in->boxArray() == landtype.boxArray() &&
+             latitude_in->DistributionMap() == landtype.DistributionMap()),
+            "SLM: latitude input must have the same 2-D layout and distribution mapping as "
+            "the SLM landtype field");
+        m_latitude = latitude_in;
+    }
+
     int Lsm_Type () override
     {
         return LSM_Type::SLM;
@@ -526,7 +624,9 @@ public:
 
     void init_soil_tw ();
 
-    void init_slm_vars ();
+    // reset_soil_targets: also set the soil nudging targets soilt_obs and soilw_obs to the
+    // current soil state, as at the start of a run
+    void init_slm_vars (bool reset_soil_targets = true);
 
     /**
      * Initializes local SLM fields from WRFInput data.
@@ -617,13 +717,27 @@ public:
                                   amrex::Real& bgap, amrex::Real& wgap,
                                   amrex::Real& xl_out, amrex::Real& chil_out, amrex::Real& phi1_out, amrex::Real& phi2_out);
 
-    void transfer_coeff (const amrex::MFIter &mfi);
+    // fail: where a land cell whose reference height is not above its displacement height
+    // is recorded
+    void transfer_coeff (const amrex::MFIter &mfi, SLMCellFailure* fail);
 
     void resistances (const amrex::MFIter &mfi);
 
     void fluxes_canopy (const amrex::MFIter &mfi);
 
-    void solve_ground_skin_temperature (const amrex::MFIter &mfi);
+    // Stop the run if a vegetated land cell's canopy is at or below freezing, which SLM
+    // does not treat (erf-model/ERF#4467).
+    void check_canopy_above_freezing (const char* when) const;
+
+    // fail: where a land cell whose ground energy balance is not finite is recorded; its
+    // ground skin temperature is then left as it was
+    void solve_ground_skin_temperature (const amrex::MFIter &mfi, SLMCellFailure* fail);
+
+    // Stop the run with the cell an SLM step recorded in fail, if any
+    void abort_on_cell_failure (const SLMCellFailure& fail) const;
+
+    // Record in fail the first land soil cell whose temperature or wetness is not finite
+    void check_soil_state_finite (SLMCellFailure* fail) const;
 
     void soil_water (const amrex::MFIter &mfi);
 
@@ -642,7 +756,8 @@ public:
 
 #ifdef ERF_USE_NETCDF
     void writeSLM_NetCDF (const amrex::MultiFab& mf, const amrex::Vector<std::string>& varnames,
-                          const amrex::Real cur_time, const std::string plot_prefix, const int level_step);
+                          const amrex::Real cur_time, const std::string plot_prefix, const int level_step,
+                          const int lev);
 
     void writeNCHeader (ncutils::NCFile &nc_file, const amrex::Geometry &geom);
 
@@ -724,6 +839,9 @@ private:
     // timestep
     amrex::Real m_dt;
 
+    // the AMR level of this SLM, for messages
+    int m_lev = 0;
+
     // domain klo-1 or lsm khi
     int khi_lsm;
 
@@ -769,6 +887,7 @@ private:
 
     amrex::Real z0_soil = 0.01; // baresoil roughness length (m)
     static constexpr amrex::Real tfriz = 273.15;
+    bool m_initial_canopy_checked = false; // the first AdvanceSLM checks the initial canopy
     amrex::Real mws_mx0 = 50.0; // maximum puddle water storage (mm)
 
     static constexpr amrex::Real epsv = 0.61;
@@ -803,7 +922,12 @@ private:
 
     // TODO: placeholder landmask array - should probably use the one defined by ERF
     amrex::iMultiFab landmask;
-    amrex::iMultiFab landtype; // IGBP landtype (1 to 16)
+    amrex::iMultiFab landtype; // MODIS landtype (0 for water, 1 to 20 on land)
+    // Non-owning ERF per-column latitude [degrees]. ERF refreshes this before every
+    // Advance, including after a level remake, before UpdateLAI can use it.
+    const amrex::MultiFab* m_latitude = nullptr;
+    // Constant erf.latitude fallback [degrees] for cases without m_latitude.
+    amrex::Real m_latitude_degrees = amrex::Real(90.0);
     amrex::iMultiFab nroot; // number of rooted soil layers used by the Noah BTR=1 stress factor
     amrex::MultiFab LAI; // leaf area index
     amrex::MultiFab SAI; // stem area index
@@ -831,7 +955,6 @@ private:
     amrex::MultiFab precip_sfc; // precipitation reaching to soil top through canopy
     amrex::MultiFab mw_mx; // max of mw
     amrex::MultiFab mws_mx; // max of mws
-    amrex::MultiFab BAI; // Basal area index, sq.feet/acre
     amrex::MultiFab IMPERV;
 
     // Packed MF containing 1D arrays of variables used in soil temperature and soil water
@@ -859,10 +982,6 @@ private:
     amrex::MultiFab evp_soil;
     amrex::MultiFab evp_air;
 
-    // Albedos
-    amrex::MultiFab albedovis_v, albedonir_v; // visible and NIR albedos for vegetation
-    amrex::MultiFab albedovis_s, albedonir_s; // visible and NIR albedos for soil
-
 
     // Resistances
     amrex::MultiFab r_a; // aerodynamic resistance between surface and ref level
@@ -880,6 +999,16 @@ private:
 
     amrex::Real start_time = -1.0;
     bool first_step = true;
+
+#ifdef ERF_USE_NETCDF
+    // The NetCDF land output files made so far in this run, one per level: a level made again
+    // by a regrid appends to its file rather than replacing it (shared by all levels' SLMs)
+    static inline std::set<std::string> s_nc_files_made;
+
+    // Set when this run was restarted from a checkpoint: the first write of each NetCDF land
+    // output file then appends to the file of the earlier run, if there is one
+    static inline bool s_nc_restarted = false;
+#endif
     bool m_updated = false;
 
     std::string parameter_file = "NoahmpTable.TBL";
@@ -900,10 +1029,9 @@ private:
     std::vector<std::vector<amrex::Real>> sai_table; // table containing monthly SAI values for each land type
     std::vector<std::vector<amrex::Real>> lai_table; // table containing monthly LAI values for each land type
 
-    amrex::Gpu::DeviceVector<amrex::Real> d_lai_curr; // GPU LAI values for current month only
-    amrex::Gpu::DeviceVector<amrex::Real> d_lai_next; // GPU LAI values for next month
-    amrex::Gpu::DeviceVector<amrex::Real> d_sai_curr; // GPU SAI values for current month only
-    amrex::Gpu::DeviceVector<amrex::Real> d_sai_next; // GPU SAI values for next month
+    // Twelve contiguous rows for each table, copied to the device at initialization.
+    amrex::Gpu::DeviceVector<amrex::Real> d_lai_table;
+    amrex::Gpu::DeviceVector<amrex::Real> d_sai_table;
 
     bool use_param_file = false;  // whether to initialize using parameters from file
     bool interpolate_lai = false; // whether to interpolate LAI+SAI between monthly values for each landtype (Noah-MP style, dynamic veg=4)
@@ -1018,6 +1146,10 @@ private:
     // source level registered by Set_Source_Ptrs
     bool has_atmos_state = false;
     bool source_has_atmos_state = false;
+
+    // the source level's 2D surface state fields (surface_state_fields), registered with the
+    // other source pointers
+    amrex::Vector<amrex::MultiFab*> source_surface_state;
 
     // set when this level was made from a source level without the atmospheric
     // state: the next Update_Lsm_Vars then calls init_slm_vars again

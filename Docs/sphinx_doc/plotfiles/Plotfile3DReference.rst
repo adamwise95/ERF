@@ -195,6 +195,11 @@ The default subvolume inventory is documented on :ref:`sec:Plotfiles`.
 |                             | vorticity        |
 |                             | [1/s^2]          |
 +-----------------------------+------------------+
+| **lateral_convergence**     | horizontal       |
+|                             | convergence      |
+|                             | -(du/dx + dv/dy) |
+|                             | [1/s]            |
++-----------------------------+------------------+
 | **magvel**                  | magnitude of     |
 |                             | velocity [m/s]   |
 |                             |                  |
@@ -389,6 +394,17 @@ The default subvolume inventory is documented on :ref:`sec:Plotfiles`.
 |                             | above 1 the cap  |
 |                             | is active, 0     |
 |                             | when off [-]     |
++-----------------------------+------------------+
+| **lt_N2**                   | N^2 of the       |
+|                             | long-tail stable |
+|                             | mixing; 0 when   |
+|                             | off [1/s^2]      |
++-----------------------------+------------------+
+| **lt_shear**                | Strain magnitude |
+|                             | S of the         |
+|                             | long-tail stable |
+|                             | mixing; 0 when   |
+|                             | off [1/s]        |
 +-----------------------------+------------------+
 | **walldist**                | Wall distance    |
 |                             | for RANS models  |
@@ -725,7 +741,7 @@ energy balance is on (``erf.ibseb.enable = true``); without it the names are
 dropped from the stream silently. Each is the mean over the wall faces that
 touch the cell (up to three at an outside corner, six in a one-cell slot) and
 zero where the cell touches none, so they are face diagnostics scattered onto
-cells rather than cell-centred fields.
+cells rather than cell-centered fields.
 
 The ``qrain``, ``qsnow``, and ``qgraup`` rows are available when the active
 moisture scheme provides the corresponding rain, snow, or graupel component.
@@ -754,6 +770,17 @@ term of :math:`D\zeta/Dt` and not the full tendency; in particular the tilting
 term :math:`\omega_x \, \partial w / \partial x + \omega_y \, \partial w /
 \partial y`, which converts horizontal vorticity into vertical vorticity, is not
 included and is not output separately.
+
+``lateral_convergence`` is the negative of the horizontal divergence,
+
+.. math::
+
+   C = -\left( \frac{\partial u}{\partial x} + \frac{\partial v}{\partial y} \right),
+
+with units of :math:`\mathrm{s}^{-1}`. It is positive where air converges
+horizontally (for example in the inflow beneath an updraft) and negative where it
+diverges. The horizontal derivatives are taken at constant height and include the
+map factors, as for ``vorticity_z``.
 
 All of these fields are computed cell-by-cell from the cell-centered velocity
 using centered differences. The vertical derivative in ``vort_stretching`` and
@@ -1017,6 +1044,11 @@ every AMR level in the plotfile:
   and ``cap_ratio`` is the uncapped eddy viscosity over its realizability cap
   :math:`C_r k / S` (``erf.rans_realizability``; above 1 the cap is active, 0
   when the cap is off); all four are dimensionless.
+* ``lt_N2`` and ``lt_shear`` also require ``use_kturb = true`` at every AMR level.
+  They are the squared buoyancy frequency and the strain magnitude
+  :math:`S = \sqrt{2 S_{ij} S_{ij}}` that the long-tail stable mixing
+  (``erf.rans_long_tail_length``) uses, as the k-eqn closure sees them; both are
+  0 when the mixing is off.
 * ``diss`` requires molecular diffusion or ``use_kturb`` at every level.
 * ``walldist`` requires a non-``None`` RANS choice at every level.
 
@@ -1057,6 +1089,20 @@ These face-velocity filenames always use level-0 step numbering, including when
 ``erf.use_real_time_in_pltname = true``. The face outputs are native AMReX
 artifacts; the NetCDF writer does not enter this face-output path.
 
+CPM perturbation output
+~~~~~~~~~~~~~~~~~~~~~~~
+
+``pert_t`` is an optional cell-centered 3-D plot variable for ``CPM``. It is
+the stored thermal increment most recently applied by the cell perturbation
+method, and is zero before the first refresh and outside the perturbation
+region. It is zero for other perturbation methods.
+
+For ``CPM_W``, set both ``erf.plot_face_vels = true`` and
+``erf.plot_face_perturbations = true`` to add ``pert_w_stag`` to the native
+z-face plotfile. It is the exact vertical-velocity increment on the staggered
+faces, with zero on inactive faces. This face output is not available in the
+NetCDF plotfile path.
+
 Supplemental fixed derived fields
 ~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~
 
@@ -1078,7 +1124,7 @@ available.
      - Native SHOC meaning
    * - ``pblh``
      - m
-     - Native SHOC ``pblh`` is reported in metres above local ground (AGL).
+     - Native SHOC ``pblh`` is reported in meters above local ground (AGL).
    * - ``shoc_cldfrac``
      - 1
      - Subgrid cloud fraction diagnosed by the native SHOC PDF.
@@ -1325,6 +1371,9 @@ The current providers expose the following families:
 * SuperDroplets generates ``qv_<species>``, ``qc_<species>``,
   ``qt_<species>``, ``sat_ratio_<species>``, and ``accum_<species>`` names for
   configured species, plus ``accum_<aerosol>`` names for configured aerosols.
+  The ``accum_`` fields are kept when the grids of a level change (with one-way
+  coupling, not where a fine level moves away or is removed), but not
+  checkpointed: they start again from zero after a restart.
 * Providers that inherit the empty ``NullMoist`` plot-name implementation add
   no scheme-specific names.
 

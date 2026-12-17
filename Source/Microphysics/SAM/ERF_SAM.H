@@ -20,7 +20,7 @@
 
 #include "ERF_Constants.H"
 #include "ERF_MicrophysicsConstants.H"
-#include "ERF_MicrophysicsUtils.H"
+#include "ERF_SaturationUtils.H"
 #include "ERF_IndexDefines.H"
 #include "ERF_DataStruct.H"
 #include "ERF_NullMoist.H"
@@ -87,7 +87,7 @@ public:
         m_fac_sub  = lsub / sc.c_p;
         m_axis     = sc.ave_plane;
         m_rdOcp    = sc.rdOcp;
-        m_do_cond  = (!sc.uses_shoc_family());
+        m_do_cond  = (!sc.pbl_suppresses_microphysics_condensation(m_level));
         set_anelastic_reference_pressure_mode(sc);
     }
 
@@ -99,13 +99,6 @@ public:
           const amrex::Real& dt_advance,
           std::unique_ptr<amrex::MultiFab>& z_phys_nd,
           std::unique_ptr<amrex::MultiFab>& detJ_cc) override;
-
-    // Import minimum dz at this level
-    void
-    Set_dzmin (const amrex::Real dz_min) override
-    {
-        m_dzmin = dz_min;
-    }
 
     // Copy state into micro vars
     void
@@ -233,7 +226,8 @@ public:
                    const amrex::Array4<amrex::Real>& qc_array,
                    const amrex::Array4<amrex::Real>& qi_array,
                    const amrex::Array4<amrex::Real>& qn_array,
-                   const amrex::Array4<amrex::Real>& qt_array)
+                   const amrex::Array4<amrex::Real>& qt_array,
+                   const SatMethod sat_method = SatMethod::Flatau)
     {
         // Solution tolerance
 #ifdef AMREX_USE_FLOAT
@@ -262,9 +256,9 @@ public:
         amrex::Real tabs = tabs_array(i,j,k);
         amrex::Real pres = pres_array(i,j,k);
 
-        // Mixed saturation moisture fractions
-        erf_qsatw(tabs, pres, qsatw);
-        erf_qsati(tabs, pres, qsati);
+        // Mixed saturation moisture fractions and their temperature derivatives
+        erf_qsatw_dtqsatw(tabs, pres, qsatw, dqsatw, sat_method);
+        erf_qsati_dtqsati(tabs, pres, qsati, dqsati, sat_method);
         omn   = sam_cloud_liquid_fraction(SAM_moisture_type, tabs, an, bn);
         qsatm = sam_mixed_qsat(omn, qsatw, qsati);
 
@@ -274,8 +268,6 @@ public:
              (tabs < tbgmax) && (tabs > tbgmin) ) {
             domn = an;
         }
-        erf_dtqsatw(tabs, pres, dqsatw);
-        erf_dtqsati(tabs, pres, dqsati);
         dqsatm = sam_mixed_dqsat_dT(omn, domn, qsatw, qsati, dqsatw, dqsati);
 
         // Enforce omega splitting
@@ -295,9 +287,9 @@ public:
             // Update the temperature
             tabs -= F/dFdT;
 
-            // Mixed saturation moisture fractions
-            erf_qsatw(tabs, pres, qsatw);
-            erf_qsati(tabs, pres, qsati);
+            // Mixed saturation moisture fractions and their temperature derivatives
+            erf_qsatw_dtqsatw(tabs, pres, qsatw, dqsatw, sat_method);
+            erf_qsati_dtqsati(tabs, pres, qsati, dqsati, sat_method);
             omn   = sam_cloud_liquid_fraction(SAM_moisture_type, tabs, an, bn);
             qsatm = sam_mixed_qsat(omn, qsatw, qsati);
 
@@ -307,8 +299,6 @@ public:
                  (tabs < tbgmax) && (tabs > tbgmin) ) {
                 domn = an;
             }
-            erf_dtqsatw(tabs, pres, dqsatw);
-            erf_dtqsati(tabs, pres, dqsati);
             dqsatm = sam_mixed_dqsat_dT(omn, domn, qsatw, qsati, dqsatw, dqsati);
 
             // Enforce omega splitting
@@ -355,7 +345,7 @@ private:
     int n_qstate_moist_numconc_size = 0;
 
     // CFL MAX for vertical advection
-    static constexpr amrex::Real CFL_MAX = myhalf;
+    static constexpr amrex::Real CFL_MAX = sam_sedimentation_cfl_max;
 
     // MicVar map (Qmoist indices -> MicVar enum)
     amrex::Vector<int> MicVarMap;
@@ -379,9 +369,6 @@ private:
     amrex::Real m_rdOcp{RdoCp};
     bool m_do_cond;
     MoistureType m_moisture_type = MoistureType::None;
-
-    // Minimum dz at this level
-    amrex::Real m_dzmin{0.0};   // set by Set_dzmin; the fall routines assert it is positive
 
     // Pointer to terrain data
     amrex::MultiFab* m_z_phys_nd;

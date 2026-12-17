@@ -90,6 +90,14 @@ plotfiles also write ``2DMetadata.json``. NetCDF output uses the same public 2D
 variable names but does not provide the equivalent sidecar metadata. See
 :ref:`sec:Provenance` and :ref:`sec:Plotfile2DMetadata`.
 
+With more than one level, a NetCDF 3D plotfile writes one file per fixed region
+of each level: the boxes of refinement indicators that give only a box, and the
+nests read from ``nc_init_file_<lev>``. It cannot write levels whose grids change
+during the run, so ERF stops at startup when a NetCDF 3D stream is written and a
+refinement indicator tests a field (``field_name`` or ``conditions``), is
+``storm_tracker``, or moves (``move_speed_x`` or ``move_speed_y``). Use native
+AMReX plotfiles for such runs and convert them afterward if needed.
+
 Subvolume output uses the native AMReX single-level plotfile writer. The
 standard 3D and 2D format parameters do not select a NetCDF subvolume format.
 
@@ -141,6 +149,12 @@ parser accepts one schedule value or one value per region. With several regions,
 a single value applies only to the first region; supply one value per region to
 schedule every region.
 
+On a restart, ``erf.plot_file_on_restart`` (Boolean, default ``true``) writes the
+configured 3D and 2D plotfiles and subvolumes at the restart time, whether or not
+that time is on their schedules. Set it to ``false`` to write nothing until the
+next scheduled output. Either way, each stream then continues on its own schedule:
+every ``*_int_*`` steps, or at the next multiple of ``*_per_*``.
+
 Configuring 3D output
 =====================
 
@@ -186,6 +200,10 @@ Configuring 3D output
      - None
    * - ``erf.plot_face_vels``
      - Also write the native staggered velocity components.
+     - Boolean
+     - ``false``
+   * - ``erf.plot_face_perturbations``
+     - Also write ``pert_w_stag`` in the staggered vertical-velocity plotfile; requires ``erf.plot_face_vels = true``.
      - Boolean
      - ``false``
 
@@ -331,13 +349,26 @@ predicate the 3D plotfile uses, so the two output paths accept the same
 ``rhoQn`` names for a given moisture scheme; unsupported or unavailable names
 are omitted from the output rather than reported as an error.
 
+``erf.subvol_sampling_vars`` may also select ``z_phys``, the physical height of
+each cell center, on any mesh. The origin, spacing and box of a subvolume are in
+the computational coordinates, and so is the geometry of its plotfile; on a
+stretched or terrain-fitted mesh these are not the physical height, so there
+``z_phys`` is always written.
+
 .. _sec:PlotfileGeneralNotes:
 
 General behavior
 ================
 
 * Native AMReX 3D plotfiles contain all active refinement levels in one
-  plotfile hierarchy. NetCDF output is written separately by level.
+  plotfile hierarchy. NetCDF output is written separately by level, one file per
+  region: ``<plotfile>_d01.nc`` for level 0, then one file for each region of
+  level 1, then of level 2, and so on. The regions of a level are its static
+  refinement boxes, in the order their box indicators are listed, or with
+  ``erf.init_type = WRFInput`` the regions of its ``nc_init_file_<lev>`` files, in
+  file order. The files of level ``lev`` start at ``_d<lev+1>``, or just after the
+  last file of the coarser levels when one of those has more than one region, so
+  with one region per level the files are ``_d01``, ``_d02``, ``_d03``, ...
 * NetCDF output requires an ERF build with NetCDF enabled.
 * A negative interval or period disables that scheduling control.
 * Constructing fixed and sampled 2D diagnostics does not change prognostic

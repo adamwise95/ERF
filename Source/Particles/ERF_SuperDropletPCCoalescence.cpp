@@ -1,6 +1,7 @@
 #include "ERF_Constants.H"
 #include "ERF_MicrophysicsConstants.H"
-#include "ERF_MicrophysicsUtils.H"
+#include "ERF_SaturationUtils.H"
+#include "ERF_DataStruct.H"
 #include "ERF_SuperDropletPC.H"
 #include "ERF_SuperDropletPCCoalescence.H"
 #include "ERF_SuperDropletPCMassChange.H"
@@ -264,7 +265,8 @@ static void rime_update_attribs (const int a_i, /*!< index of particle */
                                  const int a_n_sp, /*!< number of species */
                                  const SDSpeciesMassArr& a_sp_m, /*!< species masses*/
                                  const int a_n_ae, /*!< number of aerosols */
-                                 const SDAerosolMassArr& a_ae_m /*!< aerosol masses*/)
+                                 const SDAerosolMassArr& a_ae_m, /*!< aerosol masses*/
+                                 const SatMethod a_sat_method /*!< saturation correlation */)
 {
     AMREX_ALWAYS_ASSERT(a_gamma[a_i] == a_gamma[a_j]);
     AMREX_ALWAYS_ASSERT(a_rmndr[a_i] >= ParticleReal(0.0));
@@ -346,7 +348,7 @@ static void rime_update_attribs (const int a_i, /*!< index of particle */
                                                           a_vterm[id_water], a_vterm[id_ice],
                                                           a_rho_water,
                                                           a_D, a_dmdt,
-                                                          a_T, a_rhom, a_P, a_qv );
+                                                          a_T, a_rhom, a_P, a_qv, a_sat_method );
         auto V_new = ParticleReal(four_thirds_pi) * ( gamma_ice * a_a[id_ice]*a_a[id_ice]*a_c[id_ice]
                                     + gamma_water * a_radius[id_water]*a_radius[id_water]*a_radius[id_water]
                                                   * (a_rho_water/rho_rime) );
@@ -471,6 +473,9 @@ void SuperDropletPC::Coalescence ( int   a_lev,
                  * static_cast<ParticleReal>(bin_size[1])
                  * static_cast<ParticleReal>(bin_size[2]) );
     const ParticleReal inv_bin_volume = inv_cell_volume*inv_bin_size;
+    // On a stretched or terrain-fitted mesh, each bin's physical volume is the sum of its cells' volumes
+    const bool variable_dz = m_variable_dz;
+    const auto dx = geom.CellSizeArray();
 
     Real num_collisions = 0;
     const auto& gvec = a_temperature.nGrowVect();
@@ -579,17 +584,19 @@ void SuperDropletPC::Coalescence ( int   a_lev,
 
         // initialize coalescence quantities
         Gpu::DeviceVector<int> coll_partner_idx, flag_prey, num_particles_bin;
-        Gpu::DeviceVector<ParticleReal> coll_rate, coll_rmndr;
+        Gpu::DeviceVector<ParticleReal> coll_rate, coll_rmndr, inv_bin_vol;
         num_particles_bin.resize(np);
         coll_partner_idx.resize(np);
         flag_prey.resize(np);
         coll_rate.resize(np);
         coll_rmndr.resize(np);
+        if (variable_dz) { inv_bin_vol.resize(np); }
         auto np_bin_ptr = num_particles_bin.data();
         auto partner_idx_ptr = coll_partner_idx.data();
         auto flag_prey_ptr = flag_prey.data();
         auto coll_rate_ptr = coll_rate.data();
         auto coll_rmndr_ptr = coll_rmndr.data();
+        auto inv_bin_vol_ptr = inv_bin_vol.data();
         ParallelFor( np, [=] AMREX_GPU_DEVICE (int i) noexcept
         {
             np_bin_ptr[i] = 0;
@@ -597,7 +604,9 @@ void SuperDropletPC::Coalescence ( int   a_lev,
             flag_prey_ptr[i] = -1;
             coll_rate_ptr[i] = ParticleReal(zero);
             coll_rmndr_ptr[i] = ParticleReal(zero);
+            if (variable_dz) { inv_bin_vol_ptr[i] = inv_bin_volume; }
         });
+        const SDCellVolume cell_vol{dx, zheight, variable_dz};
         Gpu::synchronize();
 
         BL_PROFILE_VAR("SuperDropletPC::Coalescence::MCPairing", mcpairing);
@@ -610,6 +619,24 @@ void SuperDropletPC::Coalescence ( int   a_lev,
             auto np_bin = bin_stop - bin_start;
             if (np_bin <= 1) { return; }
 
+            ParticleReal inv_vol = inv_bin_volume;
+            if (variable_dz) {
+                Box tbx;
+                const IntVect iv = getParticleCell(pstruct_ptr[inds[bin_start]], plo, dxi, domain);
+                getTileIndex(iv, box, true, bin_size, tbx);
+                Real bin_vol = zero;
+                const auto lo = lbound(tbx);
+                const auto hi = ubound(tbx);
+                for (int k = lo.z; k <= hi.z; ++k) {
+                    for (int j = lo.y; j <= hi.y; ++j) {
+                        for (int ii = lo.x; ii <= hi.x; ++ii) {
+                            bin_vol += cell_vol(ii, j, k);
+                        }
+                    }
+                }
+                inv_vol = static_cast<ParticleReal>(one/bin_vol);
+            }
+
             for (int p = 0; p < np_bin/2; p++) {
                 auto pi = inds[bin_start+p];
                 auto pj = inds[bin_stop-1-p];
@@ -621,6 +648,7 @@ void SuperDropletPC::Coalescence ( int   a_lev,
                 if (ptrs.mult_ptr[pj] == 0) { continue; }
 
                 np_bin_ptr[pi] = np_bin_ptr[pj] = np_bin;
+                if (variable_dz) { inv_bin_vol_ptr[pi] = inv_bin_vol_ptr[pj] = inv_vol; }
                 partner_idx_ptr[pi] = pj;
                 partner_idx_ptr[pj] = pi;
 
@@ -702,6 +730,8 @@ void SuperDropletPC::Coalescence ( int   a_lev,
                         k_val = ckernel.Longs(ptrs.radius_ptr[pi],ptrs.radius_ptr[pj],v_i,v_j,x_i,x_j,kernel_rel_vel);
                     } else if (kernel_choice == SDCoalescenceKernelType::Halls) {
                         k_val = ckernel.Halls(ptrs.radius_ptr[pi],ptrs.radius_ptr[pj],v_i,v_j,x_i,x_j,kernel_rel_vel);
+                    } else if (kernel_choice == SDCoalescenceKernelType::geometric) {
+                        k_val = ckernel.geometric(ptrs.radius_ptr[pi],ptrs.radius_ptr[pj],v_i,v_j,x_i,x_j,kernel_rel_vel);
                     }
 
                     if (k_val < 0.0) {
@@ -889,7 +919,7 @@ void SuperDropletPC::Coalescence ( int   a_lev,
             }
 
 
-            auto prob_ij = k_val*inv_bin_volume;
+            auto prob_ij = k_val*(variable_dz ? inv_bin_vol_ptr[i] : inv_bin_volume);
             auto prob_sd_ij = std::max(ptrs.mult_ptr[pi],ptrs.mult_ptr[pj])*prob_ij;
 
             auto ns = static_cast<ParticleReal>(np_bin_ptr[i]);
@@ -917,6 +947,7 @@ void SuperDropletPC::Coalescence ( int   a_lev,
                                  static_cast<ParticleReal>(mat_prop_core.m_Rv),
                                  static_cast<ParticleReal>(mat_prop_core.m_density) };
 
+        const SatMethod sat_method = SolverChoice::saturation_method;
         ParallelFor( np, [=] AMREX_GPU_DEVICE (int i)
         {
             const auto j = partner_idx_ptr[i];
@@ -1013,7 +1044,8 @@ void SuperDropletPC::Coalescence ( int   a_lev,
                                      num_sp,
                                      ptrs.sp_mass_ptrs,
                                      num_ae,
-                                     ptrs.ae_mass_ptrs );
+                                     ptrs.ae_mass_ptrs,
+                                     sat_method );
             }
 
         } );

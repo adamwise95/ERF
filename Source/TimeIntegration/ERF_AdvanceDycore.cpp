@@ -9,11 +9,14 @@
 #include <ERF_Diffusion.H>
 #include <ERF_NativeScalarDiffusion.H>
 #include <ERF_TileNoZ.H>
+#include <cstdio>
+#include <string>
 #include <ERF_Utils.H>
 #include <ERF_EBRedistribute.H>
 #include <ERF_PlaneAverage.H>
 #include <ERF_CanopyBiophysics.H>
 #include <ERF_SBMOwnership.H>
+#include "Microphysics/SBM/ERF_SBMTransport.H"
 
 using namespace amrex;
 
@@ -54,6 +57,9 @@ void ERF::advance_dycore (int level,
 
     const Box& domain = fine_geom.Domain();
 
+    // No walls at the bottom and top z-faces (see SolverChoice::dycore_periodic_z)
+    const bool periodic_z = solverChoice.dycore_periodic_z(fine_geom.isPeriodic(2), level);
+
     if (cloud_chamber_budget) {
         cloud_chamber_budget->set_initial_state(state_old[IntVars::cons], fine_geom, 0, old_time);
     }
@@ -67,6 +73,38 @@ void ERF::advance_dycore (int level,
     // These pointers are used in the MRI utility functions
     MultiFab* r0  = &r_hse;
     MultiFab* p0  = &p_hse;
+
+    // The custom forcing must have been built on this level's current grids (init_custom_forcing,
+    //    called at start-up and whenever a regrid makes or remakes the level)
+    auto built_on_this_level = [&] (const std::unique_ptr<MultiFab>& src, bool spatial) {
+        const MultiFab& cons = state_old[IntVars::cons];
+        if (!src || src->size() != cons.size() || !(src->DistributionMap() == cons.DistributionMap())) {
+            return false;
+        }
+        if (spatial) { return src->boxArray() == cons.boxArray(); }
+        // A source defined only in z spans the z range of each of the level's boxes
+        for (int i = 0; i < cons.size(); ++i) {
+            const Box& bs = src->boxArray()[i];
+            const Box& bc = cons.boxArray()[i];
+            if (bs.smallEnd(2) != bc.smallEnd(2) || bs.bigEnd(2) != bc.bigEnd(2)) { return false; }
+        }
+        return true;
+    };
+    if (solverChoice.custom_rhotheta_forcing) {
+        AMREX_ALWAYS_ASSERT_WITH_MESSAGE(built_on_this_level(rhotheta_src[level], solverChoice.spatial_rhotheta_forcing),
+                                         "custom rhotheta forcing is not built on this level's grids");
+    }
+    if (solverChoice.custom_moisture_forcing) {
+        AMREX_ALWAYS_ASSERT_WITH_MESSAGE(built_on_this_level(rhoqt_src[level], solverChoice.spatial_moisture_forcing),
+                                         "custom moisture forcing is not built on this level's grids");
+    }
+    if (solverChoice.custom_w_subsidence) {
+        // amrex::Vector::size() is a Long, Gpu::DeviceVector::size() a std::size_t
+        const Long domlen = domain.length(2) + 1;
+        AMREX_ALWAYS_ASSERT_WITH_MESSAGE(h_w_subsid[level].size() == domlen &&
+                                         d_w_subsid[level].size() == static_cast<std::size_t>(domlen),
+                                         "custom w subsidence profile is not built on this level");
+    }
 
     MultiFab* rhotheta_src_ptr = solverChoice.custom_rhotheta_forcing ? rhotheta_src[level].get() : nullptr;
     MultiFab* rhoqt_src_ptr    = solverChoice.custom_moisture_forcing ? rhoqt_src[level].get()   : nullptr;
@@ -91,6 +129,8 @@ void ERF::advance_dycore (int level,
     Vector<Real*> d_sponge_ptrs_at_lev;
     if (SpongeChoice::sponge_type == SpongeType::Input_Sponge)
     {
+        AMREX_ALWAYS_ASSERT_WITH_MESSAGE(d_sponge_ptrs[level].size() == Sponge::nvars_sponge,
+                                         "input_sponge profiles were not set up at this level");
         d_sponge_ptrs_at_lev.resize(Sponge::nvars_sponge);
         d_sponge_ptrs_at_lev[Sponge::ubar_sponge]  =  d_sponge_ptrs[level][Sponge::ubar_sponge].data();
         d_sponge_ptrs_at_lev[Sponge::vbar_sponge]  =  d_sponge_ptrs[level][Sponge::vbar_sponge].data();
@@ -120,6 +160,14 @@ void ERF::advance_dycore (int level,
     MultiFab    S_prim  (ba  , dm, num_prim,          state_old[IntVars::cons].nGrowVect());
     MultiFab  pi_stage  (ba  , dm,        1,          1);
     MultiFab fast_coeffs(ba_z, dm,        6,          0);
+
+    // Pressure of the stage state, for the acoustic sub-steps on a moving mesh (filled in make_pi_stage)
+    const bool l_need_p_stage = (solverChoice.terrain_type == TerrainType::MovingFittedMesh &&
+                                 solverChoice.timestepping_type[level] == TimesteppingType::RK3_ImplicitSubstep);
+    MultiFab   p_stage;
+    if (l_need_p_stage) {
+        p_stage.define(ba, dm, 1, 1);
+    }
 
     MultiFab* eddyDiffs = eddyDiffs_lev[level].get();
     MultiFab* SmnSmn    = SmnSmn_lev[level].get();
@@ -272,7 +320,7 @@ void ERF::advance_dycore (int level,
     if (use_lsf) {
         lsf_data[level]->setVal(0.0);
 
-        // The forcing profiles interpolated to this level's cell centres, so that index k
+        // The forcing profiles interpolated to this level's cell centers, so that index k
         // below is this level's cell k
         const LargeScaleForcingData& lsf_lev = lsf_at_level(level);
 
@@ -368,7 +416,7 @@ void ERF::advance_dycore (int level,
     if (use_nudging) {
         nudge_data[level]->setVal(0.0);
 
-        // The sounding sampled at this level's cell centres, so that index k below is this
+        // The sounding sampled at this level's cell centers, so that index k below is this
         // level's cell k (the level-0 profile indexed by a fine k is the wrong height)
         const InputSoundingData& snd = sounding_at_level(level);
 
@@ -524,14 +572,14 @@ void ERF::advance_dycore (int level,
             Box tbxxz = mfi.tilebox(IntVect(1,0,1),IntVect(1,1,0));
             Box tbxyz = mfi.tilebox(IntVect(0,1,1),IntVect(1,1,0));
 
-            if (bxcc.smallEnd(2) != domain.smallEnd(2)) {
+            if (periodic_z || bxcc.smallEnd(2) != domain.smallEnd(2)) {
                  bxcc.growLo(2,1);
                 tbxxy.growLo(2,1);
                 tbxxz.growLo(2,1);
                 tbxyz.growLo(2,1);
             }
 
-            if (bxcc.bigEnd(2) != domain.bigEnd(2)) {
+            if (periodic_z || bxcc.bigEnd(2) != domain.bigEnd(2)) {
                  bxcc.growHi(2,1);
                 tbxxy.growHi(2,1);
                 tbxxz.growHi(2,1);
@@ -643,12 +691,24 @@ void ERF::advance_dycore (int level,
         // NOTE: state_new transfers to state_old for PBL (due to ptr swap in advance)
         bool l_use_moisture = ( solverChoice.moisture_type != MoistureType::None );
         const BCRec* bc_ptr_h = domain_bcs_type.data();
+
+        // Prepare fire heat flux for PBL if needed; the flux lives on the atmospheric
+        // columns of the fire grid's level only
+        const MultiFab* Q_fire_for_pbl = nullptr;
+#ifdef ERF_USE_FIRE
+        if (m_fire_coupler && level == m_fire_coupler->level() &&
+            m_fire_coupler->params().injects_flux() &&
+            tc.mrf_fire_thermal_excess) {
+            Q_fire_for_pbl = m_fire_coupler->get_Q_atm_prev();
+        }
+#endif
+
         ComputeTurbulentViscosity(dt_advance, xvel_old, yvel_old,Tau[level],
                                   state_old[IntVars::cons],
                                   *walldist[level].get(),
                                   *eddyDiffs, *Hfx1, *Hfx2, *Hfx3, *Diss, // to be updated
                                   fine_geom, mapfac[level],
-                                  z_phys_nd[level], z_phys_cc[level], solverChoice,
+                                  z_phys_nd[level], z_sfc_nd[level], z_phys_cc[level], solverChoice,
                                   m_SurfaceLayer[Orientation(Direction::z, Orientation::low)], z_0, l_use_terrain_fitted_coords,
                                   l_use_moisture, level,
                                   bc_ptr_h,
@@ -659,7 +719,9 @@ void ERF::advance_dycore (int level,
                                    solverChoice.buildings_type == BuildingsType::ImmersedForcing) ?
                                       terrain_blanking[level].get() : nullptr,
                                   (solverChoice.do_forest_drag) ?
-                                      m_forest_drag[level]->get_drag_field() : nullptr);
+                                      m_forest_drag[level]->get_drag_field() : nullptr,
+                                  Q_fire_for_pbl,
+                                  mynnedmf_state[level].get());
 
         // Zero turbulent mixing in fully immersed cells
         MultiFab* terrain_blank = (solverChoice.terrain_type == TerrainType::ImmersedForcing ||
@@ -726,7 +788,7 @@ void ERF::advance_dycore (int level,
                                 (solverChoice.terrain_type == TerrainType::EB);
     IntVect ngu = (!all_mom_ghosts) ? IntVect(1,1,1) : xvel_old.nGrowVect();
     IntVect ngv = (!all_mom_ghosts) ? IntVect(1,1,1) : yvel_old.nGrowVect();
-    IntVect ngw = (!all_mom_ghosts) ? IntVect(1,1,0) : zvel_old.nGrowVect();
+    IntVect ngw = (!all_mom_ghosts) ? IntVect(1,1,periodic_z ? 1 : 0) : zvel_old.nGrowVect();
 
     const MultiFab* c_vfrac = nullptr;
     if (solverChoice.terrain_type == TerrainType::EB) {
@@ -737,7 +799,7 @@ void ERF::advance_dycore (int level,
                        state_old[IntVars::xmom],
                        state_old[IntVars::ymom],
                        state_old[IntVars::zmom],
-                       domain, domain_bcs_type, c_vfrac);
+                       domain, domain_bcs_type, c_vfrac, cf_fine_side(level, density));
 
     MultiFab::Copy(xvel_new,xvel_old,0,0,1,xvel_old.nGrowVect());
     MultiFab::Copy(yvel_new,yvel_old,0,0,1,yvel_old.nGrowVect());
@@ -762,6 +824,21 @@ void ERF::advance_dycore (int level,
     const bool l_eb_terrain = (solverChoice.terrain_type == TerrainType::EB);
     MultiFab qt(grids[level], dmap[level], 1, (l_eb_terrain) ? 2 : 1);
     qt.setVal(0);
+
+    // With EB, masks of the physical-boundary ghost cells for the flux interpolation in
+    // erf_slow_rhs_pre and erf_slow_rhs_post.  They depend only on the grids and the domain,
+    // so they are built once here for every RK stage.
+    Vector<iMultiFab> physbnd_mask(IntVars::NumTypes);
+    if (l_eb_terrain) {
+        for (int i = 0; i < IntVars::NumTypes; ++i) {
+            physbnd_mask[i].define(state_old[i].boxArray(), state_old[i].DistributionMap(), 1, 1);
+            physbnd_mask[i].BuildMask(fine_geom.Domain(), fine_geom.periodicity(), 1, 1, 0, 1);
+        }
+    }
+
+    // The time of the stage state, which slow_rhs_fun_pre sets for the acoustic substeps of the
+    // stage (ERF_CFFineMomentum.cpp)
+    double cf_stage_time = old_time;
 
 #include "ERF_TI_no_substep_fun.H"
 #include "ERF_TI_substep_fun.H"

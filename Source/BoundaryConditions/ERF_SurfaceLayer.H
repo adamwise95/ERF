@@ -1,6 +1,7 @@
 #ifndef ERF_SURFACELAYER_H
 #define ERF_SURFACELAYER_H
 
+#include <cmath>
 #include <fstream>
 #include <sstream>
 #include <string>
@@ -11,6 +12,7 @@
 #include "AMReX_MultiFab.H"
 #include "AMReX_iMultiFab.H"
 #include "AMReX_MFInterpolater.H"
+#include "AMReX_GpuMemory.H"
 
 #include "ERF_IndexDefines.H"
 #include "ERF_Constants.H"
@@ -23,7 +25,9 @@
 #include "ERF_TerrainMetrics.H"
 #include "ERF_PBLHeight.H"
 #include "ERF_SurfaceModel.H"
+#include "ERF_SurfaceTemperature.H"
 #include "ERF_MicrophysicsUtils.H"
+#include "ERF_SaturationUtils.H"
 #include "ERF_EB.H"
 
 namespace erf_surface_layer {
@@ -34,12 +38,13 @@ planar_sources_supported_for_terrain (TerrainType terrain_type,
                                        bool use_tsk,
                                        bool use_coupled_sst,
                                        bool has_lsm_tsurf,
-                                       bool has_lsm_fluxes,
-                                       bool has_custom_roughness)
+                                       bool has_lsm_fluxes)
 {
-    return terrain_type != TerrainType::EB ||
-           !(use_sst || use_tsk || use_coupled_sst || has_lsm_tsurf ||
-             has_lsm_fluxes || has_custom_roughness);
+    if (terrain_type != TerrainType::EB) { return true; }
+
+    // EB supports this configuration only when all planar providers are absent.
+    return !use_sst && !use_tsk && !use_coupled_sst &&
+           !has_lsm_tsurf && !has_lsm_fluxes;
 }
 
 } // namespace erf_surface_layer
@@ -52,7 +57,7 @@ planar_sources_supported_for_terrain (TerrainType terrain_type,
  * 20(3), 479–amrex::Real(489.) https://doi.org/amrex::Real(10.1002)/we.2017
  *
  * Consistent with Dyer (1974) formulation from page 57, Chapter 2, Modeling
- * the vertical ABL structure in Modelling of Atmospheric Flow Fields,
+ * the vertical ABL structure in Modeling of Atmospheric Flow Fields,
  * Demetri P Lalas and Corrado F Ratto, January 1996,
  * https://doi.org/amrex::Real(10.1142)/amrex::Real(2975.)
  */
@@ -79,6 +84,7 @@ public:
    * @param[in]     low_time_interval   low-boundary-data time interval
    * @param[in]     eb_vec              optional embedded-boundary geometry data
    * @param[in]     surf_model          optional weighted surface-model interface
+   * @param[in]     a_has_immersed_buildings  whether building immersed forcing is configured
    */
   explicit SurfaceLayer (amrex::Orientation face,
                          const amrex::Vector<amrex::Geometry>& geom,
@@ -95,7 +101,8 @@ public:
                          double final_low_time,
                          double low_time_interval = 0.0,
                          const amrex::Vector<const eb_*>& eb_vec = {},
-                         SurfaceModel* surf_model = nullptr)
+                         SurfaceModel* surf_model = nullptr,
+                         bool a_has_immersed_buildings = false)
   : m_face(face),
     m_pp_prefix(a_pp_prefix),
     m_geom(geom),
@@ -105,6 +112,7 @@ public:
     m_low_time_interval(low_time_interval),
     m_eb_vec(eb_vec),
     m_terrain_type(a_terrain_type),
+    m_has_immersed_buildings(a_has_immersed_buildings),
     m_rdOcp(a_rdOcp),
     m_ma(face, geom, (z_phys_nd[0] != nullptr), a_pp_prefix, a_mesh_type, a_terrain_type,
          zlevels_stag, eb_vec),
@@ -168,11 +176,19 @@ public:
       } else if (pblh_string == "mynn25") {
           pblh_type = PBLHeightCalcType::MYNN25;
       } else if (pblh_string == "mynnedmf") {
-          pblh_type = PBLHeightCalcType::MYNN25;
+          pblh_type = PBLHeightCalcType::MYNNEDMF;
       } else if (pblh_string == "ysu") {
           pblh_type = PBLHeightCalcType::YSU;
       } else if (pblh_string == "mrf") {
           pblh_type = PBLHeightCalcType::MRF;
+      } else if (pblh_string == "ysunew") {
+          // The former YSUNew is now the only YSU; the name is still accepted
+          static bool warned_ysunew = false;
+          if (!warned_ysunew && amrex::ParallelDescriptor::IOProcessor()) {
+              amrex::Warning(m_pp_prefix + ".most.pblh_calc = YSUNew is deprecated; it is now YSU");
+          }
+          warned_ysunew = true;
+          pblh_type = PBLHeightCalcType::YSU;
       } else {
           amrex::Abort("Undefined PBLH calc type!");
       }
@@ -189,7 +205,8 @@ public:
       // convective velocity scale of ~1e50, which destroys the surface fluxes.
       if (m_include_wstar && (pblh_type == PBLHeightCalcType::None)) {
           amrex::Abort("erf.most.include_wstar requires a PBL height: set "
-                       "erf.most.pblh_calc (MYNN25 is the only scheme implemented)");
+                       "erf.most.pblh_calc to MYNN25, or to MYNNEDMF, YSU or MRF "
+                       "with the same erf.pbl_type");
       }
 
       if (m_surf_model) {
@@ -245,9 +262,8 @@ public:
               m_face.coordDir() == 2 && m_face.isLow() && m_terrain_type != TerrainType::EB,
               "most.abs_surf_temp is supported only on the z-low face without EB terrain");
           AMREX_ALWAYS_ASSERT_WITH_MESSAGE(
-              flux_type != FluxCalcType::CUSTOM && flux_type != FluxCalcType::RICO &&
-              flux_type != FluxCalcType::BULK_COEFF,
-              "most.abs_surf_temp is not supported with custom, rico or bulk_coeff fluxes; "
+              flux_type != FluxCalcType::CUSTOM && flux_type != FluxCalcType::RICO,
+              "most.abs_surf_temp is not supported with custom or rico fluxes; "
               "use most.pot_surf_temp");
       }
 
@@ -278,16 +294,45 @@ public:
 
       // Bulk transfer coefficient (must specify coeffs and surface values)
       } else if (flux_type == FluxCalcType::BULK_COEFF) {
+          // Optional imposed kinematic heat flux <theta'w'> [K m/s], positive upward (the
+          // sign of most.surf_temp_flux for the other flux types). It replaces Ch * |U| *
+          // (theta_surf - theta): a constant drag with a fixed heat flux, as WRF's
+          // isfflx = 0 with tke_drag_coefficient and tke_heat_flux.
+          m_bulk_use_fixed_tflux = (pp.query("most.surf_temp_flux", m_bulk_fixed_tflux) != 0);
           pp.get("most.Cd", m_Cd);
-          pp.get("most.Ch", m_Ch);
+          if (m_bulk_use_fixed_tflux) {
+              if (!std::isfinite(m_bulk_fixed_tflux)) {
+                  amrex::Abort("erf.most.surf_temp_flux must be a finite number");
+              }
+              // the bulk_coeff branch never reads a surface heating rate: stop rather than
+              // run with it silently unused (the doc row of surf_temp_flux forbids the pair)
+              if (pp.contains("most.surf_heating_rate")) {
+                  amrex::Abort("erf.most.surf_temp_flux with surface_layer.flux_type = bulk_coeff "
+                               "imposes the surface heat flux; it may not be combined with "
+                               "erf.most.surf_heating_rate");
+              }
+              // Ch is optional here: the heat flux does not use it
+              if (pp.query("most.Ch", m_Ch)) {
+                  amrex::Print() << "WARNING: erf.most.Ch is not used: erf.most.surf_temp_flux "
+                                 << "imposes the bulk_coeff heat flux" << std::endl;
+              }
+          } else {
+              pp.get("most.Ch", m_Ch);
+          }
           pp.get("most.Cq", m_Cq);
           AMREX_ALWAYS_ASSERT_WITH_MESSAGE(erf_st,
-              "bulk_coeff fluxes need most.pot_surf_temp");
+              "bulk_coeff fluxes need most.pot_surf_temp or most.abs_surf_temp");
           default_land_surf_temp = surf_temp;
           pp.get("most.surf_moist", default_land_surf_moist);
-          amrex::Print() << "Using specified Cd, Ch, Cq for MOST = "
-                         << m_Cd << " " << m_Ch << " "
-                         << m_Cq << std::endl;
+          if (m_bulk_use_fixed_tflux) {
+              amrex::Print() << "Using specified Cd, Cq for MOST = " << m_Cd << " " << m_Cq
+                             << " with an imposed surface heat flux most.surf_temp_flux = "
+                             << m_bulk_fixed_tflux << " K m/s" << std::endl;
+          } else {
+              amrex::Print() << "Using specified Cd, Ch, Cq for MOST = "
+                             << m_Cd << " " << m_Ch << " "
+                             << m_Cq << std::endl;
+          }
 
       // Specify surface temperature/moisture or surface flux
       } else {
@@ -359,8 +404,28 @@ public:
       }
       if (rough_land_string == "constant") {
           rough_type_land = RoughCalcType::CONSTANT;
+      } else if (rough_land_string == "vegetation_table") {
+          // Per-column z0 from the land-use map (ERF::apply_seb_roughness_map), handed over
+          // through set_land_roughness; the flux kernels treat it as a fixed roughness.
+          rough_type_land = RoughCalcType::VEGETATION_TABLE;
+          const std::string key = a_pp_prefix + ".most.roughness_type_land = vegetation_table";
+          if (m_face != amrex::Orientation(2, amrex::Orientation::low)) {
+              amrex::Abort(key + " is supported only on the z-low face");
+          }
+          if (flux_type != FluxCalcType::MOENG && flux_type != FluxCalcType::ROTATE) {
+              amrex::Abort(key + " needs the moeng or rotate flux type: the custom, rico and "
+                           "bulk_coeff fluxes use no roughness length over land");
+          }
+          if (m_terrain_type == TerrainType::EB) {
+              amrex::Abort(key + " is not supported with EB terrain: the map is planar");
+          }
+          if (pp.contains("most.roughness_file_name")) {
+              amrex::Abort(key + " cannot be used with " + a_pp_prefix +
+                           ".most.roughness_file_name: both give each column its roughness");
+          }
       } else {
-          amrex::Abort("Undefined MOST roughness type for land!");
+          amrex::Abort("Undefined MOST roughness type for land: " + rough_land_string_in +
+                       " (constant or vegetation_table)");
       }
 
       // Allow for smooth-flow limit?
@@ -409,9 +474,44 @@ public:
           amrex::Abort("Undefined MOST roughness type for sea!");
       }
 
+      // With vegetation_table the land columns take their roughness from the table, so
+      // most.z0 can only be the water roughness of a constant sea roughness.
+      if (rough_type_land == RoughCalcType::VEGETATION_TABLE && m_z0_given &&
+          rough_type_sea != RoughCalcType::CONSTANT) {
+          amrex::Abort(a_pp_prefix + ".most.roughness_type_land = vegetation_table cannot be "
+                       "used with " + a_pp_prefix + ".most.z0 unless " + a_pp_prefix +
+                       ".most.roughness_type_sea = constant: the land columns take their "
+                       "roughness from the vegetation table, and most.z0 is then the roughness "
+                       "of the water columns only");
+      }
+      // ... and with a constant sea roughness it must be given: the one land roughness of
+      // Noah-MP's tables (or 0.1 m) would otherwise stand for water.
+      if (rough_type_land == RoughCalcType::VEGETATION_TABLE && !m_z0_given &&
+          rough_type_sea == RoughCalcType::CONSTANT) {
+          amrex::Abort(a_pp_prefix + ".most.roughness_type_land = vegetation_table with " +
+                       a_pp_prefix + ".most.roughness_type_sea = constant needs " +
+                       a_pp_prefix + ".most.z0, the roughness of the water columns (for "
+                       "instance 2e-4 m for a lake or calm sea)");
+      }
+
       // use skin temperature instead of sea-surface temperature
       // (wrfinput data may have lower resolution SST data)
       pp.queryAdd("most.ignore_sst", m_ignore_sst);
+
+      // A uniform current of the water surface [m/s, along grid x and y]. The surface
+      // layer then takes the wind relative to the surface, as over an ocean current.
+      if (m_face.coordDir() == 2 && m_face.isLow()) {
+          amrex::Vector<amrex::Real> current;
+          if (pp.queryarr("most.surface_current", current)) {
+              AMREX_ALWAYS_ASSERT_WITH_MESSAGE(current.size() == 2,
+                  "most.surface_current takes two components, along x and y.");
+              AMREX_ALWAYS_ASSERT_WITH_MESSAGE(m_terrain_type != TerrainType::EB,
+                  "most.surface_current is not supported with EB terrain.");
+              m_use_surface_current = true;
+              m_surface_current_const[0] = current[0];
+              m_surface_current_const[1] = current[1];
+          }
+      }
 
       // If we're using the RANS k model, then we need to update the dirichlet
       // wall value of k (written into the first cell above the wall and held
@@ -428,9 +528,42 @@ public:
       if (m_update_k_rans) {
           inv_Cmu2 = one / (a_turb_choice.Cmu0 * a_turb_choice.Cmu0);
           theta_ref = a_turb_choice.theta_ref;
+          // with the moist TKE buoyancy (erf.rans_moist_buoyancy) the wall value's buoyancy flux
+          // is the virtual one, -u* theta_v* with theta_v* = theta* (1 + epsv qv) + epsv theta q*
+          m_k_moist_buoyancy = a_turb_choice.rans_moist_buoyancy && use_moisture;
       }
 
+      // Stable-side similarity functions (most.stable_functions): Businger-Dyer, or QNSE for
+      // the prescribed-flux kernels and their companions; see check_similarity_funs_use
+      m_sfuns = read_most_similarity_funs(pp);
+      check_similarity_funs_use();
+
   } // constructor
+
+  /**
+   * Stop when most.stable_functions = qnse would be read by nothing on this face.
+   *
+   * The choice selects the stable arm of the Businger-Dyer pair, which the prescribed-flux
+   * (moeng) kernels use, with their companions: the PBL surface gradients, the 2 m and 10 m
+   * diagnostics and the MYNN surface TKE production. The prescribed-temperature kernels use the Jimenez
+   * (2012) pair on both sides, the adiabatic kernels no stability function, and the custom,
+   * rico and bulk_coeff fluxes none at all. Called at construction and again where a surface
+   * file, SST/TSK data or a land model switch the flux or temperature mode.
+   */
+  void check_similarity_funs_use () const
+  {
+      if (!m_sfuns.uses_qnse()) { return; }
+      const std::string key = m_pp_prefix + ".most.stable_functions = qnse";
+      if (flux_type != FluxCalcType::MOENG && flux_type != FluxCalcType::ROTATE) {
+          amrex::Abort(key + " needs the moeng flux type: the custom, rico and bulk_coeff fluxes "
+                       "use no similarity functions");
+      }
+      if (theta_type != ThetaCalcType::HEAT_FLUX) {
+          amrex::Abort(key + " needs a prescribed heat flux (most.surf_temp_flux): the "
+                       "prescribed-temperature kernels use the Jimenez (2012) functions on both "
+                       "sides and the adiabatic kernels no stability function");
+      }
+  }
 
   /**
    * Allocate and initialize surface-layer data for one AMR level.
@@ -452,6 +585,7 @@ public:
    * @param[in]     sst_lev       sea-surface-temperature data by time
    * @param[in]     tsk_lev       skin-temperature data by time
    * @param[in]     lmask_lev     land-mask data by time
+   * @param[in]     mapfac        map-factor fields at the level (MapFacType); none means m = 1
    */
   void make_SurfaceLayer_at_level (const int& lev,
                                    int nlevs,
@@ -469,12 +603,13 @@ public:
                                    amrex::Vector<std::string>      lsm_flux_name,
                                    amrex::Vector<std::unique_ptr<amrex::MultiFab>>& sst_lev,
                                    amrex::Vector<std::unique_ptr<amrex::MultiFab>>& tsk_lev,
-                                   amrex::Vector<std::unique_ptr<amrex::iMultiFab>>& lmask_lev)
+                                   amrex::Vector<std::unique_ptr<amrex::iMultiFab>>& lmask_lev,
+                                   const amrex::Vector<std::unique_ptr<amrex::MultiFab>>* mapfac = nullptr)
   {
       // Update MOST Average
       m_ma.make_MOSTAverage_at_level(lev, mfv,
                                      Theta_prim, Qv_prim, Qr_prim,
-                                     z_phys_nd);
+                                     z_phys_nd, mapfac);
 
       // Get CC vars
       amrex::MultiFab& mf = *(mfv[0]);
@@ -498,6 +633,12 @@ public:
               amrex::Print() << "Variable sea roughness (type " << rough_sea_string
                              << ")" << std::endl;
           }
+
+          // The surface current moves only the water, so without water it would do nothing
+          AMREX_ALWAYS_ASSERT_WITH_MESSAGE(!m_use_surface_current || lmask_min < 1,
+              "The surface current (most.surface_current or erf.use_coupled_currents) moves "
+              "only water, and the surface has none: set erf.is_land = 0 or supply a land "
+              "mask with water.");
       }
 
       if (m_eddyDiffs_lev.size() < lev+1) {
@@ -515,6 +656,22 @@ public:
           m_coupled_sst_lev.resize(nlevs, nullptr);
           m_coupled_sst_valid_lev.resize(nlevs, nullptr);
 
+          m_surface_current_x.resize(nlevs);
+          m_surface_current_y.resize(nlevs);
+          m_rel_xvel.resize(nlevs);
+          m_rel_yvel.resize(nlevs);
+          m_coupled_current_east_lev.resize(nlevs, nullptr);
+          m_coupled_current_north_lev.resize(nlevs, nullptr);
+          m_coupled_current_covered_lev.resize(nlevs, nullptr);
+          m_coupled_current_cos_lev.resize(nlevs, nullptr);
+          m_coupled_current_sin_lev.resize(nlevs, nullptr);
+          m_coupled_rotation_lev.resize(nlevs);
+          m_coupled_rotation_src_lev.resize(nlevs, nullptr);
+          m_coupled_rotation_src_ba_lev.resize(nlevs);
+          m_coupled_rotation_src_dm_lev.resize(nlevs);
+          m_rel_k_top.resize(nlevs, 0);
+          m_rel_src_ba.resize(nlevs);
+
           // Size the MOST params for all levels
           z_0.resize(nlevs);
           u_star.resize(nlevs);
@@ -527,6 +684,7 @@ public:
           olen.resize(nlevs);
           pblh.resize(nlevs);
           m_planar_bndry.resize(nlevs);
+          m_lsm_held_columns.resize(nlevs);
       }
 
       // Get pointers to SST,TSK and LANDMASK data
@@ -546,6 +704,11 @@ public:
           m_lmask_lev[lev][nt] = lmask_lev[nt].get();
       }
 
+      // The surface current over this level's water, and room for the velocities relative to it
+      if (m_use_surface_current) {
+          define_surface_current(lev, *mfv[Vars::xvel], *mfv[Vars::yvel]);
+      }
+
       // Get pointers to wave data
       m_Hwave_lev[lev] = Hwave;
       m_Lwave_lev[lev] = Lwave;
@@ -556,8 +719,20 @@ public:
       // canonical SurfaceLayer theta field at the z-low surface.
       pp.queryAdd("most.use_sfc_fluxes", m_use_sfc_fluxes);
       pp.queryAdd("most.use_sfc_sst", m_use_sfc_sst);
+      // most.use_sfc_fluxes turns the flux type into custom below, after the constructor's
+      // check of the flux type for the map.
+      if (land_roughness_from_map() && m_use_sfc_fluxes) {
+          amrex::Abort(m_pp_prefix + ".most.roughness_type_land = vegetation_table cannot be "
+                       "used with " + m_pp_prefix + ".most.use_sfc_fluxes: the prescribed "
+                       "fluxes use no roughness length over land");
+      }
       if (m_use_sfc_fluxes && m_use_sfc_sst) {
           amrex::Abort("Only one of most.use_sfc_fluxes and most.use_sfc_sst may be enabled");
+      }
+      if (m_bulk_use_fixed_tflux && (m_use_sfc_fluxes || m_use_sfc_sst)) {
+          amrex::Abort("erf.most.surf_temp_flux with surface_layer.flux_type = bulk_coeff "
+                       "imposes the surface heat flux; it cannot be combined with "
+                       "most.use_sfc_fluxes or most.use_sfc_sst");
       }
       if (m_use_sfc_fluxes || m_use_sfc_sst) {
           if (m_use_sfc_fluxes) {
@@ -616,6 +791,7 @@ public:
               amrex::Print() << "Using MOST with prescribed time-varying surface fluxes from '" << sfc_file << "'" << std::endl;
           }
       }
+      check_similarity_funs_use();
 
       // The constructor's check of most.abs_surf_temp sees only most.flux_type; the
       // modes known here replace the prescribed temperature too.  The surface-flux file
@@ -677,6 +853,16 @@ public:
       const bool use_sst = (!m_sst_lev[lev].empty() && m_sst_lev[lev][0]);
       const bool use_tsk = (!m_tsk_lev[lev].empty() && m_tsk_lev[lev][0]);
 
+      // An imposed bulk_coeff heat flux and a surface temperature or flux supplied from
+      // elsewhere contradict each other: one of the two would be dropped without a word.
+      if (m_bulk_use_fixed_tflux &&
+          (use_sst || use_tsk || m_has_lsm_tsurf || m_has_lsm_fluxes ||
+           m_use_coupled_sst || use_surface_model)) {
+          amrex::Abort("erf.most.surf_temp_flux with surface_layer.flux_type = bulk_coeff "
+                       "imposes the surface heat flux; it cannot be combined with SST/TSK data, "
+                       "a land-surface or surface model, or a coupled ocean");
+      }
+
       // Check if there is a user-specified roughness file to be read
       std::string fname;
       bool read_z0 = false;
@@ -707,12 +893,13 @@ public:
       // LSM flux arrays are planar and compute_sfc_params_from_lsm_fluxes only
       // writes the k=0 slab, while EB MOST consumes surface parameters at
       // arbitrary cut-cell k; no valid planar-to-cut-cell mapping exists yet.
+      // Custom roughness is a horizontal material property, handled separately.
       if (!erf_surface_layer::planar_sources_supported_for_terrain(
               m_terrain_type, use_sst, use_tsk, m_use_coupled_sst,
-              m_has_lsm_tsurf, m_has_lsm_fluxes, read_z0)) {
+              m_has_lsm_tsurf, m_has_lsm_fluxes)) {
           amrex::Abort(
               "EB SurfaceLayer does not support planar SST/TSK, coupled SST, LSM surface "
-              "temperature or fluxes, or custom/file-driven roughness; no mapping exists "
+              "temperature or fluxes; no mapping exists "
               "from those planar inputs to arbitrary EB cut cells.");
       }
 
@@ -743,7 +930,7 @@ public:
                   ba[ibox].smallEnd(2) == dom_lo_z && ba[ibox].bigEnd(2) == dom_hi_z,
                   "Surface layer boundaries on x/y faces require Cartesian grids that "
                   "span the full level z domain; partial-height refined grids and grids "
-                  "decomposed in z are not supported. Set erf.max_grid_size_z accordingly.");
+                  "decomposed in z are not supported. Set amr.max_grid_size_z accordingly.");
           }
       }
 
@@ -790,6 +977,10 @@ public:
           read_custom_roughness(lev, fname);
       }
 
+      // With the map, z0 still holds z0_const in every column here; set_land_roughness makes
+      // the check once the land columns hold their own values.
+      if (!land_roughness_from_map()) { check_zref_above_z0(lev); }
+
       // 2D MFs for U*, T*, T_surf
       //--------------------------------------------------------
       u_star[lev] = std::make_unique<amrex::MultiFab>(ba_flux, dm, ncomp, ng);
@@ -816,6 +1007,23 @@ public:
       q_surf[lev] = std::make_unique<amrex::MultiFab>(ba_flux, dm, ncomp, ng);
       q_surf[lev]->setVal(default_land_surf_moist);
 
+      // Columns of a refined level that a grid touching the surface holds, one cell beyond
+      // each grid (see LsmFluxColumn).  A grid that starts above the ground collapses onto
+      // the same columns but holds no surface fluxes there, so it does not count.  Level 0
+      // has no coarse/fine boundary and needs no mask.
+      m_lsm_held_columns[lev].clear();
+      if (lev > 0 && dir == 2 && m_face.isLow() && m_terrain_type != TerrainType::EB) {
+          amrex::iMultiFab& held = m_lsm_held_columns[lev];
+          held.define(ba_flux, dm, 1, amrex::IntVect(1,1,0));
+          held.setVal(0);
+          for (amrex::MFIter mfi(held); mfi.isValid(); ++mfi) {
+              if (m_planar_bndry[lev].is_surface_copy(mfi.index())) {
+                  held[mfi].setVal<amrex::RunOn::Device>(1, mfi.validbox());
+              }
+          }
+          held.FillBoundary(m_geom[lev].periodicity());
+      }
+
       const amrex::iMultiFab& surface_mask = *m_lmask_lev[lev][0];
       AMREX_ALWAYS_ASSERT_WITH_MESSAGE(
           surface_mask.boxArray().size() == mf.boxArray().size(),
@@ -830,6 +1038,8 @@ public:
           surface_mask.DistributionMap() == u_star[lev]->DistributionMap(),
           "Surface-layer mask and parameters must have identical ownership.");
 
+      set_immersed_surface_params(lev);
+
       surface_diagnostic_source[lev] = std::make_unique<amrex::MultiFab>(ba_flux, dm, ncomp, ng);
       surface_diagnostic_source[lev]->setVal(
           surface_diagnostics::to_plot_value(surface_diagnostics::SurfaceDiagnosticSource::Missing));
@@ -841,6 +1051,7 @@ public:
           // fluxes (avoids extended lambda capture) Note that land temp will be set
           // from m_tsk_lev while sea temp will be set from m_sst_lev
           theta_type = ThetaCalcType::SURFACE_TEMPERATURE;
+          check_similarity_funs_use();
 
           // Pathways in fill_tsurf_with_sst_and_tsk
           amrex::Print() << "Using MOST with specified surface temperature ";
@@ -852,7 +1063,7 @@ public:
               // NOTE: SST from the LOW file populates TSK in update_sst_tsk.
               //       So if we have TSK, it contains everything and has been
               //       sanity checked for valid SST values.
-              if (use_tsk) { m_ignore_sst = true; }
+              m_ignore_sst = erf_surface_temperature::sst_ignored(m_ignore_sst, use_tsk);
               if (use_tsk) {
                   amrex::Print() << "(land: TSK, ";
               } else {
@@ -874,6 +1085,15 @@ public:
           amrex::Print() << std::endl;
       }
   }
+
+  /**
+   * Set benign surface scales in immersed columns (land mask 2), including ghosts.
+   * Called after allocation, checkpoint restoration, and surface-scale updates.
+   * Preserve PBL height, roughness, surface temperature, and surface moisture.
+   *
+   * @param[in] lev level index
+   */
+  void set_immersed_surface_params (const int& lev);
 
   /**
    * Update surface fluxes and related surface-layer state.
@@ -1065,6 +1285,22 @@ public:
                                            amrex::MultiFab& cons_in);
 
   /**
+   * The four LSM fluxes on one grid: from the surface model when it supplies fluxes,
+   * otherwise from the registered LSM fluxes.  A flux that is not available is left null,
+   * and SurfaceFluxView::valid then rejects every cell.  compute_fluxes,
+   * compute_sfc_params_from_lsm_fluxes and get_lsm_tsurf all take their fluxes from here,
+   * so they agree on which land columns use the LSM flux.  Each decides a ghost column
+   * outside a non-periodic domain from the nearest column inside it; compute_SurfaceLayer_bcs
+   * also reads the fluxes one ghost cell beyond the grid, so they must carry one filled
+   * lateral ghost cell.
+   *
+   * @param[in] lev level index
+   * @param[in] mfi iterator over a MultiFab with the cons BoxArray and DistributionMapping
+   */
+  [[nodiscard]] SurfaceFluxView get_lsm_flux_view (const int& lev,
+                                                   const amrex::MFIter& mfi) const;
+
+  /**
    * Set kinematic u*, t*, and q* from the fluxes interpolated from most.sfc_file.
    *
    * @param[in] lev       level index
@@ -1082,11 +1318,22 @@ public:
   /**
    * Fill surface temperature from available SST and TSK data.
    *
-   * @param[in] lev  level index
-   * @param[in] time interpolation time
+   * The SST and TSK slices hold absolute temperature [K].  They are interpolated in
+   * time and converted to potential temperature with the surface pressure diagnosed
+   * from the lowest cell of the current state, so the effective surface temperature
+   * does not drift as the surface pressure evolves.  Land cells without TSK take the
+   * prescribed land surface potential temperature unchanged.
+   *
+   * @param[in] lev       level index
+   * @param[in] time      interpolation time
+   * @param[in] cons_in   conserved state (surface pressure from the lowest cell)
+   * @param[in] z_phys_nd nodal heights, or nullptr on a flat mesh
    */
   void fill_tsurf_with_sst_and_tsk (const int& lev,
-                                    const double& time);
+                                    const double& time,
+                                    const amrex::MultiFab& cons_in,
+                                    const std::unique_ptr<amrex::MultiFab>& z_phys_nd,
+                                    erf_surface_temperature::ConversionFailure* fail);
 
   /**
    * Fill surface temperature interpolated from time varying SST file
@@ -1097,7 +1344,8 @@ public:
   void fill_tsurf_with_sfc_sst (const int& lev,
                                 const double& time,
                                 const amrex::MultiFab& cons_in,
-                                const std::unique_ptr<amrex::MultiFab>& z_phys_nd);
+                                const std::unique_ptr<amrex::MultiFab>& z_phys_nd,
+                                erf_surface_temperature::ConversionFailure* fail);
 
   /**
    * Overwrite surface temperature with coupled ocean SST where the coupler
@@ -1111,7 +1359,8 @@ public:
    */
   void fill_tsurf_with_coupled_sst (const int& lev,
                                     const amrex::MultiFab& cons_in,
-                                    const std::unique_ptr<amrex::MultiFab>& z_phys_nd);
+                                    const std::unique_ptr<amrex::MultiFab>& z_phys_nd,
+                                    erf_surface_temperature::ConversionFailure* fail);
 
   /**
    * Set t_surf from the prescribed absolute surface temperature (most.abs_surf_temp, plus
@@ -1128,7 +1377,8 @@ public:
   void fill_tsurf_with_abs_surf_temp (const int& lev,
                                       const double& time,
                                       const amrex::MultiFab& cons_in,
-                                      const std::unique_ptr<amrex::MultiFab>& z_phys_nd);
+                                      const std::unique_ptr<amrex::MultiFab>& z_phys_nd,
+                                      erf_surface_temperature::ConversionFailure* fail);
 
   /**
    * Overwrite the land surface temperature with an external skin temperature.
@@ -1144,7 +1394,8 @@ public:
    */
   void fill_tsurf_with_skin_temperature (const int& lev,
                                          const amrex::MultiFab& cons_in,
-                                         const std::unique_ptr<amrex::MultiFab>& z_phys_nd);
+                                         const std::unique_ptr<amrex::MultiFab>& z_phys_nd,
+                                         erf_surface_temperature::ConversionFailure* fail);
 
   /**
    * Overwrite the land surface mixing ratio from the external skin temperature and the
@@ -1154,7 +1405,7 @@ public:
    * moisture flux is beta times the potential one. With resistances:
    * erf_surface_moisture::two_source_surface_mixing_ratio of the aerodynamic resistance
    * (from the last u* and Obukhov length; neutral before the first flux), the canopy
-   * resistance with its vapour-deficit factor, the soil resistance and the soil pore air's
+   * resistance with its vapor-deficit factor, the soil resistance and the soil pore air's
    * relative humidity. Needs set_skin_temperature and the averages of this step.
    *
    * @param[in] lev       level index
@@ -1164,6 +1415,11 @@ public:
   void fill_qsurf_with_skin_moisture (const int& lev,
                                       const amrex::MultiFab& cons_in,
                                       const std::unique_ptr<amrex::MultiFab>& z_phys_nd);
+
+  void fill_qsurf_with_skin_moisture (const int& lev,
+                                      const amrex::MultiFab& cons_in,
+                                      const std::unique_ptr<amrex::MultiFab>& z_phys_nd,
+                                      erf_surface_temperature::ConversionFailure* fail);
 
   /**
    * Fill surface moisture from saturation specific humidity.
@@ -1175,6 +1431,11 @@ public:
   void fill_qsurf_with_qsat (const int& lev,
                              const amrex::MultiFab& cons_in,
                              const std::unique_ptr<amrex::MultiFab>& z_phys_nd);
+
+  void fill_qsurf_with_qsat (const int& lev,
+                             const amrex::MultiFab& cons_in,
+                             const std::unique_ptr<amrex::MultiFab>& z_phys_nd,
+                             erf_surface_temperature::ConversionFailure* fail);
 
   void set_pblh (const int& lev, const amrex::MultiFab& pblh_in);
 
@@ -1205,7 +1466,8 @@ public:
    */
   void get_lsm_tsurf (const int& lev,
                       const amrex::MultiFab& cons_in,
-                      const std::unique_ptr<amrex::MultiFab>& z_phys_nd);
+                      const std::unique_ptr<amrex::MultiFab>& z_phys_nd,
+                      erf_surface_temperature::ConversionFailure* fail);
 
   /**
    * Wrapper around compute_pblh.
@@ -1306,6 +1568,79 @@ public:
                         amrex::Vector<std::unique_ptr<amrex::MultiFab>>& Qr_prim)
   {
       m_ma.update_field_ptrs(lev, vars_old, Theta_prim, Qv_prim, Qr_prim);
+      if (m_use_surface_current) {
+          // Average the wind relative to the surface. The averages read a copy of the
+          // velocities taken here, not the velocities themselves, so they must be computed
+          // before the velocities change, as update_fluxes does right after this.
+          build_relative_velocities(lev, vars_old[lev][Vars::xvel], vars_old[lev][Vars::yvel]);
+          m_ma.set_velocity_field_ptrs(lev, m_rel_xvel[lev].get(), m_rel_yvel[lev].get());
+      }
+  }
+
+  /**
+   * Allocate the surface current for this level's velocities and set it over the water,
+   * and allocate the velocities relative to it over the planes the averages read.
+   *
+   * The current is held on the x- and y-faces of the plane k = klo, one 2D box for each
+   * box of the velocities, with their lateral ghost cells. Only water moves: a face takes
+   * the current where the cells on both sides of it are water (land mask 0), and is at
+   * rest elsewhere.
+   *
+   * @param[in] lev  level index
+   * @param[in] xvel x-velocity on the level
+   * @param[in] yvel y-velocity on the level
+   */
+  void define_surface_current (const int& lev, const amrex::MultiFab& xvel,
+                               const amrex::MultiFab& yvel);
+
+  /**
+   * Set the surface current on this level's faces: the uniform most.surface_current, or the
+   * coupler's last current (update_coupled_surface_current), with water on both sides of a
+   * face and, with a coupler, the ocean covering both cells; at rest elsewhere.
+   *
+   * @param[in] lev level index
+   */
+  void fill_surface_current (const int& lev);
+
+  /**
+   * Allocate the velocities relative to the surface current, over the planes the
+   * averages read: each box of the velocities from its lower end to k_top.
+   *
+   * @param[in] lev   level index
+   * @param[in] xvel  x-velocity on the level
+   * @param[in] yvel  y-velocity on the level
+   * @param[in] k_top highest k the averages read (MOSTAverage::max_k_read)
+   */
+  void define_relative_velocities (const int& lev, const amrex::MultiFab& xvel,
+                                   const amrex::MultiFab& yvel, int k_top);
+
+  /**
+   * Fill the velocities relative to the surface current.
+   *
+   * @param[in] lev  level index
+   * @param[in] xvel x-velocity on the level
+   * @param[in] yvel y-velocity on the level
+   */
+  void build_relative_velocities (const int& lev, const amrex::MultiFab& xvel,
+                                  const amrex::MultiFab& yvel);
+
+  /**
+   * Return whether the surface layer takes the wind relative to a current of the surface.
+   */
+  [[nodiscard]] bool use_surface_current () const { return m_use_surface_current; }
+
+  /**
+   * Return a component of the surface current on its faces of the plane k = klo, or
+   * null when there is none on this level.
+   *
+   * @param[in] lev  level index
+   * @param[in] comp 0 for the x-component on x-faces, 1 for the y-component on y-faces
+   */
+  [[nodiscard]] const amrex::MultiFab* get_surface_current (const int& lev, int comp) const
+  {
+      const auto& current = (comp == 0) ? m_surface_current_x : m_surface_current_y;
+      return (m_use_surface_current && lev < static_cast<int>(current.size()))
+             ? current[lev].get() : nullptr;
   }
 
   /**
@@ -1354,6 +1689,9 @@ public:
    * @param[in] lev level index
    */
   amrex::MultiFab* get_olen (const int& lev) { return olen[lev].get(); }
+
+  /** Similarity functions of this surface layer (most.stable_functions). */
+  const similarity_funs& similarity_functions () const { return m_sfuns; }
 
   /**
    * Return the planetary-boundary-layer-height field.
@@ -1489,21 +1827,26 @@ public:
    *                            where the field's VegetationFraction is positive, the
    *                            canopy's (two_source_surface_mixing_ratio), not from the
    *                            soil-water factor alone:
-   *                            the two-stream balance passes true whenever it has a soil type
-   * @param[in] hs              the canopy's vapour-deficit parameter [1/(kg/kg)]; 0 without
-   *                            vegetation
+   *                            the two-stream balance passes true whenever it has a soil type;
+   *                            the canopy's vapor-deficit parameter is then the field's
+   *                            VaporDeficitParameter, column by column
+   * @param ground_share        with use_resistances, a field on the layout of @p moisture
+   *                            into which the surface layer writes the bare-soil share of
+   *                            the two-source flux (two_source_ground_share), or nullptr;
+   *                            the owner keeps it alive
    */
   void set_skin_moisture (const int& lev, const amrex::MultiFab* moisture,
-                          bool use_resistances = false, amrex::Real hs = amrex::Real(0))
+                          bool use_resistances = false,
+                          amrex::MultiFab* ground_share = nullptr)
   {
       if (lev >= static_cast<int>(m_skin_moisture_lev.size())) {
           m_skin_moisture_lev.resize(lev + 1, nullptr);
           m_skin_moisture_resistances_lev.resize(lev + 1, 0);
-          m_skin_moisture_hs_lev.resize(lev + 1, amrex::Real(0));
+          m_skin_ground_share_lev.resize(lev + 1, nullptr);
       }
       m_skin_moisture_lev[lev] = moisture;
       m_skin_moisture_resistances_lev[lev] = use_resistances ? 1 : 0;
-      m_skin_moisture_hs_lev[lev] = hs;
+      m_skin_ground_share_lev[lev] = (moisture && use_resistances) ? ground_share : nullptr;
   }
 
   /**
@@ -1522,6 +1865,30 @@ public:
       if (moist_type != MoistCalcType::SURFACE_MOISTURE) {
           return "the surface layer does not compute its moisture flux from a surface "
                  "mixing ratio (set erf.most.surf_moist, not a flux)";
+      }
+      return "";
+  }
+
+  /**
+   * Why set_land_roughness cannot give this surface layer the roughness length with snow
+   * of erf.radiation.seb_snow_roughness; empty when it can. The snow-free roughness of a
+   * land column must be the one land roughness or the land-use map's, and the flux type
+   * must use it.
+   */
+  [[nodiscard]] std::string snow_roughness_conflict () const
+  {
+      if (m_terrain_type == TerrainType::EB) {
+          return "the surface layer is on EB terrain";
+      }
+      if (flux_type != FluxCalcType::MOENG && flux_type != FluxCalcType::ROTATE) {
+          return "the surface layer's flux type is not moeng (or the rotated flux of "
+                 "erf.use_rotate_surface_flux): the custom, rico and bulk_coeff fluxes use no "
+                 "roughness length over land";
+      }
+      const amrex::ParmParse pp(m_pp_prefix);
+      if (pp.contains("most.roughness_file_name")) {
+          return m_pp_prefix + ".most.roughness_file_name gives each column its roughness, "
+                 "which the snow-free roughness would replace";
       }
       return "";
   }
@@ -1549,6 +1916,70 @@ public:
 
   /** The constant roughness length [m] the levels take. */
   [[nodiscard]] amrex::Real roughness () const { return z0_const; }
+
+  /**
+   * Whether the land columns take their roughness from a map handed over by
+   * set_land_roughness (most.roughness_type_land = vegetation_table) rather than z0_const.
+   */
+  [[nodiscard]] bool land_roughness_from_map () const
+  {
+      return rough_type_land == RoughCalcType::VEGETATION_TABLE;
+  }
+
+  /** The ParmParse prefix of this face's inputs (erf, or erf.zlo with face inputs). */
+  [[nodiscard]] const std::string& pp_prefix () const { return m_pp_prefix; }
+
+  /** Whether the water columns keep z0_const (most.roughness_type_sea = constant). */
+  [[nodiscard]] bool sea_roughness_is_constant () const
+  {
+      return rough_type_sea == RoughCalcType::CONSTANT;
+  }
+
+  /** Whether the land roughness is not iterated: constant, or per column from the map. */
+  [[nodiscard]] bool land_roughness_is_fixed () const
+  {
+      return rough_type_land == RoughCalcType::CONSTANT ||
+             rough_type_land == RoughCalcType::VEGETATION_TABLE;
+  }
+
+  /**
+   * Give the columns of level lev the roughness lengths of @p z0_columns, a one-component
+   * MultiFab on the level's 2D grids (k = the domain's lowest index). A column where it is
+   * > 0 takes that value; a column where it is <= 0 (water) keeps its roughness. The ghost
+   * cells and the copies of a grid split in z are filled after, and the check that the
+   * reference height lies above z0 runs again.
+   *
+   * Only with land_roughness_is_fixed() (constant, or most.roughness_type_land =
+   * vegetation_table), on the z-low face; call it after make_SurfaceLayer_at_level (which
+   * sets z0_const everywhere) and after a checkpoint is read. With the constant type it is
+   * the snow of erf.radiation.seb_snow_roughness that changes the land columns.
+   */
+  void set_land_roughness (int lev, const amrex::MultiFab& z0_columns);
+
+  /**
+   * Abort unless the reference height (most.zref, or the first cell center) exceeds z0 in
+   * every column of level lev. Runs where z0 is set: make_SurfaceLayer_at_level and
+   * set_land_roughness.
+   */
+  void check_zref_above_z0 (int lev) const
+  {
+      const amrex::MultiFab* zref = m_ma.get_zref(lev);
+      if (zref && zref->boxArray() == z_0[lev].boxArray()) {
+          amrex::MultiFab margin(z_0[lev].boxArray(), z_0[lev].DistributionMap(), 1, 0);
+          amrex::MultiFab::Copy(margin, *zref, 0, 0, 1, 0);
+          amrex::MultiFab::Subtract(margin, z_0[lev], 0, 0, 1, 0);
+          if (margin.min(0) <= zero) {
+              const std::string z0_key = land_roughness_from_map()
+                  ? "the roughness of " + m_pp_prefix + ".most.roughness_type_land = vegetation_table"
+                    " (or of the water columns)"
+                  : m_pp_prefix + ".most.z0";
+              amrex::Abort(m_pp_prefix + ".most.zref (or the first cell center), "
+                           + std::to_string(zref->min(0)) + " m at its lowest, must exceed "
+                           + z0_key + ", "
+                           + std::to_string(z_0[lev].max(0)) + " m at its largest, in every column");
+          }
+      }
+  }
 
   /**
    * Return whether prescribed surface fluxes are active.
@@ -1613,9 +2044,17 @@ public:
   amrex::MultiFab* get_z0 (const int& lev) { return &z_0[lev]; }
 
   /**
+   * Return the roughness-height field, read-only (for a caller that holds a
+   * const SurfaceLayer, such as a fire engine).
+   *
+   * @param[in] lev level index
+   */
+  const amrex::MultiFab* get_z0 (const int& lev) const { return &z_0[lev]; }
+
+  /**
    * Return whether variable sea roughness is active.
    */
-  bool have_variable_sea_roughness () { return m_var_z0; }
+  bool have_variable_sea_roughness () const { return m_var_z0; }
 
   /**
    * Return the land-mask field.
@@ -1704,6 +2143,58 @@ public:
   void set_coupled_sst_active (const bool active) { m_use_coupled_sst = active; }
 
   /**
+   * Declare that an ocean coupler will supply the surface current for this run.
+   *
+   * Must be called before make_SurfaceLayer_at_level, which allocates the current. The
+   * surface is at rest until update_coupled_surface_current first sets it.
+   *
+   * @param[in] active whether a coupled surface current is configured
+   */
+  void set_coupled_current_active (const bool active)
+  {
+      // Idempotent: the set-up that calls it may run again on the same layer
+      if (!active || m_coupled_current_active) { return; }
+      AMREX_ALWAYS_ASSERT_WITH_MESSAGE(!m_use_surface_current,
+          "most.surface_current cannot be combined with a coupled surface current "
+          "(erf.use_coupled_currents).");
+      AMREX_ALWAYS_ASSERT_WITH_MESSAGE(m_face.coordDir() == 2 && m_face.isLow(),
+          "A coupled surface current is supported only on the z-low face.");
+      AMREX_ALWAYS_ASSERT_WITH_MESSAGE(m_terrain_type != TerrainType::EB,
+          "A coupled surface current is not supported with EB terrain.");
+      m_coupled_current_active = true;
+      m_use_surface_current = true;
+  }
+
+  /**
+   * Set the surface current on this level from an ocean coupler's current at the cell
+   * centers of the surface.
+   *
+   * The current is rotated from east and north to the grid axes and averaged to the faces.
+   * A face takes it where the cells on both sides of it are water (land mask 0) and covered
+   * by the ocean, and is at rest elsewhere. Outside a non-periodic domain, the cells beside
+   * a face are those of the nearest column inside it.
+   *
+   * The fields are borrowed, like the coupled SST's: the surface layer keeps them and sets
+   * the current from them again whenever the level is remade, so they must outlive it or
+   * be replaced by a later call.
+   *
+   * @param[in] lev       level index
+   * @param[in] east      eastward current [m/s], cell-centered on the 2D surface layout
+   * @param[in] north     northward current [m/s], on the layout of east
+   * @param[in] covered   nonzero where the ocean covers the cell, on the layout of east;
+   *                      null when it covers none, as for the coupled SST
+   * @param[in] cos_alpha cosine of the angle of the grid x axis from east, cell-centered on
+   *                      the 2D surface layout; null when the grid is aligned with east
+   * @param[in] sin_alpha sine of that angle, on the layout of cos_alpha
+   */
+  void update_coupled_surface_current (const int& lev,
+                                       const amrex::MultiFab& east,
+                                       const amrex::MultiFab& north,
+                                       const amrex::iMultiFab* covered,
+                                       const amrex::MultiFab* cos_alpha,
+                                       const amrex::MultiFab* sin_alpha);
+
+  /**
    * Set the domain faces that use the surface-layer boundary condition.
    *
    * The face set is used to suppress transpose stress writes at shared edges;
@@ -1763,10 +2254,11 @@ public:
     CHARNOCK,
     MODIFIED_CHARNOCK,
     DONELAN,
-    WAVE_COUPLED
+    WAVE_COUPLED,
+    VEGETATION_TABLE ///< Land only: per-column z0 from the land-use map (set_land_roughness)
   };
 
-  enum struct PBLHeightCalcType { None, MYNN25, YSU, MRF, YSUNew };
+  enum struct PBLHeightCalcType { None, MYNN25, MYNNEDMF, YSU, MRF };
 
   FluxCalcType flux_type{FluxCalcType::MOENG};
   ThetaCalcType theta_type{ThetaCalcType::ADIABATIC};
@@ -1774,12 +2266,17 @@ public:
   RoughCalcType rough_type_land{RoughCalcType::CONSTANT};
   RoughCalcType rough_type_sea{RoughCalcType::CHARNOCK};
   PBLHeightCalcType pblh_type{PBLHeightCalcType::None};
+  similarity_funs m_sfuns; ///< stable-side similarity functions (most.stable_functions)
 
 private:
   // Set in constructor
   amrex::Orientation m_face;
   std::string m_pp_prefix;
   amrex::Vector<amrex::Geometry> m_geom;
+  // Reused for the two collective validation points in update_fluxes; all GPU writes
+  // complete before it is read back and before their outputs reach a flux kernel.
+  amrex::Gpu::DeviceScalar<erf_surface_temperature::ConversionFailure>
+      m_surface_conversion_failure{erf_surface_temperature::ConversionFailure{}};
   bool m_rotate = false;
   amrex::GpuArray<int, AMREX_SPACEDIM*2> m_surface_layer_faces{};
   double m_start_low_time;
@@ -1844,10 +2341,14 @@ private:
   amrex::Real m_Cd = zero;
   amrex::Real m_Ch = zero;
   amrex::Real m_Cq = zero;
+  // bulk_coeff only: most.surf_temp_flux given, imposed kinematic heat flux [K m/s]
+  bool m_bulk_use_fixed_tflux = false;
+  amrex::Real m_bulk_fixed_tflux = zero;
   bool m_ignore_sst = false;
 
   amrex::Vector<const eb_*> m_eb_vec;
   TerrainType m_terrain_type;
+  bool m_has_immersed_buildings = false;
   amrex::Real m_rdOcp = RdoCp;
   MOSTAverage m_ma;
   SurfaceModel* m_surf_model = nullptr;
@@ -1866,6 +2367,9 @@ private:
   // this for u*, w* (only when it is computed), t*, q*, L, t_surf, q_surf, pblh and the
   // diagnostic source, after each is computed on the surface copies.
   amrex::Vector<PlanarBoundary> m_planar_bndry;
+  // 1 in the columns of a refined level that a grid touching the surface holds, within one
+  // cell of each grid; empty on level 0.  Built by make_SurfaceLayer_at_level.
+  amrex::Vector<amrex::iMultiFab> m_lsm_held_columns;
   // Columns for the PBL-height estimator.  The estimator scans each box it is given from its
   // lowest cell to its highest, so the box must start at the ground.  When some box of a
   // level does not (grids stacked in z, or a refined region aloft), compute_pblh runs the
@@ -1893,6 +2397,7 @@ private:
   // back into flux calculations, boundary conditions, or model state.
   amrex::Vector<std::unique_ptr<amrex::MultiFab>> surface_diagnostic_source;
 
+  // Lower-boundary SST and TSK time slices, absolute temperature [K]
   amrex::Vector<amrex::Vector<amrex::MultiFab*>>  m_sst_lev;
   amrex::Vector<amrex::Vector<amrex::MultiFab*>>  m_tsk_lev;
   amrex::Vector<amrex::Vector<amrex::iMultiFab*>> m_lmask_lev;
@@ -1905,6 +2410,37 @@ private:
   // lower-boundary SST/TSK value filled earlier in update_fluxes stands.
   amrex::Vector<amrex::MultiFab*>  m_coupled_sst_lev;
   amrex::Vector<amrex::iMultiFab*> m_coupled_sst_valid_lev;
+
+  // Current of the lower surface (most.surface_current, or from an ocean coupler): the
+  // uniform value read from the inputs (zero with a coupler), and per level its x-component
+  // on the x-faces and y-component on the y-faces of the plane k = klo. The surface layer
+  // averages and applies the wind relative to it, held in m_rel_xvel and m_rel_yvel on the
+  // velocities' boxes cut at m_rel_k_top, the highest plane the averages read; m_rel_src_ba
+  // is the x-velocity layout they were made for.
+  bool m_use_surface_current = false;
+  // Whether the current comes from an ocean coupler (set_coupled_current_active)
+  bool m_coupled_current_active = false;
+  amrex::Real m_surface_current_const[2] = {zero, zero};
+  amrex::Vector<std::unique_ptr<amrex::MultiFab>> m_surface_current_x;
+  amrex::Vector<std::unique_ptr<amrex::MultiFab>> m_surface_current_y;
+  // The coupler's last current per level (update_coupled_surface_current), borrowed; null
+  // until it first calls
+  amrex::Vector<const amrex::MultiFab*>  m_coupled_current_east_lev;
+  amrex::Vector<const amrex::MultiFab*>  m_coupled_current_north_lev;
+  amrex::Vector<const amrex::iMultiFab*> m_coupled_current_covered_lev;
+  amrex::Vector<const amrex::MultiFab*>  m_coupled_current_cos_lev;
+  amrex::Vector<const amrex::MultiFab*>  m_coupled_current_sin_lev;
+  // The coupler's grid orientation on the layout fill_surface_current reads, ghost cells
+  // filled, per level; remade only when the orientation or that layout changes, since the
+  // coupler passes the same orientation on every call
+  amrex::Vector<std::unique_ptr<amrex::MultiFab>> m_coupled_rotation_lev;
+  amrex::Vector<const amrex::MultiFab*>  m_coupled_rotation_src_lev;
+  amrex::Vector<amrex::BoxArray>            m_coupled_rotation_src_ba_lev;
+  amrex::Vector<amrex::DistributionMapping> m_coupled_rotation_src_dm_lev;
+  amrex::Vector<std::unique_ptr<amrex::MultiFab>> m_rel_xvel;
+  amrex::Vector<std::unique_ptr<amrex::MultiFab>> m_rel_yvel;
+  amrex::Vector<int> m_rel_k_top;
+  amrex::Vector<amrex::BoxArray> m_rel_src_ba;
   // External absolute skin temperature per level (set_skin_temperature), owned
   // by the caller; nullptr where none is supplied.
   amrex::Vector<const amrex::MultiFab*> m_skin_tsurf_lev;
@@ -1912,7 +2448,7 @@ private:
   // field, per level (set_skin_moisture), so setting one level never changes another's.
   amrex::Vector<const amrex::MultiFab*> m_skin_moisture_lev;
   amrex::Vector<int> m_skin_moisture_resistances_lev;
-  amrex::Vector<amrex::Real> m_skin_moisture_hs_lev;
+  amrex::Vector<amrex::MultiFab*> m_skin_ground_share_lev;
   amrex::Vector<amrex::Vector<amrex::MultiFab*>>  m_lsm_data_lev;
   amrex::Vector<amrex::Vector<amrex::MultiFab*>>  m_lsm_flux_lev;
   amrex::Vector<std::string> m_lsm_data_name;
@@ -1922,6 +2458,7 @@ private:
   amrex::Vector<amrex::MultiFab*> m_eddyDiffs_lev;
 
   bool m_update_k_rans = false;
+  bool m_k_moist_buoyancy = false;   // erf.rans_moist_buoyancy: the wall value of k from theta_v*
   amrex::Real inv_Cmu2 = zero;
   amrex::Real theta_ref = zero;
 };

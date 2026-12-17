@@ -98,6 +98,22 @@ public:
     int GetSetMaskVal () { return m_set_mask; }
 
     /**
+     * Log-law fill of the lateral coarse/fine faces next to a wall (erf.cf_loglaw_fill): the flux
+     * of the first coarse face above the wall is shared among its fine sub-faces in proportion to
+     * the integral of ln(1 + z/z0) over the fluid part of each, so the flux of every coarse face
+     * is kept. Acts on the set fills of fine boxes that reach the bottom of the domain.
+     *
+     * @param[in] on          enable the log-law fill (constant dz only)
+     * @param[in] z0          roughness length [m]
+     * @param[in] wall_tblank fine solid fraction giving the wall height (immersed forcing), or
+     *                        nullptr for a wall at the bottom of the domain
+     */
+    void SetLogLawFill (bool on, amrex::Real z0, amrex::MultiFab const* wall_tblank)
+    {
+        m_loglaw = on; m_loglaw_z0 = z0; m_loglaw_tblank = wall_tblank;
+    }
+
+    /**
      * Return the mask value for the relax region.
      */
     int GetRelaxMaskVal () { return m_relax_mask; }
@@ -106,6 +122,14 @@ public:
      * Return the coarse-fine mask.
      */
     amrex::iMultiFab* GetMask () { return m_cf_mask.get(); }
+
+    /**
+     * With two-way coupling, leave out of the tangential slopes of the face fill the coarse faces
+     * the fine level covers on both sides, which the average-down overwrites (see InterpFace).
+     *
+     * @param[in] skip whether to leave them out
+     */
+    void SetSkipCoveredSlopes (bool skip) { m_skip_covered_slopes = skip; }
 
     /**
      * Fill fine data in the set region.
@@ -121,6 +145,9 @@ public:
 
     /**
      * Fill fine data in the relax region.
+     *
+     * Not currently used: nothing calls it, and two-way coupling requires cf_width = 0, which
+     * leaves the relax region empty. Kept so that relaxation can be re-enabled.
      *
      * @param[in,out] mf   MultiFab to be filled
      * @param[in]     time time at which to fill data
@@ -144,6 +171,9 @@ public:
     void Fill (amrex::MultiFab& mf, double time,
                BC& cbc, amrex::Vector<amrex::BCRec> const& bcs, int mask_val);
 
+    //! The times of the coarse data last registered (RegisterCoarseData)
+    [[nodiscard]] amrex::Vector<double> const& crse_times () const { return m_crse_times; }
+
 private:
 
     amrex::BoxArray m_fba;
@@ -160,6 +190,11 @@ private:
     std::unique_ptr<amrex::MultiFab> m_cf_crse_data_old;
     std::unique_ptr<amrex::MultiFab> m_cf_crse_data_new;
     std::unique_ptr<amrex::iMultiFab> m_cf_mask;
+    std::unique_ptr<amrex::iMultiFab> m_crse_covered;   // coarse cells the fine level covers (InterpFace)
+    bool m_skip_covered_slopes = false;                 // SetSkipCoveredSlopes
+    bool m_loglaw = false;                              // log-law c/f fill (SetLogLawFill)
+    amrex::Real m_loglaw_z0 = amrex::Real(0.1);
+    amrex::MultiFab const* m_loglaw_tblank = nullptr;
     amrex::Vector<double> m_crse_times;
     double m_dt_crse;
     int m_set_mask{2};

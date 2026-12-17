@@ -5,7 +5,9 @@ on:
     branches: [development]
     paths:
       - '**'
+      - '!Build/spack/**'
       - '!Docs/**'
+      - '!paper/**'
       - '!**.md'
       - '!**.rst'
       - '!license.txt'
@@ -16,7 +18,9 @@ on:
     types: [opened, synchronize, reopened]
     paths:
       - '**'
+      - '!Build/spack/**'
       - '!Docs/**'
+      - '!paper/**'
       - '!**.md'
       - '!**.rst'
       - '!license.txt'
@@ -24,6 +28,9 @@ on:
       - '.github/workflows/windows.yml'
       - '.github/actions/**'
   workflow_dispatch:
+
+permissions:
+  contents: read
 
 # Development pushes finish the active run and keep only the newest pending commit.
 # PR cancellation and commit-specific manual groups stay unchanged.
@@ -66,7 +73,7 @@ jobs:
 
     steps:
 
-    - uses: actions/checkout@v7
+    - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
       with:
         submodules: true
         persist-credentials: false
@@ -85,25 +92,14 @@ jobs:
         "$env:RUNNER_TEMP\ccache-4.10.2-windows-x86_64" | Out-File -FilePath $env:GITHUB_PATH -Append
         "CCACHE_DIR=$env:RUNNER_TEMP\ccache" | Out-File -FilePath $env:GITHUB_ENV -Append
 
-    # GHCR trunk per configuration; the old Actions cache seeds the first restore.
+    # GHCR trunk per configuration.
     - name: Restore Cache
-      id: ghcr-cache
       uses: ./.github/actions/ccache-trunk
       with:
         mode: restore
         key: ${{ env.CCACHE_TRUNK_KEY }}
         path: ${{ runner.temp }}\ccache
         token: ${{ secrets.GITHUB_TOKEN }}
-
-    - name: Restore legacy Actions cache
-      if: steps.ghcr-cache.outputs.hit != 'true'
-      continue-on-error: true
-      uses: actions/cache/restore@v6
-      with:
-        path: ${{ runner.temp }}\ccache
-        key: ccache-${{ github.workflow }}-${{ github.job }}-mpi-${{ matrix.mpi }}-${{ matrix.mesh_precision }}-${{ matrix.particles }}-git-${{ github.sha }}
-        restore-keys: |
-             ccache-${{ github.workflow }}-${{ github.job }}-mpi-${{ matrix.mpi }}-${{ matrix.mesh_precision }}-${{ matrix.particles }}-git-
 
     # SDK to build against, runtime so mpiexec exists and the tests can run under MPI.
     - name: Install MS-MPI
@@ -120,10 +116,13 @@ jobs:
         & "C:\Program Files\Microsoft MPI\Bin\mpiexec.exe" -help | Select-Object -First 1
 
     - name: Set up the MSVC environment
-      uses: ilammy/msvc-dev-cmd@v1
+      uses: ilammy/msvc-dev-cmd@0b201ec74fa43914dc39ae48a89fd1d8cb592756 # v1.13.0
 
     - name: Configure Project and Generate Build System
       shell: pwsh
+      env:
+        MESH_PRECISION: ${{ matrix.mesh_precision }}
+        PARTICLES: ${{ matrix.particles }}
       run: |
         $mpi_args = @()
         if ("${{ matrix.mpi }}" -eq "ON") {
@@ -137,6 +136,12 @@ jobs:
             "-DERF_TEST_NRANKS:STRING=2"
           )
         }
+        # @(...) prevents PowerShell from unrolling a 1-element array into a string.
+        $test_args = @(if ($env:MESH_PRECISION -eq "DOUBLE" -and $env:PARTICLES -eq "ON") {
+          "-DERF_ENABLE_TESTS:BOOL=ON", "-DERF_ENABLE_FCOMPARE:BOOL=ON"
+        } else {
+          "-DERF_ENABLE_UNIT_TESTS:BOOL=ON"
+        })
         cmake -S . -B build -G Ninja `
           -DCMAKE_C_COMPILER=cl `
           -DCMAKE_CXX_COMPILER=cl `
@@ -151,9 +156,8 @@ jobs:
           -DERF_ENABLE_PARTICLES:BOOL=${{ matrix.particles }} `
           -DERF_PRECISION:STRING=${{ matrix.mesh_precision }} `
           -DERF_PARTICLES_PRECISION:STRING=${{ matrix.particles_precision }} `
-          -DERF_ENABLE_TESTS:BOOL=ON `
           -DERF_ENABLE_ALL_WARNINGS:BOOL=OFF `
-          -DERF_ENABLE_FCOMPARE:BOOL=ON `
+          @test_args `
           @mpi_args `
           ${{github.workspace}}
         if ($LASTEXITCODE -ne 0) { throw "configure failed" }
@@ -282,7 +286,7 @@ jobs:
 
     - name: Upload the executable
       if: matrix.mpi == 'ON'
-      uses: actions/upload-artifact@v7
+      uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
       with:
         name: ERF-win64-${{ env.BUILD_TYPE }}-mpi-${{ matrix.mpi }}-mesh-${{ matrix.mesh_precision }}-particles-${{ matrix.particles }}-${{ matrix.particles_precision }}
         path: |
@@ -290,3 +294,4 @@ jobs:
           build/INSTALL.txt
         if-no-files-found: error
         retention-days: 14
+        overwrite: true

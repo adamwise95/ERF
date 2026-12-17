@@ -58,6 +58,47 @@ void ERF::advance_radiation (int lev,
 {
     BL_PROFILE("ERF::advance_radiation()");
 
+    const auto& topo_choice = solverChoice.topographicChoice;
+    const bool terrain_radiation = topo_choice.active();
+    if (terrain_radiation) {
+        // Initialize lazily, after WRFInput/Metgrid/custom terrain and map factors
+        // are finalized. Regridding invalidates this cache in define_level.
+        for (int l = 0; l <= lev; ++l) {
+            if (!topographic_radiation.geometry_ready(l)) {
+#ifdef ERF_USE_NETCDF
+                const MultiFab* lat = lat_m[l].get();
+                const MultiFab* lon = lon_m[l].get();
+#else
+                const MultiFab* lat = nullptr;
+                const MultiFab* lon = nullptr;
+#endif
+                topographic_radiation.initialize_geometry(l, topo_choice, *z_phys_nd[l],
+                    *mapfac[l][MapFacType::m_x], *mapfac[l][MapFacType::m_y], lat, lon,
+                    l < static_cast<int>(immersed_building_heights.size()) ?
+                        immersed_building_heights[l].get() : nullptr);
+            }
+        }
+    }
+    auto apply_terrain_radiation = [&] () {
+        // The level-wide direct-sun check is an MPI reduction.  Compute it once
+        // per TwoStream sweep and reuse it when the refreshed cache is marked.
+        const bool level_has_direct_sun = solverChoice.rad_type == RadiationType::TwoStream &&
+            topographic_radiation.has_direct_sun(lev);
+        const bool update_shadows = solverChoice.rad_type != RadiationType::TwoStream ||
+            topographic_radiation.shadows_need_update(lev, t_old[lev] + start_time,
+                topo_choice.shading_update_interval, level_has_direct_sun);
+        Vector<MultiFab*> outputs;
+        if (m_SurfaceModel && solverChoice.rad_feeds_lsm()) {
+            outputs = m_SurfaceModel->get_radiation_output_fields(lev);
+        }
+        topographic_radiation.apply(lev, topo_choice, outputs, update_shadows);
+        if (solverChoice.rad_type == RadiationType::TwoStream && update_shadows) {
+            topographic_radiation.mark_shadows_updated(lev, t_old[lev] + start_time,
+                                                       level_has_direct_sun);
+        }
+        if (m_SurfaceModel) { m_SurfaceModel->distribute_radiation_outputs(lev); }
+    };
+
     // Fill this level's radiation fields by interpolation from its parent.
     //
     // Two situations need this and need exactly the same work done:
@@ -89,6 +130,20 @@ void ERF::advance_radiation (int lev,
     auto level_needs_interpolation = [&] (int l) -> bool
     {
         return rad_level_needs_interpolation(l);
+    };
+
+    // A level whose two-stream heating rates come from its parent has no sweep of its own
+    // to leave the buildings' solid cells unheated (erf.ibseb.two_stream_buildings), so
+    // they are set to zero after the interpolation, and the halo refilled from them. The
+    // refill covers the ghost cells other boxes of the level and periodic images hold; a
+    // ghost cell outside the level keeps its interpolated value, and no consumer of the
+    // rates reads one (the source term reads valid cells).
+    auto mask_two_stream_building_heating = [&] ()
+    {
+        if (solverChoice.rad_type == RadiationType::TwoStream && two_stream_rad.has_building_cover(lev)) {
+            two_stream_rad.mask_building_heating(lev, *qheating_rates[lev]);
+            qheating_rates[lev]->FillBoundary(geom[lev].periodicity());
+        }
     };
 
     auto interp_rad_from_coarse = [&] ()
@@ -223,7 +278,54 @@ void ERF::advance_radiation (int lev,
             }
         }
 
-        if (m_SurfaceModel && solverChoice.rad_feeds_lsm()) {
+        // A shallow level has no column sweep. Its building faces need the
+        // parent's direct beam and solar cosine as well as the interface
+        // fluxes above; use the same spatial interpolation for the beam so
+        // SW down and its direct part stay on the same fine-grid stencil.
+        if (solverChoice.rad_type == RadiationType::TwoStream &&
+            two_stream_rad.supplies_canopy_forcing(lev)) {
+            // timeStep advances and increments the parent before it recursively advances
+            // this child. That order also holds without AMR subcycling (nsubsteps[lev] == 1):
+            // the parent canopy is keyed by its pre-increment step, hence the minus one.
+            const int parent_step = istep[lev-1] - 1;
+            const TwoStreamCanopyView parent = two_stream_rad.canopy_forcing(lev-1, parent_step);
+            if (!parent.beam || !parent.cos_zenith) {
+                Abort("erf.ibseb.radiation = two_stream: level " + std::to_string(lev)
+                      + " needs the beam from level " + std::to_string(lev-1)
+                      + " at its current step, but that level has no canopy forcing");
+            }
+            MultiFab* beam = two_stream_rad.canopy_beam_for_interpolation(lev);
+            MultiFab* cosz = two_stream_rad.canopy_cosine_for_interpolation(lev);
+            MultiFab* albedo = two_stream_rad.canopy_albedo_for_interpolation(lev);
+            InterpFromCoarseLevel(*beam, IntVect(0,0,0), IntVect(0,0,0),
+                                  *parent.beam, 0, 0, 1,
+                                  geom[lev-1], geom[lev], refRatio(lev-1),
+                                  &cell_cons_interp, domain_bcs_type, BCVars::cons_bc);
+            const IntVect rr2d(refRatio(lev-1)[0], refRatio(lev-1)[1], 1);
+            InterpFromCoarseLevel(*cosz, IntVect(0,0,0), IntVect(0,0,0),
+                                  *parent.cos_zenith, 0, 0, 1,
+                                  geom[lev-1], geom[lev], rr2d,
+                                  &cell_cons_interp, domain_bcs_type, BCVars::cons_bc);
+            if (albedo) {
+                AMREX_ALWAYS_ASSERT_WITH_MESSAGE(parent.ground_albedo_dir,
+                    "A shallow IBSEB level requested ground albedo without its swept ancestor");
+                InterpFromCoarseLevel(*albedo, IntVect(0,0,0), IntVect(0,0,0),
+                                      *parent.ground_albedo_dir, 0, 0, 2,
+                                      geom[lev-1], geom[lev], rr2d,
+                                      &cell_cons_interp, domain_bcs_type, BCVars::cons_bc);
+            }
+            const IntVect per = geom[lev].periodicity().intVect();
+            beam->FillBoundary(Periodicity(IntVect(per[0],per[1],0)));
+            cosz->FillBoundary(Periodicity(IntVect(per[0],per[1],0)));
+            if (albedo) { albedo->FillBoundary(Periodicity(IntVect(per[0],per[1],0))); }
+            two_stream_rad.mark_canopy_interpolated(
+                lev, istep[lev], two_stream_rad.canopy_source_epoch_time(lev-1, parent_step));
+        }
+
+        if (terrain_radiation) {
+            topographic_radiation.interpolate_from_coarse(lev);
+            apply_terrain_radiation();
+        } else if (m_SurfaceModel && solverChoice.rad_feeds_lsm()) {
             const auto fine_outputs = m_SurfaceModel->get_radiation_output_fields(lev);
             const auto coarse_outputs = m_SurfaceModel->get_radiation_output_fields(lev-1);
             const IntVect rr2d(refRatio(lev-1)[0], refRatio(lev-1)[1], 1);
@@ -290,7 +392,7 @@ void ERF::advance_radiation (int lev,
     // the LSM the radiation fields it needs for that step.
     //
     // This sits ahead of the model dispatch because the flag is set for whichever model is
-    // running (ERF_MakeNewLevel.cpp) and the reason for honouring it is a property of the
+    // running (ERF_MakeNewLevel.cpp) and the reason for honoring it is a property of the
     // state, not of the model.  For the two-stream model, the post-dycore call that still
     // follows holds back the prognostic surface energy balance on such a level until its
     // first sweep (TwoStreamRadiation::advance), since the balance takes its surface
@@ -306,6 +408,7 @@ void ERF::advance_radiation (int lev,
         amrex::Print() << "Interpolating radiation heating rates and fluxes from level " << lev-1
                        << " to level " << lev << " on the first step after that level was built\n";
         interp_rad_from_coarse();
+        mask_two_stream_building_heating();
         rad_interp_from_coarse_pending[lev] = 0;
         return;
     }
@@ -334,6 +437,28 @@ void ERF::advance_radiation (int lev,
             }
         }
 
+        // RRTMGP driving the force-restore ground (ForceRestoreRRTMGP), on a level whose
+        // ground balance runs (a nest that takes its radiation from its parent keeps none;
+        // seb_balance_runs). No land-surface or surface model runs with it
+        // (check_seb_surface_layer), so the ground is RRTMGP's lower boundary: its skin,
+        // emissivity and albedo. A level whose held down fluxes are unset (new, regridded,
+        // or restarted without them) asks RRTMGP for a call at this step.
+        const bool rrtmgp_ground = rrtmgp_land.active() && seb_balance_runs(lev);
+        if (rrtmgp_ground) {
+            // The ground's forcing of this step first, so RRTMGP sees this step's albedo
+            // and emissivity (with the snow)
+            const MultiFab* sfc_sens_flux = nullptr;
+            const MultiFab* sfc_laten_flux = nullptr;
+            seb_surface_layer_fluxes(lev, sfc_sens_flux, sfc_laten_flux);
+            rrtmgp_land.fill_forcing(lev, lsm, sfc_sens_flux, sfc_laten_flux,
+                                     geom[lev].Domain().smallEnd(2), seb_surface_maps(lev),
+                                     lmask_lev[lev].empty() ? nullptr : lmask_lev[lev][0].get());
+            lsm_input_ptrs = rrtmgp_land.radiation_inputs(lev);
+        }
+
+        if (terrain_radiation) {
+            lsm_output_ptrs = topographic_radiation.raw_fields(lev);
+        }
         // NOTE: this used to force a radiation update whenever the land surface model
         // had updated, via
         //     (lev==0 && max_level>0) ? lsm.Get_LSM_Update_Status(lev) : false
@@ -346,18 +471,73 @@ void ERF::advance_radiation (int lev,
         // Nothing is lost by dropping it: running radiation every step is exactly
         // erf.rad_freq_in_steps = 1, which a user can ask for directly.
         //
+        // SHOC's cloud fraction (erf.rad_cloud_fraction), from its last call. Radiation runs
+        // before SHOC within a step, so it is the previous step's. A restart reads it from the
+        // checkpoint and a regrid keeps it where the old grids cover the new ones; there is none
+        // before SHOC's first call on a level.
+        {
+            const MultiFab* shoc_cldfrac = nullptr;
+            if (native_shoc_driver[lev] && native_shoc_driver[lev]->has_cloud_fraction()) {
+                const MultiFab& cf = native_shoc_driver[lev]->shoc_cldfrac_diagnostics();
+                if (cf.boxArray() == cons.boxArray() && cf.DistributionMap() == cons.DistributionMap()) {
+                    shoc_cldfrac = &cf;
+                }
+            }
+            rad[lev]->set_subgrid_cloud_fraction(shoc_cldfrac);
+        }
+
         // Enter radiation class driver
         double time_for_rad = t_old[lev] + start_time;
+        // Subgrid clouds of MYNN-EDMF, from its last step (WRF icloud_bl: radiation runs
+        //    before the PBL scheme, so on the first step and after a regrid there are none)
+        SubgridClouds sgc;
+        if (mynnedmf_state[lev] && mynnedmf_state[lev]->initialized() &&
+            mynnedmf_state[lev]->options().icloud_bl > 0 &&
+            mynnedmf_state[lev]->state().boxArray() == cons.boxArray() &&
+            mynnedmf_state[lev]->state().DistributionMap() == cons.DistributionMap()) {
+            sgc.mf      = &mynnedmf_state[lev]->state();
+            sgc.cf_comp = mynnedmf::StateComp::cldfra_bl;
+            sgc.qc_comp = mynnedmf::StateComp::qc_bl;
+            sgc.qi_comp = mynnedmf::StateComp::qi_bl;
+        }
+        rad[lev]->set_subgrid_clouds(sgc);
+
         rad[lev]->Run(lev, istep[lev], time_for_rad, dt_advance,
                       cons.boxArray(), geom[lev], &(cons),
                       lmask_lev[lev][0].get(), t_surf,
                       lsm_input_ptrs, lsm_output_ptrs,
                       qheating_rates[lev].get(), rad_fluxes[lev].get(),
-                      z_phys_nd[lev].get()     , lat_ptr, lon_ptr,
-                      false, solar_declin, calday);
+                      z_phys_nd[lev].get()     , z_sfc_nd[lev].get(), lat_ptr, lon_ptr,
+                      (terrain_radiation && !topographic_radiation.forcing_ready(lev)) ||
+                      (rrtmgp_ground && rrtmgp_land.needs_radiation(lev)),
+                      solar_declin, calday);
 
-        if (m_SurfaceModel && rad[lev]->radiation_updated()) {
-            m_SurfaceModel->distribute_radiation_outputs(lev);
+        if (rad[lev]->radiation_updated()) {
+            if (terrain_radiation) {
+                // RRTMGP averages mu0 over the upcoming radiation interval. Use
+                // its midpoint for ray geometry, retaining the solver's mu0 for
+                // Noah-MP. Geometry and forcing are held until the next update.
+                topographic_radiation.set_sun(lev,
+                    double(calday) + 0.5*topo_choice.radiation_interval*dt_advance/86400.0,
+                    double(solar_declin));
+                apply_terrain_radiation();
+            } else if (m_SurfaceModel) {
+                m_SurfaceModel->distribute_radiation_outputs(lev);
+            }
+        }
+
+        // The ground keeps the down fluxes of each RRTMGP call and forms its net radiation
+        // from them at every step, with its current albedo, emissivity and skin.
+        if (rrtmgp_ground) {
+            if (rad[lev]->radiation_updated()) {
+                // With the topographic correction (topo_shades_seb_ground()) the ground keeps
+                // the corrected shortwave down: the terrain's shadow and the slope take its
+                // beam, as they take a land model's (apply_terrain_radiation above).
+                rrtmgp_land.capture(lev, *rad_fluxes[lev], geom[lev].Domain().smallEnd(2),
+                                    terrain_radiation ? topographic_radiation.diagnostics(lev) : nullptr,
+                                    TopographicShading::SurfaceSW);
+            }
+            rrtmgp_land.form_net_radiation(lev);
         }
 
         // Fill ghost cells after radiation computes (needed for interpolation to finer levels)
@@ -390,9 +570,30 @@ void ERF::advance_radiation (int lev,
         // same route RRTMGP takes: interpolate this level's heating rates and fluxes from
         // the parent rather than refusing the configuration. The two models now differ only
         // in how a level that *does* span the column is solved.
+        //
+        // A nest on the ground still takes its ground balance step (seb_balance_runs()): its
+        // net radiation is formed from the parent's downwelling at the ground, handed down
+        // here (fill_seb_nest_forcing()), with no sweep. Without the parent's field (its first
+        // step after being built from coarse) the nest skips the step, as a level whose sweep
+        // is skipped does.
+        bool nest_balance = false;
         if (lev > 0 && level_needs_interpolation(lev)) {
             interp_rad_from_coarse();
-            return;
+            mask_two_stream_building_heating();
+            if (!seb_balance_runs(lev)) { return; }
+            // No forcing this step: the post-dycore balance must not take the net fluxes
+            // the nest formed on an earlier step.
+            // The nest's balance takes its parent's downwelling, beam included, with no sweep
+            // and no direct factor of its own: the topographic correction cannot reach it.
+            // Defensive guard: ERF::check_topo_ground_nest refuses such a level when it is made.
+            if (solverChoice.topo_shades_seb_ground()) {
+                Abort("erf.topo_shading or erf.slope_rad with the force-restore ground "
+                      "(erf.radiation.seb_*) cannot be used with a nest on the ground whose "
+                      "boxes do not span the column (level " + std::to_string(lev) + "): its "
+                      "balance takes its parent's radiation, which the correction does not reach");
+            }
+            if (!fill_seb_nest_forcing(lev)) { two_stream_rad.invalidate_nest_radiation(lev); return; }
+            nest_balance = true;
         }
 #ifdef ERF_USE_NETCDF
         const MultiFab* lat_ptr = lat_m[lev].get();
@@ -412,25 +613,59 @@ void ERF::advance_radiation (int lev,
         if (m_SurfaceModel) {
             radiation_inputs = m_SurfaceModel->get_radiation_fields(lev);
         }
+        // The roofs the columns under buildings start on (erf.ibseb.two_stream_roofs); a nest
+        // with its balance has no buildings.
+        if (!nest_balance) { ibseb_give_roofs(lev); }
         two_stream_rad.advance(lev, istep[lev], t_old[lev], dt_advance, "pre_dycore",
                                vars_old[lev][Vars::cons], z_phys_nd[lev].get(), geom[lev],
                                lsm, radiation_inputs, noahmp_active,
                                qheating_rates[lev].get(), rad_fluxes[lev].get(),
                                t_surf, sfc_sens_flux, sfc_laten_flux, lat_ptr, lon_ptr,
-                               t_old[lev] + start_time, use_datetime);
+                               t_old[lev] + start_time, use_datetime,
+                               lmask_lev[lev].empty() ? nullptr : lmask_lev[lev][0].get(),
+                               seb_surface_maps(lev));
+        // A nest has no sweep: no land forcing (balance_on_nest() excludes it) and no
+        // fields of its own to refill.
+        if (nest_balance) { return; }
 
         // Hand the land-surface model the surface forcing of this sweep, as RRTMGP does
         // through lsm_output_ptrs. The two-stream model sweeps on every step, so this is
         // every step, and the land model -- which runs after the dycore -- always sees this
         // step's radiation. The destinations are LSM data, which the LSM checkpoints; a
         // restarted run refills them here before its first land step.
-        // supplies_land_forcing(lev) is what init_stuff set from rad_feeds_lsm(): one test.
-        if (m_SurfaceModel && two_stream_rad.supplies_land_forcing(lev)) {
-            two_stream_rad.write_land_forcing(lev,
-                m_SurfaceModel->get_radiation_output_field(lev, "sw_flux_dn"),
-                m_SurfaceModel->get_radiation_output_field(lev, "lw_flux_dn"),
-                m_SurfaceModel->get_radiation_output_field(lev, "cos_zenith_angle"));
-            m_SurfaceModel->distribute_radiation_outputs(lev);
+        // supplies_land_forcing(lev) is set in init_stuff from rad_feeds_lsm() or, for the
+        // force-restore ground's correction (no land model), topo_shades_seb_ground(). That
+        // correction uses the same raw forcing and direct factor; the sweep takes the factor
+        // at its update after the dycore (TwoStreamRadiation::set_ground_direct_factor).
+        const bool shade_ground = two_stream_rad.shades_ground(lev);
+        if ((m_SurfaceModel || shade_ground) && two_stream_rad.supplies_land_forcing(lev)) {
+            const bool slm_split = solverChoice.lsm_type == LandSurfaceType::SLM;
+            if (terrain_radiation) {
+                const MultiFab* sw = two_stream_rad.land_forcing_sw_dn(lev);
+                const MultiFab* direct = two_stream_rad.land_forcing_direct_sw(lev);
+                const MultiFab* lw = two_stream_rad.land_forcing_lw_dn(lev);
+                const MultiFab* coszen = two_stream_rad.land_forcing_cos_zenith(lev);
+                AMREX_ALWAYS_ASSERT(sw && direct && lw && coszen);
+                topographic_radiation.set_raw_from_two_stream(lev, *sw, *direct, *lw, *coszen,
+                    solverChoice.radChoice.sw_visible_fraction);
+                topographic_radiation.set_sun(lev, two_stream_rad.solar_calday(lev),
+                    two_stream_rad.solar_declination(lev));
+                apply_terrain_radiation();
+                if (shade_ground) {
+                    two_stream_rad.set_ground_direct_factor(lev,
+                        *topographic_radiation.diagnostics(lev), TopographicShading::SurfaceDirectFactor);
+                }
+            } else {
+                two_stream_rad.write_land_forcing(lev,
+                    m_SurfaceModel->get_radiation_output_field(lev, "sw_flux_dn"),
+                    m_SurfaceModel->get_radiation_output_field(lev, "lw_flux_dn"),
+                    m_SurfaceModel->get_radiation_output_field(lev, "cos_zenith_angle"),
+                    slm_split ? m_SurfaceModel->get_radiation_output_field(lev, "sw_flux_dn_dir_vis") : nullptr,
+                    slm_split ? m_SurfaceModel->get_radiation_output_field(lev, "sw_flux_dn_dir_nir") : nullptr,
+                    slm_split ? m_SurfaceModel->get_radiation_output_field(lev, "sw_flux_dn_dif_vis") : nullptr,
+                    slm_split ? m_SurfaceModel->get_radiation_output_field(lev, "sw_flux_dn_dif_nir") : nullptr);
+                m_SurfaceModel->distribute_radiation_outputs(lev);
+            }
         }
 
         // Fill this level's halo so a finer level can interpolate from it. The

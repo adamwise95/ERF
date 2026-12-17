@@ -36,7 +36,7 @@ public:
     void
     Update_Micro_Vars (amrex::MultiFab& /*cons_in*/) { }
 
-    // Optional explicit anelastic thermodynamic context.  The default routes
+    // Optional explicit anelastic / pseudo-incompressible thermodynamic context (base-state p0).  The default routes
     // to the legacy model entry point so non-SatAdj models retain behavior.
     virtual
     void
@@ -170,12 +170,12 @@ protected:
     void
     set_anelastic_reference_pressure_mode (const SolverChoice& sc)
     {
-        if (sc.anelastic.empty()) {
+        if (sc.compressibility_type.empty()) {
             m_use_anelastic_reference_pressure = false;
         } else {
             AMREX_ALWAYS_ASSERT(
-                m_level < static_cast<int>(sc.anelastic.size()));
-            m_use_anelastic_reference_pressure = (sc.anelastic[m_level] == 1);
+                m_level < static_cast<int>(sc.compressibility_type.size()));
+            m_use_anelastic_reference_pressure = (sc.compressibility_type[m_level] != CompressibilityType::FullyCompressible);
         }
     }
 

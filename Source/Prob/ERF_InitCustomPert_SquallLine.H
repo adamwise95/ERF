@@ -7,7 +7,9 @@
 
     const int khi = geomdata.Domain().bigEnd()[2];
 
-    AMREX_ALWAYS_ASSERT(bx.length()[2] == khi+1);
+    // The background profile below covers the whole column and is read at each cell's own k,
+    //    so a box may hold any part of the column (grids split in z, a refined patch aloft)
+    AMREX_ALWAYS_ASSERT(bx.smallEnd(2) >= 0 && bx.bigEnd(2) <= khi);
 
     // This is what we do at k = 0 -- note we assume p = p_0 and T = T_0 at z=0
     const Real& dz        = geomdata.CellSize()[2];
@@ -33,6 +35,8 @@
 
     bool use_empirical = false;
     pp_prob.query("use_empirical_psat",use_empirical);
+    // The legacy empirical fit is Huang (2018); otherwise use erf.saturation_method
+    const SatMethod sat_method = use_empirical ? SatMethod::Huang : SolverChoice::saturation_method;
 
     Real height = amrex::Real(1200.0);
     pp_prob.query("height",height);
@@ -54,11 +58,11 @@
 
     if (use_z_phys) {
         HSEutils::init_isentropic_hse_no_terrain(h_t.data(), h_r.data(),h_p.data(),h_q_v.data(),m_zlevels_stag[lev].data(),khi,
-                                                  q_t,eq_pot_temp,use_empirical,true,height,z_tr,
+                                                  q_t,eq_pot_temp,sat_method,sc.gravity,true,height,z_tr,
                                                   theta_0, theta_tr, T_tr);
     } else {
         HSEutils::init_isentropic_hse_no_terrain(h_t.data(), h_r.data(),h_p.data(),h_q_v.data(),dz,geomdata.ProbLo(2),khi,
-                                                  q_t,eq_pot_temp,use_empirical,true,height,z_tr,
+                                                  q_t,eq_pot_temp,sat_method,sc.gravity,true,height,z_tr,
                                                   theta_0, theta_tr, T_tr);
     }
 
@@ -77,7 +81,7 @@
         const auto dx       = geomdata.CellSize();
         const Real z        = use_z_phys ? z_cc(i,j,k) : prob_lo[2] + (k + myhalf) * dx[2];
         // The humidity zones (height, z_tr) are heights above the ground, as in the profile
-        //    from init_isentropic_hse_no_terrain; the bubble centre z_c is a coordinate, like x_c
+        //    from init_isentropic_hse_no_terrain; the bubble center z_c is a coordinate, like x_c
         const Real z_agl    = z - erf_prob_heights::z_ground_cc(i,j,z_sfc_nd);
         const Real x        = prob_lo[0] + (i + myhalf) * dx[0];
         Real rad, delta_theta, theta_total, temperature, rho, RH, scalar;
@@ -110,13 +114,13 @@
     temperature     = getTgivenPandTh(p[k], theta_total, RdoCp);
     Real T_b        = getTgivenPandTh(p[k], t[k]       , RdoCp);
 
-    RH = HSEutils::compute_relative_humidity(p[k], T_b, use_empirical, which_zone, scaled_height);
+    RH = HSEutils::compute_relative_humidity(p[k], T_b, sat_method, which_zone, scaled_height);
 
     Real q_v_hot;
     if (z_agl < height) {
         q_v_hot = amrex::Real(0.014);
     } else {
-        q_v_hot = HSEutils::vapor_mixing_ratio(p[k], T_b, RH, use_empirical, which_zone);
+        q_v_hot = HSEutils::vapor_mixing_ratio(p[k], T_b, RH, sat_method, which_zone);
     }
 
     rho = p[k]/(R_d*temperature*(one + RvoRd*q_v_hot));
@@ -125,13 +129,13 @@
     Real temperature_back = getTgivenPandTh(p[k], t[k], RdoCp);
     Real T_back           = getTgivenPandTh(p[k], t[k], RdoCp);
 
-    Real RH_back          = HSEutils::compute_relative_humidity(p[k], T_back, use_empirical, which_zone, scaled_height);
+    Real RH_back          = HSEutils::compute_relative_humidity(p[k], T_back, sat_method, which_zone, scaled_height);
 
     Real q_v_back;
     if (z_agl < height) {
         q_v_back = amrex::Real(0.014);
     } else {
-        q_v_back = HSEutils::vapor_mixing_ratio(p[k], T_back, RH_back, use_empirical, which_zone);
+        q_v_back = HSEutils::vapor_mixing_ratio(p[k], T_back, RH_back, sat_method, which_zone);
     }
     Real rho_back         = p[k]/(R_d*temperature_back*(one + RvoRd*q_v_back));
 

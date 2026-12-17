@@ -3,7 +3,7 @@
 Overlay ERF profiles against Perlin et al. (2007, JPO 37, 2081) Figs. 7 and 8,
 uncoupled case, 25 km offshore, 72-h forecast.
 
-The reference curves below are hand-digitised from the published figures and
+The reference curves below are hand-digitized from the published figures and
 are good to roughly +/-10% in the vertical viscosity and +/-0.3 K in theta.
 They are a target, not data.
 
@@ -26,10 +26,10 @@ import yt
 yt.set_log_level("error")
 
 # --- Perlin et al. (2007), uncoupled, 25 km offshore, t = 72 h --------------
-# Hand-digitised from Figs. 7a-c and 8a-b.
+# Hand-digitized from Figs. 7a-c and 8a-b.
 PERLIN = {
     # Pixel-traced from a 400 dpi render of Fig. 7 and Fig. 8, 25 km offshore,
-    # uncoupled (grey) curve.  Fig. 8 has three separate 0-6 (8a) and 0-0.6 (8b)
+    # uncoupled (gray) curve.  Fig. 8 has three separate 0-6 (8a) and 0-0.6 (8b)
     # panels; calibration is 46.7 px per m^2/s from 12 evenly spaced tick labels.
     # theta/u/v are still read by eye from Fig. 7 and are the least precise here.
     "theta": (
@@ -130,7 +130,7 @@ def main():
         if key in PERLIN:
             x, z = PERLIN[key]
             ax.plot(x, z, "k--s", ms=4, lw=1.5, alpha=0.8,
-                    label="Perlin 2007 (digitised)" if key == "theta" else None)
+                    label="Perlin 2007 (digitized)" if key == "theta" else None)
         ax.set_xlabel(xlabel)
         if xlim is not None:
             ax.set_xlim(*xlim)
@@ -163,8 +163,10 @@ def main():
         if d["qv"] is not None:
             # bulk_coeff surface fluxes, with q_surf = q_sat over sea
             wsp = np.hypot(d["u"][0], -d["v"][0])
-            qs = _q_surf_over_sea(287.15, d["p"][0])
-            wth = 0.0012 * wsp * (287.15 - d["theta"][0])
+            # erf.most.abs_surf_temp = 287.0 K, as theta at the surface pressure
+            th_s = 287.0 * (1.0e5 / d["p"][0]) ** (287.0 / 1004.5)
+            qs = _q_surf_over_sea(th_s, d["p"][0])
+            wth = 0.0012 * wsp * (th_s - d["theta"][0])
             wq = 0.0012 * wsp * (qs - d["qv"][0])
             H = d["rho"][0] * 1004.5 * wth
             LE = d["rho"][0] * 2.5e6 * wq

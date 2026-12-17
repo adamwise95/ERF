@@ -1,10 +1,12 @@
-"""Initialisation checks: one class for idealised set-ups, one for real data."""
+"""Initialization checks: one class for idealized set-ups, one for real data."""
+
+import re
 
 from ..checker import Checker, register
 
 INIT_TYPES = {"none", "input_sounding", "ncfile", "wrfinput", "metgrid", "uniform",
               "constantdensity", "constantdensitylineartheta", "isentropic",
-              "moistbasestate", "hindcast"}
+              "moistbasestate", "custombinary", "hindcast"}
 
 
 class InitChecker(Checker):
@@ -13,7 +15,7 @@ class InitChecker(Checker):
     def common(self) -> None:
         t = self.ctx.init_type
         if t.lower() not in INIT_TYPES:
-            self.error("erf.init_type", "%r is not an initialisation type" % t,
+            self.error("erf.init_type", "%r is not an initialization type" % t,
                        "Choose from: " + ", ".join(sorted(INIT_TYPES)) + ".")
         if not self.deck.has("erf.init_type"):
             self.warn("erf.init_type", "not set: the problem's own init_custom_pert fills the state and nothing enforces hydrostatic balance",
@@ -38,13 +40,18 @@ class IdealInitChecker(InitChecker):
                       "Set erf.use_gravity = true for any stratified atmosphere.")
         if t == "input_sounding":
             files = d.get_strs("erf.input_sounding_file") or ["input_sounding"]
-            times = self.reals("erf.input_sounding_time")
-            if times and len(times) != len(files):
-                self.error("erf.input_sounding_time", "%d times for %d sounding files" % (len(times), len(files)))
+            # As in ERF: no erf.input_sounding_time means one sounding at time 0
+            times = self.reals("erf.input_sounding_time") or [0.0]
+            if len(times) != len(files):
+                self.error("erf.input_sounding_time", "%d times for %d sounding files" % (len(times), len(files)),
+                           "Give one time for each file in erf.input_sounding_file.")
+            elif any(b <= a for a, b in zip(times, times[1:])):
+                self.error("erf.input_sounding_time", "the sounding times must be strictly increasing")
             if len(files) > 1 and not self.bool_("erf.nudging_from_input_sounding", False):
                 self.advise("erf.input_sounding_file", "several soundings are only used over time with erf.nudging_from_input_sounding = true")
         for key in ("erf.nc_init_file_0", "erf.nc_bdy_file", "erf.nc_low_file", "erf.real_width", "erf.use_real_bcs",
-                    "erf.use_wrf_bdy_density", "erf.use_wrf_bdy_qc_qi", "erf.wrfinput_zlevels_from_file"):
+                    "erf.use_wrf_bdy_density", "erf.wrfinput_zlevels_from_file",
+                    "erf.terrain_reconstruction"):
             if d.has(key):
                 self.warn(key, "only read for init_type = WRFInput / Metgrid / NCFile",
                           "Remove the key, or set erf.init_type to a real-data type.")
@@ -64,11 +71,26 @@ class RealInitChecker(InitChecker):
         self.common()
         c, d = self.ctx, self.deck
         t = c.init_type.lower()
-        if not d.get_strs("erf.nc_init_file_0") and t != "hindcast":
+        if t == "hindcast":
+            self.warn("erf.init_type", "HindCast is deprecated; ERF reads it as CustomBinary",
+                      "Replace erf.init_type = HindCast by CustomBinary.")
+        if t in ("custombinary", "hindcast"):
+            olds = [k for k in ("erf.custom_binary_file", "erf.hindcast_IC_filename") if d.has(k)]
+            for k in olds:
+                self.warn(k, "deprecated; ERF reads it as erf.custom_binary.init_file",
+                          "Replace %s by erf.custom_binary.init_file." % k)
+            if not d.has("erf.custom_binary.init_file") and not olds:
+                self.error("erf.custom_binary.init_file", "init_type = %s needs the file to read the initial state from; ERF stops" % c.init_type)
+            renamed = {"erf.hindcast_surface_bcs": "erf.custom_binary.surface_forcing"}
+            for k in d.keys():
+                if k.startswith("erf.hindcast_") and k != "erf.hindcast_IC_filename":
+                    new = renamed.get(k, "erf.custom_binary." + k[len("erf.hindcast_"):])
+                    self.warn(k, "deprecated; ERF reads it as %s" % new, "Replace %s by %s." % (k, new))
+        elif not d.get_strs("erf.nc_init_file_0"):
             self.error("erf.nc_init_file_0", "init_type = %s needs a level-0 input file; ERF stops" % c.init_type)
         if t in ("wrfinput", "metgrid"):
             if not c.use_real_bcs and not self.bool_("erf.input_bndry_planes", False):
-                self.warn("erf.use_real_bcs", "real-data initial state with idealised lateral boundaries",
+                self.warn("erf.use_real_bcs", "real-data initial state with idealized lateral boundaries",
                           "Set erf.use_real_bcs = true with erf.nc_bdy_file = wrfbdy_d01 (or metgrid boundary files) to force the edges with the outer model.")
             if t == "wrfinput" and not d.has("erf.nc_bdy_file") and self.bool_("erf.use_real_bcs", False):
                 self.error("erf.nc_bdy_file", "use_real_bcs with WRFInput needs the wrfbdy file")
@@ -101,6 +123,19 @@ class RealInitChecker(InitChecker):
                 self.error("start_datetime", "%r is not YYYY-MM-DD HH:MM[:SS] (quote it, the value has a space)" % s)
         if d.has("amr.restart") and self.bool_("erf.write_erfbdy", False):
             self.error("erf.write_erfbdy", "cannot be true on a restart; ERF stops")
+        top = c.max_level if c.max_level is not None else 0
+        for key in d.keys():
+            m = re.fullmatch(r"erf\.nc_init_file_(0|[1-9]\d*)", key)
+            if m and int(m.group(1)) > top:
+                self.warn(key, "level %s is above amr.max_level = %d; ERF does not read this file" % (m.group(1), top),
+                          "Raise amr.max_level or remove the key.")
+        if t == "metgrid" and top > 0:
+            ts = self.int_("erf.terrain_smoothing", 0)
+            if ts is not None and ts != 0:
+                self.error("erf.terrain_smoothing", "= %d with Metgrid and refined levels; ERF stops on level 1 ('terrain_smoothing = %d "
+                           "on level > 0 requires ...'): the Metgrid path builds each level's mesh from its "
+                           "own met_em file and does not use erf.amr_terrain_refinement" % (ts, ts),
+                           "Set erf.terrain_smoothing = 0.")
         if c.max_level and c.max_level > 0:
             has_fine_file = any(d.has("erf.nc_init_file_%d" % lev) for lev in range(1, c.nlev))
             if not has_fine_file:

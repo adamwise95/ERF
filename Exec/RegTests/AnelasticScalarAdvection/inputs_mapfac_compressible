@@ -2,7 +2,7 @@
 # with the compressible integrator and no acoustic substepping, whose
 # scalar-advection momenta are ax rho u / mf_uy, ay rho v / mf_vx (AdvectionSrcForRho)
 erf.prob_name = "Scalar Advection/Diffusion"
-erf.substepping_type = None
+erf.timestepping_type = RK3_NoSubstepping
 erf.test_mapfactor = true
 
 max_step  = 60
@@ -42,5 +42,5 @@ prob.T_0   = 1.0
 prob.A_0   = 1.0
 prob.U_0   = 10.0
 prob.V_0   = 5.0
-prob.rad_0 = 0.25         # blob radius 250 m, centred at x = y = 500 m, uniform in z
+prob.rad_0 = 0.25         # blob radius 250 m, centered at x = y = 500 m, uniform in z
 prob.prob_type = 11

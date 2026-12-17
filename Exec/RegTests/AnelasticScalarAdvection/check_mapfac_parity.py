@@ -7,7 +7,7 @@ Both decks advect the same x-y cosine blob in a uniform wind with erf.test_mapfa
 On every level the anelastic blob's x- and y-centroids (circular means over the
 periodic domain, in cells) must lie within a quarter cell of the compressible
 blob's, and its peak within 5 % of the compressible peak. Both blobs must also
-have travelled the analytic distance from the domain centre, U t m / dx and
+have traveled the analytic distance from the domain center, U t m / dx and
 V t m / dy with the map factor m = 0.5 of erf.test_mapfactor, so
 the check does not rest on the compressible run alone and cannot pass on a blob
 that has not moved.
@@ -62,7 +62,7 @@ def main(argv):
     if abs(ta - tc) > 1e-6 * max(1.0, tc):
         print("the two plotfiles are at different times: %g and %g s" % (ta, tc))
         return 1
-    # blob centre starts at the domain centre; the analytic centroid in cells
+    # blob center starts at the domain center; the analytic centroid in cells
     ex = (0.5 * nx + U * tc * MF / (L / nx)) % nx
     ey = (0.5 * ny + V * tc * MF / (L / ny)) % ny
     failed = 0

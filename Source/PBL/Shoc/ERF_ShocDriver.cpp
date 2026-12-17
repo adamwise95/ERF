@@ -2,6 +2,7 @@
 #include "ERF_ShocImplicit.H"
 
 #include "ERF_IndexDefines.H"
+#include "ERF_LengthScaleCellSize.H"
 
 #include <AMReX_BLProfiler.H>
 #include <AMReX_Gpu.H>
@@ -29,8 +30,7 @@ shoc_boxarray_spans_full_height (const BoxArray& ba, const Box& domain)
     return true;
 }
 
-namespace
-{
+namespace erf_detail_ShocDriver {
     constexpr int k_shoc_vertical_diff_comp = EddyDiff::Mom_v;
     constexpr int k_shoc_vertical_diff_count = EddyDiff::Q_v - EddyDiff::Mom_v + 1;
 
@@ -164,7 +164,7 @@ namespace
             const int ic = shoc_column_index(layout, i, j);
             for (int kk = 0; kk < layout.nlev; ++kk) {
                 const int k = layout.kmin + kk;
-                if (prev_turb_valid) {
+                if (prev_turb_valid && carried(i,j,k,2) > 0.5_rt) {
                     tk(ic,kk,0) = carried(i,j,k,0);
                     tkh(ic,kk,0) = carried(i,j,k,1);
                 } else {
@@ -190,6 +190,7 @@ namespace
                 const int k = layout.kmin + kk;
                 carried(i,j,k,0) = tk(ic,kk,0);
                 carried(i,j,k,1) = tkh(ic,kk,0);
+                carried(i,j,k,2) = 1.0_rt;
             }
         });
     }
@@ -197,6 +198,7 @@ namespace
     void seed_carried_buoyancy_flux_impl (
         Box const& xy_box,
         ShocColumnLayout layout,
+        Array4<const Real> const& carried_turb,
         Array4<const Real> const& carried,
         Array4<Real> const& wthv_sec)
     {
@@ -205,7 +207,10 @@ namespace
             const int ic = shoc_column_index(layout, i, j);
             for (int kk = 0; kk < layout.nlev; ++kk) {
                 const int k = layout.kmin + kk;
-                wthv_sec(ic,kk,0) = carried(i,j,k,0);
+                // Where SHOC has no carried state the column keeps its zero buoyancy flux
+                if (carried_turb(i,j,k,2) > 0.5_rt) {
+                    wthv_sec(ic,kk,0) = carried(i,j,k,0);
+                }
             }
         });
     }
@@ -303,6 +308,7 @@ namespace
         }
     }
 }
+using namespace erf_detail_ShocDriver;
 
 ShocDriver::ShocDriver (int lev, const SolverChoice& solver_choice)
     : m_lev(lev),
@@ -336,9 +342,23 @@ ShocDriver::ensure_storage (const MultiFab& cons,
         m_eddy_coeffs_cc.boxArray() != eddy_diffs.boxArray() ||
         m_eddy_coeffs_cc.DistributionMap() != eddy_diffs.DistributionMap();
 
+    // SHOC's carried state stays while this level's grids do; a checkpoint or a regrid hands
+    // it over through set_carried_state
+    const bool carried_changed =
+        !m_prev_turb_cc.isDefined() ||
+        m_prev_turb_cc.boxArray() != cons.boxArray() ||
+        m_prev_turb_cc.DistributionMap() != cons.DistributionMap();
+
+    if (carried_changed) {
+        m_prev_turb_valid = false;
+        m_prev_turb_cc.define(cons.boxArray(), cons.DistributionMap(), 3, 0);
+        m_prev_wthv_sec_cc.define(cons.boxArray(), cons.DistributionMap(), 1, 0);
+        m_prev_turb_cc.setVal(0.0);
+        m_prev_wthv_sec_cc.setVal(0.0);
+    }
+
     if (storage_changed) {
         m_column_workspaces.clear();
-        m_prev_turb_valid = false;
         m_theta_tend_cc.define(cons.boxArray(), cons.DistributionMap(), 1, 0);
         m_qv_tend_cc.define(cons.boxArray(), cons.DistributionMap(), 1, 0);
         m_qc_tend_cc.define(cons.boxArray(), cons.DistributionMap(), 1, 0);
@@ -350,8 +370,6 @@ ShocDriver::ensure_storage (const MultiFab& cons,
         m_v_tend_fc.define(yvel.boxArray(), yvel.DistributionMap(), 1, 0);
         m_eddy_coeffs_cc.define(eddy_diffs.boxArray(), eddy_diffs.DistributionMap(),
                                 EddyDiff::NumDiffs, 0);
-        m_prev_turb_cc.define(cons.boxArray(), cons.DistributionMap(), 2, 0);
-        m_prev_wthv_sec_cc.define(cons.boxArray(), cons.DistributionMap(), 1, 0);
         m_consumed_sens_flux_cc.define(cons.boxArray(), cons.DistributionMap(), 1, 0);
         m_consumed_laten_flux_cc.define(cons.boxArray(), cons.DistributionMap(), 1, 0);
         m_pblh_cc.define(cons.boxArray(), cons.DistributionMap(), 1, 0);
@@ -375,8 +393,6 @@ ShocDriver::ensure_storage (const MultiFab& cons,
         m_shear_prod_cc.define(cons.boxArray(), cons.DistributionMap(), 1, 0);
         m_buoy_prod_cc.define(cons.boxArray(), cons.DistributionMap(), 1, 0);
         m_diss_tke_cc.define(cons.boxArray(), cons.DistributionMap(), 1, 0);
-        m_prev_turb_cc.setVal(0.0);
-        m_prev_wthv_sec_cc.setVal(0.0);
     }
     m_theta_tend_cc.setVal(0.0);
     m_qv_tend_cc.setVal(0.0);
@@ -453,12 +469,13 @@ ShocDriver::seed_carried_buoyancy_flux (ShocColumnData& col,
         return;
     }
 
+    const auto carried_turb = m_prev_turb_cc.const_array(mfi);
     const auto carried = m_prev_wthv_sec_cc.const_array(mfi);
     auto wthv_sec = col.wthv_sec.array();
     const auto layout = col.layout;
     const Box xy_box = amrex::makeSlab(mfi.validbox(), 2, layout.kmin);
 
-    seed_carried_buoyancy_flux_impl(xy_box, layout, carried, wthv_sec);
+    seed_carried_buoyancy_flux_impl(xy_box, layout, carried_turb, carried, wthv_sec);
 }
 
 void
@@ -474,6 +491,39 @@ ShocDriver::store_carried_buoyancy_flux (const ShocColumnData& col,
 }
 
 void
+ShocDriver::get_carried_state (MultiFab& dst) const
+{
+    AMREX_ALWAYS_ASSERT(has_carried_state() && has_cloud_fraction());
+    AMREX_ALWAYS_ASSERT(dst.nComp() == NumCarried);
+    dst.ParallelCopy(m_prev_turb_cc, 0, Carried_tk, 3);
+    dst.ParallelCopy(m_prev_wthv_sec_cc, 0, Carried_wthv_sec, 1);
+    dst.ParallelCopy(m_shoc_cldfrac_cc, 0, Carried_cldfrac, 1);
+}
+
+void
+ShocDriver::set_carried_state (const MultiFab& src)
+{
+    AMREX_ALWAYS_ASSERT(src.nComp() == NumCarried);
+    const BoxArray& ba = src.boxArray();
+    const DistributionMapping& dm = src.DistributionMap();
+    m_prev_turb_cc.define(ba, dm, 3, 0);
+    m_prev_wthv_sec_cc.define(ba, dm, 1, 0);
+    m_shoc_cldfrac_cc.define(ba, dm, 1, 0);
+    MultiFab::Copy(m_prev_turb_cc, src, Carried_tk, 0, 3, 0);
+    MultiFab::Copy(m_prev_wthv_sec_cc, src, Carried_wthv_sec, 0, 1, 0);
+    MultiFab::Copy(m_shoc_cldfrac_cc, src, Carried_cldfrac, 0, 1, 0);
+    m_prev_turb_valid = true;
+}
+
+void
+ShocDriver::set_carried_state_unknown (MultiFab& mf)
+{
+    AMREX_ALWAYS_ASSERT(mf.nComp() == NumCarried);
+    mf.setVal(0.0);
+    mf.setVal(-1.0, Carried_cldfrac, 1);
+}
+
+void
 ShocDriver::advance (MultiFab& cons,
                      MultiFab& xvel,
                      MultiFab& yvel,
@@ -485,7 +535,9 @@ ShocDriver::advance (MultiFab& cons,
                      MultiFab* eddy_diffs,
                      MultiFab& z_phys_nd,
                      const Geometry& geom,
-                     double dt)
+                     double dt,
+                     const MultiFab* mf_m_x,
+                     const MultiFab* mf_m_y)
 {
     BL_PROFILE("SHOC::advance");
 
@@ -552,6 +604,18 @@ ShocDriver::advance (MultiFab& cons,
                                          hfx3, qfx3, tau13, tau23, z_phys_nd, geom,
                                          m_moisture_indices);
         }
+        // m_x m_y of each column, for the physical cell size of the mixing-length cap
+        {
+            bool has_mf   = (mf_m_x && mf_m_y);
+            const auto mx = (has_mf) ? mf_m_x->const_array(mfi) : Array4<const Real> {};
+            const auto my = (has_mf) ? mf_m_y->const_array(mfi) : Array4<const Real> {};
+            auto mf_area = col.mf_area.array();
+            const auto layout = col.layout;
+            ParallelFor(makeSlab(vbx, 2, vbx.smallEnd(2)), [=] AMREX_GPU_DEVICE (int i, int j, int) noexcept
+            {
+                mf_area(shoc_column_index(layout, i, j),0,0) = (has_mf) ? mx(i,j,0) * my(i,j,0) : Real(1.0);
+            });
+        }
         {
             BL_PROFILE("SHOC::advance::seed_carried_buoyancy_flux");
             seed_carried_buoyancy_flux(col, mfi);
@@ -560,7 +624,9 @@ ShocDriver::advance (MultiFab& cons,
             BL_PROFILE("SHOC::advance::seed_carried_turbulence");
             seed_carried_turbulence(col, mfi, cons, *eddy_diffs);
         }
-        const auto dx = geom.CellSizeArray();
+        // The mixing-length cap sqrt(dx dy) takes dx in place of a dy over one cell, and the
+        // reverse; a single column keeps the dx and dy of the inputs
+        const auto dx = LengthScaleCellSize(geom);
         BL_PROFILE("SHOC::advance::cache_baseline_state");
         ShocImplicit::cache_baseline_state(col);
         ShocDiagnostics::diagnose_pre_implicit(col, m_opts, dx[0], dx[1], dt);

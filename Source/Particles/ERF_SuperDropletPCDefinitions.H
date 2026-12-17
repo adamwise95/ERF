@@ -13,6 +13,23 @@
 #include "ERFPC.H"
 #include "ERF_SDInitialization.H"
 
+/*! \brief Volume of cell (i,j,k): dx dy times its physical thickness, the mean length of
+ *  its four vertical edges, when the cells differ in thickness (stretched or
+ *  terrain-fitted mesh), else dx dy dz */
+struct SDCellVolume
+{
+    amrex::GpuArray<amrex::Real,AMREX_SPACEDIM> dx;
+    amrex::Array4<amrex::Real const> z_nd;
+    bool variable_dz = false;
+
+    AMREX_GPU_HOST_DEVICE AMREX_FORCE_INLINE
+    amrex::Real operator() (int i, int j, int k) const noexcept
+    {
+        if (!variable_dz) { return dx[0]*dx[1]*dx[2]; }
+        return dx[0]*dx[1]*ERFParticleGeometry::cell_thickness(z_nd, i, j, k);
+    }
+};
+
 namespace SDPCDefn {
     using SDSpeciesMassArr = amrex::GpuArray<amrex::ParticleReal*,SupDropInit::num_species_max>;
     using SDAerosolMassArr = amrex::GpuArray<amrex::ParticleReal*,SupDropInit::num_aerosols_max>;
@@ -253,7 +270,7 @@ static amrex::ParticleReal SD_effective_radius ( const int a_idx, /*!< Particle 
             rho_p += a_ae_rho[j]*a_ae_mass[j][a_idx];
         }
     }
-    // The optimiser evaluates the division before the selection, so its denominator
+    // The optimizer evaluates the division before the selection, so its denominator
     // must never be zero (0/0 trips amrex.fpe_trap_invalid); equal to m_p for m_p >= min().
     const auto rho_p_avg = rho_p / amrex::max(m_p, std::numeric_limits<amrex::ParticleReal>::min());
     rho_p = (m_p > zero) ? rho_p_avg : one;
@@ -476,7 +493,8 @@ enum struct SDCoalescenceKernelType {
     golovin,
     sedimentation,
     Longs,
-    Halls
+    Halls,
+    geometric
 };
 
 /*! \brief Types of kernel relative velocity calculation: terminal_velocity

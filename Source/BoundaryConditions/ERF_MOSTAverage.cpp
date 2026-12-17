@@ -5,6 +5,7 @@
 
 #include "ERF_MOSTAverage.H"
 #include "ERF_TileNoZ.H"
+#include "ERF_LengthScaleCellSize.H"
 
 using namespace amrex;
 
@@ -141,6 +142,7 @@ MOSTAverage::MOSTAverage (Orientation face,
     m_rot_fields.resize(m_maxlev);
     m_averages.resize(m_maxlev);
     m_z_phys_nd.resize(m_maxlev);
+    m_mapfac.resize(m_maxlev);
     m_zref.resize(m_maxlev);
 
     m_k_in.resize(m_maxlev);
@@ -174,12 +176,22 @@ MOSTAverage::make_MOSTAverage_at_level (const int& lev,
                                         std::unique_ptr<MultiFab>& Theta_prim,
                                         std::unique_ptr<MultiFab>& Qv_prim,
                                         std::unique_ptr<MultiFab>& Qr_prim,
-                                        std::unique_ptr<MultiFab>& z_phys_nd)
+                                        std::unique_ptr<MultiFab>& z_phys_nd,
+                                        const Vector<std::unique_ptr<MultiFab>>* mapfac)
 {
     m_fields[lev].resize(m_nvar);
     m_rot_fields[lev].resize(m_nvar-1);
     m_averages[lev].resize(m_navg);
     m_z_phys_nd[lev] = z_phys_nd.get();
+
+    // Map factors (empty means m = 1)
+    m_mapfac[lev].clear();
+    if (mapfac) {
+        m_mapfac[lev].resize(mapfac->size());
+        for (int i = 0; i < static_cast<int>(mapfac->size()); ++i) {
+            m_mapfac[lev][i] = (*mapfac)[i].get();
+        }
+    }
 
     bool use_terrain_fitted_coords = ( (m_terrain_type == TerrainType::StaticFittedMesh) ||
                                        (m_terrain_type == TerrainType::MovingFittedMesh) );
@@ -325,9 +337,9 @@ MOSTAverage::make_MOSTAverage_at_level (const int& lev,
             m_rot_fields[lev][4] = nullptr;
         }
 
-        // Default zref to 10 and fill will true values later
+        // Filled by the lookup routine below; the sentinel marks a column it missed
         m_zref[lev] = std::make_unique<MultiFab>(ba2d,dm,1,ng);
-        m_zref[lev]->setVal(zref_default);
+        m_zref[lev]->setVal(zref_sentinel);
 
         if (use_terrain_fitted_coords && m_norm_vec && m_interp) {
             m_x_pos[lev] = std::make_unique<MultiFab>(ba2d,dm,ncomp,ng);
@@ -419,8 +431,28 @@ MOSTAverage::make_MOSTAverage_at_level (const int& lev,
     if (include_subgrid_vel) {
         AMREX_ALWAYS_ASSERT_WITH_MESSAGE(dir == 2, "Subgrid velocity correction only for Z faces!");
         Print() << "Subgrid velocity scale correction at level : " << lev << ' ';
-        const auto dxArr = m_geom[lev].CellSizeArray();
+        // dx in place of a dy over one cell, and the reverse
+        const auto dxArr = LengthScaleCellSize(m_geom[lev]);
         Real dx = std::sqrt(dxArr[0]*dxArr[1]);
+
+        // The physical cell is dx/m_x by dy/m_y: use the mean of 1/(m_x m_y) over the level
+        if (!m_mapfac[lev].empty()) {
+            const MultiFab& mf_mx = *m_mapfac[lev][MapFacType::m_x];
+            const MultiFab& mf_my = *m_mapfac[lev][MapFacType::m_y];
+            Real inv_area_sum = ReduceSum(mf_mx, mf_my, 0,
+                [=] AMREX_GPU_HOST_DEVICE (Box const& bx, Array4<Real const> const& mx,
+                                                          Array4<Real const> const& my) -> Real
+                {
+                    Real r = zero;
+                    amrex::Loop(bx, [=,&r] (int i, int j, int k) noexcept
+                    {
+                        r += one / (mx(i,j,k) * my(i,j,k));
+                    });
+                    return r;
+                });
+            ParallelDescriptor::ReduceRealSum(inv_area_sum);
+            dx *= std::sqrt(inv_area_sum / static_cast<Real>(mf_mx.boxArray().numPts()));
+        }
         if (dx > Real(5000.)) {
             m_Vsg[lev] = Real(0.32) * std::pow(dx/Real(5000.)-1, Real(0.33));
         }
@@ -505,6 +537,121 @@ MOSTAverage::get_ng_fill (const int& lev) const
 }
 
 /**
+ * Function to return the lateral bounds on the interpolation stencil in one box.
+ *
+ * @param[in] lev Current level
+ * @param[in] mfi Iterator over the cell-centered fields
+ */
+MOSTAverage::InterpStencilBounds
+MOSTAverage::interp_stencil_bounds (const int& lev, const MFIter& mfi) const
+{
+    InterpStencilBounds bounds;
+
+    // Columns each average reads: its pbx in compute_region_averages plus the radius
+    const IntVect ng_read = get_ng_fill(lev) + IntVect(m_radius,m_radius,0);
+    const Box& vbx = m_fields[lev][3]->boxArray()[mfi.index()];
+
+    for (int imf(0); imf < 5; ++imf) {
+        if (!m_fields[lev][imf]) { continue; }
+        // The averages read the rotated fields where they exist (not for W)
+        const MultiFab* mf = (m_rotate && imf != 2 && m_rot_fields[lev][imf])
+                           ? m_rot_fields[lev][imf].get() : m_fields[lev][imf];
+        const IndexType ixt = m_fields[lev][imf]->ixType();
+        bounds.reach[bounds.nfields] = amrex::grow(amrex::convert(vbx, ixt), ng_read);
+        bounds.held [bounds.nfields] = mf->fabbox(mfi.index());
+        ++bounds.nfields;
+    }
+    return bounds;
+}
+
+/**
+ * Function to return the highest k at which the averages on the z-low face read the
+ * horizontal velocities.
+ *
+ * It follows the reads of compute_plane_averages and compute_region_averages: the
+ * columns of every box at the surface, over the faces of the U & V averages and the
+ * ghost cells the averages fill (get_ng_fill). Without interpolation a column reads
+ * its reference index plus the radius; with it, the upper of the two cells around
+ * each sample point of its region, the highest of which is m_radius cells along the
+ * normal. Without terrain the reference index is the same in every column.
+ *
+ * @param[in] lev Current level
+ */
+int
+MOSTAverage::max_k_read (const int& lev) const
+{
+    AMREX_ALWAYS_ASSERT_WITH_MESSAGE(m_face.coordDir() == 2 && m_face.isLow(),
+        "MOSTAverage::max_k_read is only defined on the z-low face.");
+    AMREX_ALWAYS_ASSERT_WITH_MESSAGE(m_policy != 2, "MOSTAverage::max_k_read does not cover EB averages.");
+
+    const int klo = m_geom[lev].Domain().smallEnd(2);
+    const bool fitted_terrain =
+        (m_terrain_type == TerrainType::StaticFittedMesh) ||
+        (m_terrain_type == TerrainType::MovingFittedMesh);
+    const bool use_spatial_indices = m_norm_vec || fitted_terrain;
+    const int d_radius = m_radius;
+
+    if (!m_interp && !use_spatial_indices) {
+        return m_k_indx[lev]->max(0) + d_radius;
+    }
+
+    const IntVect ng_fill = get_ng_fill(lev);
+    const auto plo   = m_geom[lev].ProbLoArray();
+    const auto dx    = m_geom[lev].CellSizeArray();
+    const auto dxInv = m_geom[lev].InvCellSizeArray();
+
+    ReduceOps<ReduceOpMax> reduce_op;
+    ReduceData<int> reduce_data(reduce_op);
+    using ReduceTuple = typename decltype(reduce_data)::Type;
+
+    for (MFIter mfi(*m_fields[lev][3]); mfi.isValid(); ++mfi) {
+        const Box& vbx = mfi.validbox();
+        if (vbx.smallEnd(2) != klo) { continue; }
+
+        Box bx = grow(convert(vbx, IntVect(1,1,0)), ng_fill);
+        bx.makeSlab(2, klo);
+
+        if (m_interp) {
+            const auto z_phys_arr = m_z_phys_nd[lev]->const_array(mfi);
+            const auto x_pos_arr  = m_x_pos[lev]->const_array(mfi);
+            const auto y_pos_arr  = m_y_pos[lev]->const_array(mfi);
+            const auto z_pos_arr  = m_z_pos[lev]->const_array(mfi);
+            reduce_op.eval(bx, reduce_data, [=] AMREX_GPU_DEVICE (int i, int j, int k) -> ReduceTuple
+            {
+                const Real met_h_zeta = Compute_h_zeta_AtCellCenter(i,j,k,dxInv,z_phys_arr);
+                int kmax = klo;
+                for (int lj(-d_radius); lj <= d_radius; ++lj) {
+                    for (int li(-d_radius); li <= d_radius; ++li) {
+                        const Real zp = z_pos_arr(i+li,j+lj,k) + met_h_zeta*d_radius*dx[2];
+                        Real ireal, jreal, zval;
+                        if (find_interp_height_T(x_pos_arr(i+li,j+lj,k), y_pos_arr(i+li,j+lj,k), zp,
+                                                 z_phys_arr, plo, dxInv, ireal, jreal, zval)) {
+                            kmax = amrex::max(kmax, static_cast<int>(std::floor(zval)));
+                        }
+                    }
+                }
+                return {kmax};
+            });
+        } else {
+            // The averages clamp the column to the reference-index box
+            const auto k_arr = m_k_indx[lev]->const_array(mfi);
+            const Box k_box  = m_k_indx[lev]->fabbox(mfi.index());
+            reduce_op.eval(bx, reduce_data, [=] AMREX_GPU_DEVICE (int i, int j, int k) -> ReduceTuple
+            {
+                const int ki = amrex::max(k_box.smallEnd(0), amrex::min(k_box.bigEnd(0), i));
+                const int kj = amrex::max(k_box.smallEnd(1), amrex::min(k_box.bigEnd(1), j));
+                const int kk = amrex::max(k_box.smallEnd(2), amrex::min(k_box.bigEnd(2), k));
+                return {k_arr(ki,kj,kk) + d_radius};
+            });
+        }
+    }
+
+    int kmax = amrex::max(klo, amrex::get<0>(reduce_data.value(reduce_op)));
+    ParallelDescriptor::ReduceIntMax(kmax);
+    return kmax;
+}
+
+/**
  * Function to set the rotated velocities.
  *
  * @param[in] lev Current level
@@ -541,9 +688,22 @@ MOSTAverage::set_rotated_fields (const int& lev)
 
         const Array4<const Real>& z_phys_arr = z_phys_nd->const_array(mfi);
 
+        // Map factors m_x at the x faces and m_y at the y faces (m = 1 if none)
+        const bool has_mf = !m_mapfac[lev].empty();
+        Array4<const Real> mf_ux, mf_vy;
+        if (has_mf) {
+            mf_ux = m_mapfac[lev][MapFacType::u_x]->const_array(mfi);
+            mf_vy = m_mapfac[lev][MapFacType::v_y]->const_array(mfi);
+        }
+
         const Array4<const Real>& u_arr = fields[0]->const_array(mfi);
         const Array4<const Real>& v_arr = fields[1]->const_array(mfi);
         const Array4<const Real>& w_arr = fields[2]->const_array(mfi);
+
+        // Velocities cut above the planes the averages read (set_velocity_field_ptrs)
+        //    are rotated only where they are held
+        ubx.setBig(2, amrex::min(ubx.bigEnd(2), amrex::ubound(u_arr).z));
+        vbx.setBig(2, amrex::min(vbx.bigEnd(2), amrex::ubound(v_arr).z));
 
         const Array4<Real>& u_rot_arr = rot_fields[0]->array(mfi);
         const Array4<Real>& v_rot_arr = rot_fields[1]->array(mfi);
@@ -551,19 +711,29 @@ MOSTAverage::set_rotated_fields (const int& lev)
         // U rotated magnitude
         ParallelFor(ubx, [=] AMREX_GPU_DEVICE (int i, int j, int k) noexcept
         {
-            // Elements of first tangent vector
-            Real met_h_xi    = Compute_h_xi_AtIface(i,j,k,dxInv,z_phys_arr);
-            u_rot_arr(i,j,k) = (u_arr(i,j,k) + met_h_xi*w_arr(i,j,k))
-                             / std::sqrt(met_h_xi*met_h_xi + one);
+            // Elements of first tangent vector, with the physical slope m_x h_xi
+            Real mfx = one;
+            if (has_mf) {
+                mfx = mf_ux(amrex::Clamp(i, mf_ux.begin[0], mf_ux.end[0]-1),
+                            amrex::Clamp(j, mf_ux.begin[1], mf_ux.end[1]-1), 0);
+            }
+            Real slope_x     = mfx * Compute_h_xi_AtIface(i,j,k,dxInv,z_phys_arr);
+            u_rot_arr(i,j,k) = (u_arr(i,j,k) + slope_x*w_arr(i,j,k))
+                             / std::sqrt(slope_x*slope_x + one);
         });
 
         // V rotated magnitude
         ParallelFor(vbx, [=] AMREX_GPU_DEVICE (int i, int j, int k) noexcept
         {
-            // Elements of second tangent vector
-            Real met_h_eta   = Compute_h_eta_AtJface(i,j,k,dxInv,z_phys_arr);
-            v_rot_arr(i,j,k) = (v_arr(i,j,k) + met_h_eta*w_arr(i,j,k))
-                             / std::sqrt(met_h_eta*met_h_eta + one);
+            // Elements of second tangent vector, with the physical slope m_y h_eta
+            Real mfy = one;
+            if (has_mf) {
+                mfy = mf_vy(amrex::Clamp(i, mf_vy.begin[0], mf_vy.end[0]-1),
+                            amrex::Clamp(j, mf_vy.begin[1], mf_vy.end[1]-1), 0);
+            }
+            Real slope_y     = mfy * Compute_h_eta_AtJface(i,j,k,dxInv,z_phys_arr);
+            v_rot_arr(i,j,k) = (v_arr(i,j,k) + slope_y*w_arr(i,j,k))
+                             / std::sqrt(slope_y*slope_y + one);
         });
     }
 
@@ -676,7 +846,11 @@ MOSTAverage::set_eb_normalization (const int& lev)
     //       normalizes every EB surface-layer average -- depend on thread scheduling in the
     //       last bits.  See the same note in PlaneAverage::compute_averages.
     //
-    for (MFIter mfi(cc_flags, TileNoZ()); mfi.isValid(); ++mfi) {
+    //       It is not tiled either.  Tiles that split a box in x would add each of its rows
+    //       in pieces, so the sums would change in their last bits with the tile size;
+    //       whole boxes keep the order of an untiled run.
+    //
+    for (MFIter mfi(cc_flags); mfi.isValid(); ++mfi) {
         const auto& flag = cc_flags[mfi];
 
         // Skip boxes that are not singlevalued (MultiCutFab only has data for singlevalued boxes)
@@ -692,6 +866,7 @@ MOSTAverage::set_eb_normalization (const int& lev)
         ParallelFor(Gpu::KernelInfo().setReduction(true), bx, [=]
         AMREX_GPU_DEVICE(int i, int j, int k, Gpu::Handler const& handler) noexcept
         {
+            Real area = zero;
             if (flag_arr(i,j,k).isSingleValued()) {
                 // Compute area from face-centered area fractions
                 Real axm = afrac_x(i  ,j  ,k  );
@@ -705,10 +880,11 @@ MOSTAverage::set_eb_normalization (const int& lev)
                 Real ady = (aym - ayp) * dx * dz;
                 Real adz = (azm - azp) * dx * dy;
 
-                Real area = std::sqrt(adx*adx + ady*ady + adz*adz);
-
-                Gpu::deviceReduceSum(&area_device[0], area, handler);
+                area = std::sqrt(adx*adx + ady*ady + adz*adz);
             }
+            // Every active thread must enter the block reduction, including
+            // regular and covered cells, which contribute zero surface area.
+            Gpu::deviceReduceSum(&area_device[0], area, handler);
         });
     }
 
@@ -739,7 +915,6 @@ MOSTAverage::set_k_indices_N (const int& lev)
     Real zref_tmp = zref_sentinel;
     pp.queryAdd("most.zref",zref_tmp);
     bool read_z = (zref_tmp > Real(0));
-    if (!read_z) { zref_tmp = zref_default; }
     auto read_k = pp.queryarr("most.k_arr_in",m_k_in);
 
     const int dir = m_face.coordDir();
@@ -985,7 +1160,6 @@ MOSTAverage::set_z_positions_EB (const int& lev)
     ParmParse pp(m_pp_prefix);
     pp.queryAdd("most.zref",zref_tmp);
     bool read_z = (zref_tmp > Real(0));
-    if (!read_z) { zref_tmp = zref_default; }
 
     if (read_z) {
         m_zref[lev]->setVal( zref_tmp );
@@ -1020,24 +1194,27 @@ MOSTAverage::set_k_indices_T (const int& lev)
     Real zref_tmp = zref_sentinel;
     pp.queryAdd("most.zref",zref_tmp);
     const bool user_zref = (zref_tmp > Real(0));
-    bool read_z = user_zref;
     auto read_k = pp.queryarr("most.k_arr_in",m_k_in);
+    AMREX_ALWAYS_ASSERT_WITH_MESSAGE(!(user_zref && read_k),
+                                     "Specify erf.most.zref or erf.most.k_arr_in for MOST, not both");
 
-    // Allow default zref
-    if (!read_z) {
-        zref_tmp = zref_default;
-        Print() << "most.zref not specified, query distance default is " << zref_tmp << std::endl;
-        read_z = true;
+    // Without most.zref the reference is the center of the first cell above the
+    // wall, as on every other mesh.  On a terrain-fitted mesh its height above
+    // the wall varies by column, so it is filled column by column below
+    // (erf-model/ERF#4935).
+    const bool read_z = user_zref || !read_k;
+    if (!user_zref && !read_k) {
+        Print() << "erf.most.zref not set: the MOST reference is the center of the first cell above the surface"
+                << std::endl;
+        AMREX_ALWAYS_ASSERT_WITH_MESSAGE(m_radius == 0,
+            "erf.most.radius > 0 needs erf.most.zref placing the reference at least radius cells "
+            "above the surface; without it the reference is the first cell");
     }
-
-    // No default behavior with terrain (we can't tell the difference between
-    // vertical grid stretching and true terrain)
-    AMREX_ALWAYS_ASSERT_WITH_MESSAGE(read_z != read_k,
-                                     "Need to specify zref or k_arr_in for MOST");
 
     // Capture for device
     Real d_zref   = zref_tmp;
     Real d_radius = static_cast<Real>(m_radius);
+    const bool d_user_zref = user_zref;
     const bool is_lo_face = m_face.isLow();
     const int ng = m_k_indx[lev]->nGrow() - 1;
 
@@ -1107,19 +1284,19 @@ MOSTAverage::set_k_indices_T (const int& lev)
                 const int cell_step = is_lo_face ? 1 : -1;
                 k_arr(i,j,k) = first_cell;
 
+                // Default: the center of this column's first cell, half its
+                // thickness above the wall
+                if (!d_user_zref) {
+                    zref_arr(i,j,k) = myhalf * (z_at(i, j, first_cell + 1) - z_at(i, j, first_cell));
+                    return;
+                }
+
                 bool found = false;
                 for (int cell = first_cell; ; cell += cell_step) {
                     const Real z_lo = z_at(i, j, cell);
                     const Real z_hi = z_at(i, j, cell + 1);
-                    // Preserve the legacy wall-adjacent choice for an explicitly
-                    // requested zref.  The half-open interval is needed for the
-                    // default query on stretched meshes, where the default can
-                    // land exactly on a cell face.
-                    const bool in_cell = user_zref
-                        ? (z_target >= z_lo && z_target <= z_hi)
-                        : (is_lo_face
-                            ? (z_target >= z_lo && z_target < z_hi)
-                            : (z_target > z_lo && z_target <= z_hi));
+                    // A requested zref on a cell face keeps the wall-adjacent cell
+                    const bool in_cell = (z_target >= z_lo && z_target <= z_hi);
                     if (in_cell) {
                         const int wall_offset = is_lo_face ? cell - zlo : zhi - cell;
                         AMREX_ALWAYS_ASSERT_WITH_MESSAGE(wall_offset >= d_radius,
@@ -1144,7 +1321,7 @@ MOSTAverage::set_k_indices_T (const int& lev)
 
         const Periodicity period = tangential_periodicity(m_geom[lev], 2);
         m_k_indx[lev]->FillBoundary(m_k_indx[lev]->nGrowVect(), period);
-        m_zref[lev]->FillBoundary(m_zref[lev]->nGrowVect(), period);
+        fill_zref_planar(lev);
 
     // Specified k_indx & compute z_ref
     } else if (read_k) {
@@ -1173,10 +1350,14 @@ MOSTAverage::set_norm_indices_T (const int& lev)
     // first parse of the key and this routine runs once per level.
     Real zref_tmp = zref_sentinel;
     pp.queryAdd("most.zref",zref_tmp);
-    bool read_zref = (zref_tmp > Real(0));
-    if (!read_zref) {
-        zref_tmp = zref_default;
-        Print() << "most.zref not specified, query distance default is " << zref_tmp << std::endl;
+    const bool user_zref = (zref_tmp > Real(0));
+    if (!user_zref) {
+        // The center of each column's first cell (erf-model/ERF#4935)
+        Print() << "erf.most.zref not set: the MOST reference is the center of the first cell above the surface"
+                << std::endl;
+        AMREX_ALWAYS_ASSERT_WITH_MESSAGE(m_radius == 0,
+            "erf.most.radius > 0 needs erf.most.zref placing the reference at least radius cells "
+            "above the surface; without it the reference is the first cell");
     }
 
     AMREX_ALWAYS_ASSERT(m_face.coordDir() == 2);
@@ -1185,6 +1366,7 @@ MOSTAverage::set_norm_indices_T (const int& lev)
     // Capture for device
     Real d_zref   = zref_tmp;
     Real d_radius = static_cast<Real>(m_radius);
+    const bool d_user_zref = user_zref;
 
     const auto dxInv  = m_geom[lev].InvCellSizeArray();
 
@@ -1210,6 +1392,14 @@ MOSTAverage::set_norm_indices_T (const int& lev)
         auto k_arr = m_k_indx[lev]->array(mfi);
         auto zref_arr = m_zref[lev]->array(mfi);
 
+        // Map factors at the cell centers (m = 1 if none)
+        const bool has_mf = !m_mapfac[lev].empty();
+        Array4<const Real> mf_mx, mf_my;
+        if (has_mf) {
+            mf_mx = m_mapfac[lev][MapFacType::m_x]->const_array(mfi);
+            mf_my = m_mapfac[lev][MapFacType::m_y]->const_array(mfi);
+        }
+
         // The displaced column (i_new, j_new) is read here from z_phys at i_new..i_new+1 and
         //    j_new..j_new+1, and later from the averaged fields at (i_new, j_new); keep it
         //    inside both FABs, so a displacement past the ghost cells uses the nearest column
@@ -1221,32 +1411,51 @@ MOSTAverage::set_norm_indices_T (const int& lev)
 
         ParallelFor(npbx, [=] AMREX_GPU_DEVICE (int i, int j, int k) noexcept
         {
-            // Elements of normal vector
-            Real met_h_xi  = Compute_h_xi_AtCellCenter (i,j,k,dxInv,z_phys_arr);
-            Real met_h_eta = Compute_h_eta_AtCellCenter(i,j,k,dxInv,z_phys_arr);
-            Real mag = std::sqrt(met_h_xi*met_h_xi + met_h_eta*met_h_eta + one);
+            // Search for k (grid is stretched in z)
+            Real z_bot_face  = fourth * ( z_phys_arr(i  ,j  ,k) + z_phys_arr(i+1,j  ,k)
+                                          + z_phys_arr(i  ,j+1,k) + z_phys_arr(i+1,j+1,k) );
+            Real z_top_face  = fourth * ( z_phys_arr(i  ,j  ,k+1) + z_phys_arr(i+1,j  ,k+1)
+                                          + z_phys_arr(i  ,j+1,k+1) + z_phys_arr(i+1,j+1,k+1) );
 
-            // Unit-normal vector scaled by z_ref
-            Real delta_x = -met_h_xi/mag  * d_zref;
-            Real delta_y = -met_h_eta/mag * d_zref;
+            // Default: the center of this column's first cell, no displacement
+            if (!d_user_zref) {
+                i_arr(i,j,0)    = i;
+                j_arr(i,j,0)    = j;
+                k_arr(i,j,0)    = klo;
+                zref_arr(i,j,0) = myhalf * (z_top_face - z_bot_face);
+                return;
+            }
+
+            // Elements of normal vector, with the physical slopes m_x h_xi and m_y h_eta
+            Real mfx = one, mfy = one;
+            if (has_mf) {
+                const int im = amrex::Clamp(i, mf_mx.begin[0], mf_mx.end[0]-1);
+                const int jm = amrex::Clamp(j, mf_mx.begin[1], mf_mx.end[1]-1);
+                mfx = mf_mx(im,jm,0);
+                mfy = mf_my(im,jm,0);
+            }
+            Real slope_x = mfx * Compute_h_xi_AtCellCenter (i,j,k,dxInv,z_phys_arr);
+            Real slope_y = mfy * Compute_h_eta_AtCellCenter(i,j,k,dxInv,z_phys_arr);
+            Real mag = std::sqrt(slope_x*slope_x + slope_y*slope_y + one);
+
+            // Unit-normal vector scaled by z_ref (physical displacements)
+            Real delta_x = -slope_x/mag  * d_zref;
+            Real delta_y = -slope_y/mag * d_zref;
             Real delta_z = one/mag * d_zref;
 
-            // Compute i & j as displacements (no grid stretching)
-            int delta_i  = static_cast<int>(std::round(delta_x*dxInv[0]));
-            int delta_j  = static_cast<int>(std::round(delta_y*dxInv[1]));
+            // Compute i & j as displacements (no grid stretching); the physical
+            // cell size is dx/m_x by dy/m_y
+            int delta_i  = static_cast<int>(std::round(delta_x*mfx*dxInv[0]));
+            int delta_j  = static_cast<int>(std::round(delta_y*mfy*dxInv[1]));
             int i_new    = amrex::Clamp(i + delta_i, inew_lo, inew_hi);
             int j_new    = amrex::Clamp(j + delta_j, jnew_lo, jnew_hi);
             i_arr(i,j,0) = i_new;
             j_arr(i,j,0) = j_new;
 
-            // Search for k (grid is stretched in z)
-            Real z_bot_face  = fourth * ( z_phys_arr(i  ,j  ,k) + z_phys_arr(i+1,j  ,k)
-                                          + z_phys_arr(i  ,j+1,k) + z_phys_arr(i+1,j+1,k) );
             Real z_target    = z_bot_face + delta_z;
             k_arr(i,j,0)     = klo;
-            zref_arr(i,j,0)  = myhalf * z_bot_face +
-                               Real(0.125) * ( z_phys_arr(i  ,j  ,k+1) + z_phys_arr(i+1,j  ,k+1)
-                                             + z_phys_arr(i  ,j+1,k+1) + z_phys_arr(i+1,j+1,k+1) );
+            // Fallback if no cell holds the target: the first cell's center height
+            zref_arr(i,j,0)  = myhalf * (z_top_face - z_bot_face);
             for (int lk(klo); lk<=kmax; ++lk) {
                 Real z_lo = fourth * ( z_phys_arr(i_new,j_new  ,lk  ) + z_phys_arr(i_new+1,j_new  ,lk  )
                                      + z_phys_arr(i_new,j_new+1,lk  ) + z_phys_arr(i_new+1,j_new+1,lk  ) );
@@ -1263,6 +1472,7 @@ MOSTAverage::set_norm_indices_T (const int& lev)
             }
         });
     }
+    fill_zref_planar(lev);
 }
 
 
@@ -1288,21 +1498,23 @@ MOSTAverage::set_z_positions_T (const int& lev)
     // first parse of the key and this routine runs once per level.
     Real zref_tmp = zref_sentinel;
     pp.queryAdd("most.zref",zref_tmp);
-    bool read_zref = (zref_tmp > Real(0));
-    if (!read_zref) {
-        zref_tmp = zref_default;
-        Print() << "most.zref not specified, query distance default is " << zref_tmp << std::endl;
+    const bool user_zref = (zref_tmp > Real(0));
+    if (!user_zref) {
+        // The center of each column's first cell (erf-model/ERF#4935)
+        Print() << "erf.most.zref not set: the MOST reference is the center of the first cell above the surface"
+                << std::endl;
+        AMREX_ALWAYS_ASSERT_WITH_MESSAGE(m_radius == 0,
+            "erf.most.radius > 0 needs erf.most.zref placing the reference at least radius cells "
+            "above the surface; without it the reference is the first cell");
     }
-    m_zref[lev]->setVal(zref_tmp);
     int klo = m_geom[lev].Domain().smallEnd(2);
 
     // Capture for device
     Real d_zref = zref_tmp;
+    const bool d_user_zref = user_zref;
     const auto plo = m_geom[lev].ProbLoArray();
 
-    RealVect base;
     const auto dx = m_geom[lev].CellSizeArray();
-    IntVect ng = m_x_pos[lev]->nGrowVect(); ng[2]=0;
     const int position_ng = (m_radius > 1) ? m_radius : 1;
 
     // The positions are read over the averaging stencil at every cell where an
@@ -1312,36 +1524,34 @@ MOSTAverage::set_z_positions_T (const int& lev)
                                IntVect(position_ng,position_ng,0));
 
     for (MFIter mfi(*fields[imf_cc], TileNoZ()); mfi.isValid(); ++mfi) {
-        Box npbx  = mfi.tilebox(IntVect(1,1,0),ng_pos);
-        const Box vbx = mfi.validbox();
-        Box gtbx  = mfi.growntilebox(ng);
+        Box npbx = mfi.tilebox(IntVect(1,1,0),ng_pos);
+        Box vbx  = mfi.validbox();
 
         if (vbx.smallEnd(2) != klo) { continue; }
 
         npbx.makeSlab(2,klo);
 
-        RealBox grb{gtbx,dx.data(),base.dataPtr()};
-
         const auto z_phys_arr = m_z_phys_nd[lev]->const_array(mfi);
         auto x_pos_arr = m_x_pos[lev]->array(mfi);
         auto y_pos_arr = m_y_pos[lev]->array(mfi);
         auto z_pos_arr = m_z_pos[lev]->array(mfi);
+        auto zref_arr  = m_zref[lev]->array(mfi);
         ParallelFor(npbx, [=] AMREX_GPU_DEVICE (int i, int j, int k) noexcept
         {
-            // Final position at end of vector
+            // The column's center, whose interpolation stencil get_ng_fill keeps in the data
             x_pos_arr(i,j,k) = plo[0] + ((Real) i + myhalf) * dx[0];
             y_pos_arr(i,j,k) = plo[1] + ((Real) j + myhalf) * dx[1];
-            Real z_bot_face  = fourth * ( z_phys_arr(i  ,j  ,k) + z_phys_arr(i+1,j  ,k)
-                                        + z_phys_arr(i  ,j+1,k) + z_phys_arr(i+1,j+1,k) );
-            z_pos_arr(i,j,k) = z_bot_face + d_zref;
-
-            // Destination position must be contained on the current process!
-            Real pos[] = {x_pos_arr(i,j,k)-plo[0],y_pos_arr(i,j,k)-plo[1],myhalf*dx[2]};
-            amrex::ignore_unused(pos);
-            AMREX_ALWAYS_ASSERT_WITH_MESSAGE(grb.contains(&pos[0]),
-                                             "Query point outside of proc domain!");
+            Real z_bot_face  = fourth * ( z_phys_arr(i  ,j  ,k  ) + z_phys_arr(i+1,j  ,k  )
+                                        + z_phys_arr(i  ,j+1,k  ) + z_phys_arr(i+1,j+1,k  ) );
+            Real z_top_face  = fourth * ( z_phys_arr(i  ,j  ,k+1) + z_phys_arr(i+1,j  ,k+1)
+                                        + z_phys_arr(i  ,j+1,k+1) + z_phys_arr(i+1,j+1,k+1) );
+            // Query distance: the requested height, or half of this column's first cell
+            const Real zq = d_user_zref ? d_zref : myhalf * (z_top_face - z_bot_face);
+            zref_arr(i,j,k)  = zq;
+            z_pos_arr(i,j,k) = z_bot_face + zq;
         });
     }
+    fill_zref_planar(lev);
 }
 
 
@@ -1367,22 +1577,24 @@ MOSTAverage::set_norm_positions_T (const int& lev)
     // first parse of the key and this routine runs once per level.
     Real zref_tmp = zref_sentinel;
     pp.queryAdd("most.zref",zref_tmp);
-    bool read_zref = (zref_tmp > Real(0));
-    if (!read_zref) {
-        zref_tmp = zref_default;
-        Print() << "most.zref not specified, query distance default is " << zref_tmp << std::endl;
+    const bool user_zref = (zref_tmp > Real(0));
+    if (!user_zref) {
+        // The center of each column's first cell (erf-model/ERF#4935)
+        Print() << "erf.most.zref not set: the MOST reference is the center of the first cell above the surface"
+                << std::endl;
+        AMREX_ALWAYS_ASSERT_WITH_MESSAGE(m_radius == 0,
+            "erf.most.radius > 0 needs erf.most.zref placing the reference at least radius cells "
+            "above the surface; without it the reference is the first cell");
     }
-    m_zref[lev]->setVal(zref_tmp);
     int klo = m_geom[lev].Domain().smallEnd(2);
 
     // Capture for device
     Real d_zref = zref_tmp;
+    const bool d_user_zref = user_zref;
     const auto plo = m_geom[lev].ProbLoArray();
 
-    RealVect base;
     const auto dx = m_geom[lev].CellSizeArray();
     const auto dxInv  = m_geom[lev].InvCellSizeArray();
-    IntVect ng = m_x_pos[lev]->nGrowVect(); ng[2]=0;
     const int position_ng = (m_radius > 1) ? m_radius : 1;
 
     // The positions are read over the averaging stencil at every cell where an
@@ -1392,41 +1604,74 @@ MOSTAverage::set_norm_positions_T (const int& lev)
                                IntVect(position_ng,position_ng,0));
 
     for (MFIter mfi(*fields[imf_cc], TileNoZ()); mfi.isValid(); ++mfi) {
-        Box npbx  = mfi.tilebox(IntVect(1,1,0),ng_pos);
-        Box gtbx  = mfi.growntilebox(ng);
-        RealBox grb{gtbx,dx.data(),base.dataPtr()};
+        Box npbx = mfi.tilebox(IntVect(1,1,0),ng_pos);
+        Box vbx  = mfi.validbox();
 
-        if (mfi.validbox().smallEnd(2) != klo) { continue; }
+        if (vbx.smallEnd(2) != klo) { continue; }
 
         npbx.makeSlab(2,klo);
+
+        // The cells each average can interpolate from
+        const auto bounds = interp_stencil_bounds(lev, mfi);
 
         const auto z_phys_arr = m_z_phys_nd[lev]->const_array(mfi);
         auto x_pos_arr   = m_x_pos[lev]->array(mfi);
         auto y_pos_arr   = m_y_pos[lev]->array(mfi);
         auto z_pos_arr   = m_z_pos[lev]->array(mfi);
         auto zref_arr    = m_zref[lev]->array(mfi);
+
+        // Map factors at the cell centers (m = 1 if none)
+        const bool has_mf = !m_mapfac[lev].empty();
+        Array4<const Real> mf_mx, mf_my;
+        if (has_mf) {
+            mf_mx = m_mapfac[lev][MapFacType::m_x]->const_array(mfi);
+            mf_my = m_mapfac[lev][MapFacType::m_y]->const_array(mfi);
+        }
+
         ParallelFor(npbx, [=] AMREX_GPU_DEVICE (int i, int j, int k) noexcept
         {
-            // Elements of normal vector
-            Real met_h_xi  = Compute_h_xi_AtCellCenter (i,j,k,dxInv,z_phys_arr);
-            Real met_h_eta = Compute_h_eta_AtCellCenter(i,j,k,dxInv,z_phys_arr);
-            Real imag = one / std::sqrt(met_h_xi*met_h_xi + met_h_eta*met_h_eta + one);
-
-            // Unit-normal vector scaled by z_ref
-            Real delta_x = -met_h_xi  * imag * d_zref;
-            Real delta_y = -met_h_eta * imag * d_zref;
-            Real delta_z =              imag * d_zref;
-
             // Position of the current node (indx:0,0,1)
             Real x0 = plo[0] + ((Real) i + myhalf) * dx[0];
             Real y0 = plo[1] + ((Real) j + myhalf) * dx[1];
-
-            // Final position at end of vector
-            x_pos_arr(i,j,0) = x0 + delta_x;
-            y_pos_arr(i,j,0) = y0 + delta_y;
             Real z_bot_face  = fourth * ( z_phys_arr(i  ,j  ,k) + z_phys_arr(i+1,j  ,k)
                                         + z_phys_arr(i  ,j+1,k) + z_phys_arr(i+1,j+1,k) );
+
+            // Default: the center of this column's first cell, no displacement
+            if (!d_user_zref) {
+                Real z_top_face = fourth * ( z_phys_arr(i  ,j  ,k+1) + z_phys_arr(i+1,j  ,k+1)
+                                           + z_phys_arr(i  ,j+1,k+1) + z_phys_arr(i+1,j+1,k+1) );
+                x_pos_arr(i,j,0) = x0;
+                y_pos_arr(i,j,0) = y0;
+                z_pos_arr(i,j,0) = myhalf * (z_bot_face + z_top_face);
+                zref_arr(i,j,0)  = myhalf * (z_top_face - z_bot_face);
+                return;
+            }
+
+            // Elements of normal vector, with the physical slopes m_x h_xi and m_y h_eta
+            Real mfx = one, mfy = one;
+            if (has_mf) {
+                const int im = amrex::Clamp(i, mf_mx.begin[0], mf_mx.end[0]-1);
+                const int jm = amrex::Clamp(j, mf_mx.begin[1], mf_mx.end[1]-1);
+                mfx = mf_mx(im,jm,0);
+                mfy = mf_my(im,jm,0);
+            }
+            Real slope_x = mfx * Compute_h_xi_AtCellCenter (i,j,k,dxInv,z_phys_arr);
+            Real slope_y = mfy * Compute_h_eta_AtCellCenter(i,j,k,dxInv,z_phys_arr);
+            Real imag = one / std::sqrt(slope_x*slope_x + slope_y*slope_y + one);
+
+            // Unit-normal vector scaled by z_ref (physical displacements)
+            Real delta_x = -slope_x * imag * d_zref;
+            Real delta_y = -slope_y * imag * d_zref;
+            Real delta_z =            imag * d_zref;
+
+            // Final position at end of vector; x and y are computational
+            // coordinates, so the physical displacements are scaled by m_x and m_y
+            x_pos_arr(i,j,0) = x0 + mfx * delta_x;
+            y_pos_arr(i,j,0) = y0 + mfy * delta_y;
             z_pos_arr(i,j,0) = z_bot_face + delta_z;
+
+            // Keep the interpolation stencil in the data of this box
+            bounds.clamp_to_held(i, j, x_pos_arr(i,j,0), y_pos_arr(i,j,0), plo, dxInv);
 
             // NOTE: Normal vector end point can be below the surface for concave regions.
             //       Here we protect against that by augmenting the normal if needed.
@@ -1439,14 +1684,9 @@ MOSTAverage::set_norm_positions_T (const int& lev)
             }
 
             zref_arr(i,j,0) = delta_z;
-
-            // Destination position must be contained on the current process!
-            Real pos[] = {x_pos_arr(i,j,0)-plo[0],y_pos_arr(i,j,0)-plo[1],myhalf*dx[2]};
-            amrex::ignore_unused(pos);
-            AMREX_ALWAYS_ASSERT_WITH_MESSAGE(grb.contains(&pos[0]),
-                                              "Query point outside of proc domain!");
         });
     }
+    fill_zref_planar(lev);
 }
 
 
@@ -1581,9 +1821,13 @@ MOSTAverage::compute_plane_averages (const int& lev)
         //       -- and through them the surface fluxes -- depend on thread scheduling in the
         //       last bits.  See the same note in PlaneAverage::compute_averages.
         //
-        for (MFIter mfi(*fields[imf], TileNoZ()); mfi.isValid(); ++mfi) {
-            Box vbx = mfi.validbox(); // This is the grid (not tile)
-            Box pbx = mfi.tilebox();  // This is the tile (not grid)
+        //       It is not tiled either.  Tiles that split a box in x would add each of its rows
+        //       in pieces, so the sums would change in their last bits with the tile size;
+        //       whole boxes keep the order of an untiled run.
+        //
+        for (MFIter mfi(*fields[imf]); mfi.isValid(); ++mfi) {
+            Box vbx = mfi.validbox(); // This is the grid
+            Box pbx = mfi.tilebox();  // The same box: the loop is not tiled
 
             if (use_spatial_indices) {
                 if (m_face.isLow()) {
@@ -1709,7 +1953,11 @@ MOSTAverage::compute_plane_averages (const int& lev)
         //       -- and through them the surface fluxes -- depend on thread scheduling in the
         //       last bits.  See the same note in PlaneAverage::compute_averages.
         //
-        for (MFIter mfi(*fields[4], TileNoZ()); mfi.isValid(); ++mfi)
+        //       It is not tiled either.  Tiles that split a box in x would add each of its rows
+        //       in pieces, so the sums would change in their last bits with the tile size;
+        //       whole boxes keep the order of an untiled run.
+        //
+        for (MFIter mfi(*fields[4]); mfi.isValid(); ++mfi)
         {
             Box pbx = mfi.tilebox();
             const Box vbx = mfi.validbox();
@@ -1854,7 +2102,11 @@ MOSTAverage::compute_plane_averages (const int& lev)
         //       -- and through them the surface fluxes -- depend on thread scheduling in the
         //       last bits.  See the same note in PlaneAverage::compute_averages.
         //
-        for (MFIter mfi(*fields[imf_cc], TileNoZ()); mfi.isValid(); ++mfi)
+        //       It is not tiled either.  Tiles that split a box in x would add each of its rows
+        //       in pieces, so the sums would change in their last bits with the tile size;
+        //       whole boxes keep the order of an untiled run.
+        //
+        for (MFIter mfi(*fields[imf_cc]); mfi.isValid(); ++mfi)
         {
             Box pbx = mfi.tilebox();
             const Box vbx = mfi.validbox();
@@ -2076,6 +2328,25 @@ MOSTAverage::fill_planar_boundary (const int& lev, MultiFab& mf)
     } else {
         m_planar_bndry[lev].fill(mf, period);
     }
+}
+
+/**
+ * Copy the reference heights of the wall-owning planar boxes onto every planar box.
+ *
+ * @param[in] lev Current level
+ *
+ * The lookups fill only the planar boxes whose 3D box touches the wall.  When the
+ * level is split in the wall-normal direction the planar BoxArray holds duplicates
+ * of those boxes, which would otherwise keep the sentinel: a plain FillBoundary may
+ * copy it into a ghost cell, and min() would report it.  No column may be left at
+ * the sentinel afterwards.
+ */
+void
+MOSTAverage::fill_zref_planar (const int& lev)
+{
+    fill_planar_boundary(lev, *m_zref[lev]);
+    AMREX_ALWAYS_ASSERT_WITH_MESSAGE(m_zref[lev]->min(0) > zero,
+                                     "MOSTAverage: a column has no reference height");
 }
 
 /**
@@ -2772,7 +3043,7 @@ MOSTAverage::compute_eb_averages (const int& lev)
         denom[1]   = one / m_total_bndry_area[lev][1];
         val_old[1] = plane_average[1]*d_fact_old;
 
-        int iavg = m_navg - 1;  // Tangential velocity magnitude
+        int iavg = m_navg - 3;  // Tangential velocity magnitude
         denom[iavg]   = one / m_total_bndry_area[lev][iavg];
         val_old[iavg] = plane_average[iavg]*d_fact_old;
 
@@ -2785,7 +3056,11 @@ MOSTAverage::compute_eb_averages (const int& lev)
         //       -- and through them the surface fluxes -- depend on thread scheduling in the
         //       last bits.  See the same note in PlaneAverage::compute_averages.
         //
-        for (MFIter mfi(*fields[3], TileNoZ()); mfi.isValid(); ++mfi) {
+        //       It is not tiled either.  Tiles that split a box in x would add each of its rows
+        //       in pieces, so the sums would change in their last bits with the tile size;
+        //       whole boxes keep the order of an untiled run.
+        //
+        for (MFIter mfi(*fields[3]); mfi.isValid(); ++mfi) {
             const auto& flag = cc_flags[mfi];
 
             // Skip boxes that are not singlevalued (MultiCutFab only has data for singlevalued boxes)
@@ -2811,6 +3086,9 @@ MOSTAverage::compute_eb_averages (const int& lev)
             ParallelFor(Gpu::KernelInfo().setReduction(true), bx, [=]
             AMREX_GPU_DEVICE(int i, int j, int k, Gpu::Handler const& handler) noexcept
             {
+                Real val_u = zero;
+                Real val_v = zero;
+                Real val_mag = zero;
                 // Area-weighted averaging over cut cells at any k
                 if (flag_arr(i,j,k).isSingleValued()) {
                     // Compute area from face-centered area fractions
@@ -2855,14 +3133,14 @@ MOSTAverage::compute_eb_averages (const int& lev)
                     Real mag = std::sqrt(u_tangent*u_tangent + v_tangent*v_tangent + Vsg*Vsg);
 
                     // Area-weighted sum
-                    Real val_u = u_tangent * area;
-                    Real val_v = v_tangent * area;
-                    Real val_mag = mag * area;
-
-                    Gpu::deviceReduceSum(&plane_avg[0], val_u, handler);
-                    Gpu::deviceReduceSum(&plane_avg[1], val_v, handler);
-                    Gpu::deviceReduceSum(&plane_avg[iavg], val_mag, handler);
+                    val_u = u_tangent * area;
+                    val_v = v_tangent * area;
+                    val_mag = mag * area;
                 }
+                // The reduction is collective across the active GPU block.
+                Gpu::deviceReduceSum(&plane_avg[0], val_u, handler);
+                Gpu::deviceReduceSum(&plane_avg[1], val_v, handler);
+                Gpu::deviceReduceSum(&plane_avg[iavg], val_mag, handler);
             });
         }
     }
@@ -2887,7 +3165,11 @@ MOSTAverage::compute_eb_averages (const int& lev)
         //       -- and through them the surface fluxes -- depend on thread scheduling in the
         //       last bits.  See the same note in PlaneAverage::compute_averages.
         //
-        for (MFIter mfi(*fields[imf], TileNoZ()); mfi.isValid(); ++mfi) {
+        //       It is not tiled either.  Tiles that split a box in x would add each of its rows
+        //       in pieces, so the sums would change in their last bits with the tile size;
+        //       whole boxes keep the order of an untiled run.
+        //
+        for (MFIter mfi(*fields[imf]); mfi.isValid(); ++mfi) {
             const auto& flag = cc_flags[mfi];
 
             // Skip boxes that are not singlevalued (MultiCutFab only has data for singlevalued boxes)
@@ -2903,6 +3185,7 @@ MOSTAverage::compute_eb_averages (const int& lev)
             ParallelFor(Gpu::KernelInfo().setReduction(true), bx, [=]
             AMREX_GPU_DEVICE(int i, int j, int k, Gpu::Handler const& handler) noexcept
             {
+                Real val = zero;
                 // Area-weighted averaging over cut cells at any k
                 if (flag_arr(i,j,k).isSingleValued()) {
                     // Compute area from face-centered area fractions
@@ -2919,9 +3202,9 @@ MOSTAverage::compute_eb_averages (const int& lev)
 
                     Real area = std::sqrt(adx*adx + ady*ady + adz*adz);
 
-                    Real val = mf_arr(i,j,k) * area;
-                    Gpu::deviceReduceSum(&plane_avg[imf], val, handler);
+                    val = mf_arr(i,j,k) * area;
                 }
+                Gpu::deviceReduceSum(&plane_avg[imf], val, handler);
             });
         }
     }
@@ -2944,7 +3227,11 @@ MOSTAverage::compute_eb_averages (const int& lev)
         //       -- and through them the surface fluxes -- depend on thread scheduling in the
         //       last bits.  See the same note in PlaneAverage::compute_averages.
         //
-        for (MFIter mfi(*fields[4], TileNoZ()); mfi.isValid(); ++mfi)
+        //       It is not tiled either.  Tiles that split a box in x would add each of its rows
+        //       in pieces, so the sums would change in their last bits with the tile size;
+        //       whole boxes keep the order of an untiled run.
+        //
+        for (MFIter mfi(*fields[4]); mfi.isValid(); ++mfi)
         {
             const auto& flag = cc_flags[mfi];
 
@@ -2965,6 +3252,7 @@ MOSTAverage::compute_eb_averages (const int& lev)
             ParallelFor(Gpu::KernelInfo().setReduction(true), bx, [=]
             AMREX_GPU_DEVICE(int i, int j, int k, Gpu::Handler const& handler) noexcept
             {
+                Real val = zero;
                 if (flag_arr(i,j,k).isSingleValued()) {
                     // Compute area from face-centered area fractions
                     Real axm = afrac_x(i  ,j  ,k  );
@@ -2987,9 +3275,9 @@ MOSTAverage::compute_eb_averages (const int& lev)
                     } else {
                         vfac = one + epsv*qv_mf_arr(i,j,k);
                     }
-                    const Real val = T_mf_arr(i,j,k) * vfac * area;
-                    Gpu::deviceReduceSum(&plane_avg[iavg], val, handler);
+                    val = T_mf_arr(i,j,k) * vfac * area;
                 }
+                Gpu::deviceReduceSum(&plane_avg[iavg], val, handler);
             });
         }
     }
@@ -2997,7 +3285,8 @@ MOSTAverage::compute_eb_averages (const int& lev)
     {
         int iavg    = m_navg - 4;
         denom[iavg] = one / m_total_bndry_area[lev][iavg];
-        // plane_avg[iavg] = plane_avg[2]
+        // Dry virtual temperature shares temperature's filtered history.
+        val_old[iavg] = val_old[3];
         Gpu::copy(Gpu::deviceToDevice, pavg.begin() + 3, pavg.begin() + 4,
                   pavg.begin() + iavg);
     }

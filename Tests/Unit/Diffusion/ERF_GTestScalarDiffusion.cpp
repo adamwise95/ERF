@@ -300,7 +300,7 @@ struct NativeTerrainScalarCase
     auto qfx1_z_arr = qfx1_z.array();
     auto qfx2_z_arr = qfx2_z.array();
     DiffusionSrcForState_T(
-      bx, domain, qty_comp, 1, false,
+      bx, domain, qty_comp, 1, false, u.const_array(), v.const_array(),
       conserved.const_array(), primitive.const_array(), rhs.array(),
       xflux.array(), yflux.array(), zflux.array(), z_nd.const_array(),
       z_cc.const_array(), ax.const_array(), ay.const_array(), ax.const_array(),
@@ -682,11 +682,9 @@ ERF_GPU_TEST(
     Real(0.0));
 }
 
-// Motivation: Non-water species are packed directly after the water species,
-// not after slot 11. Only the water species are in the implicit moisture solve,
-// so only they may have their explicit vertical flux scaled; the boundary
-// between the two must follow DiffChoice::n_qstate_moist and BC lookups must
-// map state components to BC variables.
+// Motivation: Water identity controls molecular coefficients, not implicit
+// eligibility. Appended host-owned vapor needs the matching vertical split
+// without molecular diffusion; particle-owned condensate must stay excluded.
 ERF_GPU_TEST(ScalarDiffusionPolicy, MoistRangeFollowsMoistStateSize)
 {
   DiffChoice choice;
@@ -709,6 +707,16 @@ ERF_GPU_TEST(ScalarDiffusionPolicy, MoistRangeFollowsMoistStateSize)
   choice.n_qstate_moist = NMOIST_max;
   EXPECT_TRUE(ResolveNativeScalarDiffusionPolicy(RhoQ11_comp, choice).is_moist);
   EXPECT_FALSE(ResolveNativeScalarDiffusionPolicy(RhoQ11_comp + 1, choice).is_moist);
+  choice.n_qstate_nonmoist = 4;
+  choice.qstate_is_diagnostic[NMOIST_max + 1] = true;
+  const auto vapor = ResolveNativeScalarDiffusionPolicy(RhoQ11_comp + 1, choice);
+  EXPECT_FALSE(vapor.is_moist);
+  EXPECT_TRUE(vapor.scale_raw_vertical_flux);
+  EXPECT_DOUBLE_EQ(vapor.coefficients.molecular_coeff, Real(0));
+  EXPECT_FALSE(choice.host_transports(RhoQ11_comp + 2));
+  EXPECT_FALSE(ResolveNativeScalarDiffusionPolicy(RhoQ11_comp + 2, choice)
+                 .scale_raw_vertical_flux);
+  EXPECT_TRUE(choice.implicit_q(RhoQ11_comp + 3));
 
   EXPECT_EQ(ResolveNativeScalarDiffusionPolicy(RhoQ1_comp, choice).bc_comp,
             BCVars::RhoQ1_bc_comp);
@@ -718,7 +726,8 @@ ERF_GPU_TEST(ScalarDiffusionPolicy, MoistRangeFollowsMoistStateSize)
 
 // Motivation: Exercise appended q components through the public N adapter so
 // a fixed Q1-Q11 coefficient lookup, stale primitive extent, or wrong Q eddy
-// component produces a finite, independently checkable failure.
+// component produces a finite, independently checkable failure. Fractional and
+// endpoint stage factors must scale only the explicit vertical contribution.
 ERF_GPU_TEST(
   ScalarDiffusionPolicy,
   ExtendedQStateRunsThroughNativeAdapterWithoutFixedTableLookup)
@@ -798,70 +807,73 @@ ERF_GPU_TEST(
   solver.diffChoice.molec_diff_type = MolecDiffType::None;
   solver.diffChoice.alpha_C = Real(8.0);
   solver.diffChoice.rhoAlpha_C = Real(9.0);
+  solver.diffChoice.n_qstate_nonmoist = 4;
   solver.turbChoice.resize(1);
   solver.turbChoice[0].use_kturb = true;
   const GpuArray<Real, AMREX_SPACEDIM> inv{{Real(1.0), Real(1.0), Real(1.0)}};
   const int q_comps[] = {RhoQ11_comp + 1, RhoQ11_comp + 4};
 
   for (const int qty_comp : q_comps) {
-    const int scalar_comp = qty_comp - 1;
-    auto prim_target = primitive.array();
-    ParallelFor(data_box, [=] AMREX_GPU_DEVICE(int i, int j, int k) noexcept {
-      const Real x = Real(i) + Real(0.5);
-      const Real y = Real(j) + Real(0.5);
-      const Real z = Real(k) + Real(0.5);
-      prim_target(i, j, k, scalar_comp) = x * x + Real(2.0) * y * y +
-                                           Real(3.0) * z * z;
-    });
-    rhs.setVal<RunOn::Device>(Real(-123.0));
-    auto hfx_x_arr = hfx_x.array();
-    auto hfx_y_arr = hfx_y.array();
-    auto hfx_z_arr = hfx_z.array();
-    auto qfx1_x_arr = qfx1_x.array();
-    auto qfx1_y_arr = qfx1_y.array();
-    auto qfx1_z_arr = qfx1_z.array();
-    auto qfx2_z_arr = qfx2_z.array();
-    DiffusionSrcForState_N(
-      bx, domain, qty_comp, 1, u.const_array(), v.const_array(),
-      conserved.const_array(), primitive.const_array(), rhs.array(),
-      xflux.array(), yflux.array(), zflux.array(), inv,
-      mf_mx.const_array(), mf_ux.const_array(), mf_vx.const_array(),
-      mf_my.const_array(), mf_uy.const_array(), mf_vy.const_array(),
-      hfx_x_arr, hfx_y_arr, hfx_z_arr, qfx1_x_arr, qfx1_y_arr, qfx1_z_arr,
-      qfx2_z_arr,
-      mu.const_array(), solver, 0,
-      bcs_device.data(), false, surface, Real(0.0));
-    Gpu::streamSynchronize();
+    for (Real fac : {Real(0), Real(0.5), Real(1)}) {
+      const int scalar_comp = qty_comp - 1;
+      auto prim_target = primitive.array();
+      ParallelFor(data_box, [=] AMREX_GPU_DEVICE(int i, int j, int k) noexcept {
+        const Real x = Real(i) + Real(0.5);
+        const Real y = Real(j) + Real(0.5);
+        const Real z = Real(k) + Real(0.5);
+        prim_target(i, j, k, scalar_comp) =
+            x * x + Real(2.0) * y * y + Real(3.0) * z * z;
+      });
+      rhs.setVal<RunOn::Device>(Real(-123.0));
+      auto hfx_x_arr = hfx_x.array();
+      auto hfx_y_arr = hfx_y.array();
+      auto hfx_z_arr = hfx_z.array();
+      auto qfx1_x_arr = qfx1_x.array();
+      auto qfx1_y_arr = qfx1_y.array();
+      auto qfx1_z_arr = qfx1_z.array();
+      auto qfx2_z_arr = qfx2_z.array();
+      DiffusionSrcForState_N(
+          bx, domain, qty_comp, 1, u.const_array(), v.const_array(),
+          conserved.const_array(), primitive.const_array(), rhs.array(),
+          xflux.array(), yflux.array(), zflux.array(), inv, mf_mx.const_array(),
+          mf_ux.const_array(), mf_vx.const_array(), mf_my.const_array(),
+          mf_uy.const_array(), mf_vy.const_array(), hfx_x_arr, hfx_y_arr,
+          hfx_z_arr, qfx1_x_arr, qfx1_y_arr, qfx1_z_arr, qfx2_z_arr,
+          mu.const_array(), solver, 0, bcs_device.data(), false, surface, fac);
+      Gpu::streamSynchronize();
 
-    const auto policy = ResolveNativeScalarDiffusionPolicy(
-      qty_comp, solver.diffChoice);
-    EXPECT_EQ(policy.scalar_comp, scalar_comp);
-    EXPECT_EQ(policy.coefficients.eddy_h_comp, EddyDiff::Q_h);
-    EXPECT_EQ(policy.coefficients.eddy_v_comp, EddyDiff::Q_v);
-    EXPECT_DOUBLE_EQ(policy.coefficients.molecular_coeff, Real(0.0));
+      const auto policy =
+          ResolveNativeScalarDiffusionPolicy(qty_comp, solver.diffChoice);
+      EXPECT_EQ(policy.scalar_comp, scalar_comp);
+      EXPECT_EQ(policy.coefficients.eddy_h_comp, EddyDiff::Q_h);
+      EXPECT_EQ(policy.coefficients.eddy_v_comp, EddyDiff::Q_v);
+      EXPECT_DOUBLE_EQ(policy.coefficients.molecular_coeff, Real(0.0));
 
-    FArrayBox rhs_host(domain, NVAR_max + 8, The_Pinned_Arena());
-    FArrayBox xflux_host(xfaces, 1, The_Pinned_Arena());
-    FArrayBox yflux_host(yfaces, 1, The_Pinned_Arena());
-    FArrayBox zflux_host(zfaces, 1, The_Pinned_Arena());
-    copy_to_host(rhs, rhs_host);
-    copy_to_host(xflux, xflux_host);
-    copy_to_host(yflux, yflux_host);
-    copy_to_host(zflux, zflux_host);
-    const auto hrhs = rhs_host.const_array();
-    const auto hfx = xflux_host.const_array();
-    const auto hfy = yflux_host.const_array();
-    const auto hfz = zflux_host.const_array();
-    const int i = 2, j = 2, k = 2;
-    const Real actual = hrhs(i, j, k, qty_comp);
-    EXPECT_TRUE(std::isfinite(actual));
-    EXPECT_NEAR(
-      actual, Real(-123.0) + Real(6.0) * (Kh + Kv), tolerance(Kh + Kv));
-    EXPECT_NEAR(hfx(i, j, k), -Real(4.0) * Kh, tolerance(Kh));
-    EXPECT_NEAR(hfy(i, j, k), -Real(8.0) * Kh, tolerance(Kh));
-    EXPECT_NEAR(hfz(i, j, k), -Real(12.0) * Kv, tolerance(Kv));
-    EXPECT_DOUBLE_EQ(hrhs(i, j, k, qty_comp - 1), Real(-123.0));
-    EXPECT_DOUBLE_EQ(hrhs(i, j, k, qty_comp + 1), Real(-123.0));
+      FArrayBox rhs_host(domain, NVAR_max + 8, The_Pinned_Arena());
+      FArrayBox xflux_host(xfaces, 1, The_Pinned_Arena());
+      FArrayBox yflux_host(yfaces, 1, The_Pinned_Arena());
+      FArrayBox zflux_host(zfaces, 1, The_Pinned_Arena());
+      copy_to_host(rhs, rhs_host);
+      copy_to_host(xflux, xflux_host);
+      copy_to_host(yflux, yflux_host);
+      copy_to_host(zflux, zflux_host);
+      const auto hrhs = rhs_host.const_array();
+      const auto hfx = xflux_host.const_array();
+      const auto hfy = yflux_host.const_array();
+      const auto hfz = zflux_host.const_array();
+      const int i = 2, j = 2, k = 2;
+      const Real actual = hrhs(i, j, k, qty_comp);
+      EXPECT_TRUE(std::isfinite(actual));
+      EXPECT_NEAR(actual,
+                  Real(-123.0) + Real(6.0) * (Kh + (Real(1) - fac) * Kv),
+                  tolerance(Kh + Kv));
+      EXPECT_NEAR(hfx(i, j, k), -Real(4.0) * Kh, tolerance(Kh));
+      EXPECT_NEAR(hfy(i, j, k), -Real(8.0) * Kh, tolerance(Kh));
+      EXPECT_NEAR(hfz(i, j, k), -Real(12.0) * Kv * (Real(1) - fac),
+                  tolerance(Kv));
+      EXPECT_DOUBLE_EQ(hrhs(i, j, k, qty_comp - 1), Real(-123.0));
+      EXPECT_DOUBLE_EQ(hrhs(i, j, k, qty_comp + 1), Real(-123.0));
+    }
   }
 }
 
@@ -1215,7 +1227,7 @@ ERF_GPU_TEST(ScalarDiffusionPrimitives, NativeAdaptersMatchExplicitPrimitives)
   Gpu::DeviceVector<Real> dz(6);
   Gpu::copy(Gpu::hostToDevice, dz_host.begin(), dz_host.end(), dz.begin());
   DiffusionSrcForState_S(
-    cells, cells, RhoScalar_comp, 1, cell,
+    cells, cells, RhoScalar_comp, 1, u.const_array(), v.const_array(), cell,
     prim4, rhs.array(), xflux.array(), yflux.array(), zflux.array(), dz, inv,
     mf_mx.const_array(), mf_ux.const_array(),
     mf_vx.const_array(), mf_my.const_array(), mf_uy.const_array(),
@@ -1227,7 +1239,7 @@ ERF_GPU_TEST(ScalarDiffusionPrimitives, NativeAdaptersMatchExplicitPrimitives)
 
   reset_rhs();
   DiffusionSrcForState_T(
-    cells, cells, RhoScalar_comp, 1, rotate,
+    cells, cells, RhoScalar_comp, 1, rotate, u.const_array(), v.const_array(),
     cell, prim4, rhs.array(), xflux.array(), yflux.array(), zflux.array(),
     z_nd.const_array(), z_cc.const_array(), ax.const_array(), ay.const_array(),
     ax.const_array(), detj.const_array(), inv,
@@ -1522,7 +1534,7 @@ ERF_GPU_TEST(
   Gpu::copy(Gpu::hostToDevice, bcs.begin(), bcs.end(), bcs_device.begin());
   constexpr Real dx_inv = Real(0.74), dy_inv = Real(0.89);
   BuildScalarDiffusionFluxes_S(
-    bx, domain, field, policy, dx_inv, dy_inv, dzp, 0, 3,
+    bx, domain, field, policy, dx_inv, dy_inv, dzp, 0, 3, Array4<const Real>{}, Array4<const Real>{},
     mf_ux.const_array(), mf_uy.const_array(), mf_vx.const_array(),
     mf_vy.const_array(), bcs_device.data(), 0);
   ApplyScalarDiffusionFluxDivergence_S(
@@ -2211,13 +2223,13 @@ ERF_GPU_TEST(ScalarDiffusionPrimitives, TerrainPointwiseFaceFluxPrimitives)
     const Real coeff = molecular * Real(0.5) *
                        (rho4(i, j, k, rho_comp) + rho4(i - 1, j, k, rho_comp));
     fx(i, j, k, raw_flux_comp) = TerrainScalarDiffusionFluxAtIFace(
-      scalar4, scalar_comp, coeff, i, j, k, zn4, zc4, inv, ux4);
+      scalar4, scalar_comp, coeff, i, j, k, zn4, zc4, inv, ux4, false, false);
   });
   ParallelFor(jface, [=] AMREX_GPU_DEVICE(int i, int j, int k) noexcept {
     const Real coeff = molecular * Real(0.5) *
                        (rho4(i, j, k, rho_comp) + rho4(i, j - 1, k, rho_comp));
     fy(i, j, k, raw_flux_comp) = TerrainScalarDiffusionFluxAtJFace(
-      scalar4, scalar_comp, coeff, i, j, k, zn4, zc4, inv, vy4);
+      scalar4, scalar_comp, coeff, i, j, k, zn4, zc4, inv, vy4, false, false);
   });
   const Box interior_face(IntVect(2, 2, 2), IntVect(2, 2, 2));
   const Box low_face(IntVect(2, 2, 0), IntVect(2, 2, 0));
@@ -2765,6 +2777,450 @@ ERF_GPU_TEST(ScalarDiffusionPrimitives, CanonicalMappedDivergenceTelescopes)
   EXPECT_NEAR(weighted_sum, Real(0.0),
               Real(256.0) * std::numeric_limits<Real>::epsilon() *
                 std::max(Real(1.0), absolute_sum));
+}
+
+// Motivation: An appended vapor must obey the same density-weighted finite-volume
+// balance as water without acquiring its molecular coefficient or BC slot.
+// An independent two-cell solve checks damping, the constant-ratio nullspace,
+// boundary mass input and stage weighting in Cartesian, stretched and terrain
+// columns, while leaving the neighboring diagnostic condensate untouched.
+ERF_GPU_TEST(ScalarDiffusionPolicy, AppendedVaporConservativeImplicitColumns)
+{
+  const Box column(IntVect(0), IntVect(0, 0, 1));
+  const Box ghosts = grow(column, 2);
+  const int vapor = RhoQ11_comp + 1;
+  SolverChoice solver;
+  solver.diffChoice.n_qstate_nonmoist = 2;
+  solver.diffChoice.molec_diff_type = MolecDiffType::ConstantAlpha;
+  solver.diffChoice.alpha_C = Real(99);
+  solver.turbChoice.resize(1);
+  solver.turbChoice[0].use_kturb = true;
+  Vector<BCRec> bcs(BCVars::NumTypes);
+  for (auto &bc : bcs) {
+    for (int d = 0; d < 3; ++d) {
+      bc.setLo(d, ERFBCType::foextrap);
+      bc.setHi(d, ERFBCType::foextrap);
+    }
+  }
+  // Only the appended species has these BCs; using Q1's slot loses the flux.
+  bcs[cons_bc_comp(vapor)].setLo(2, ERFBCType::neumann);
+  bcs[cons_bc_comp(vapor)].setHi(2, ERFBCType::neumann);
+  const GpuArray<Real, 3> inv{Real(1), Real(1), Real(1)};
+  FArrayBox state(ghosts, NVAR_max), mu(ghosts, EddyDiff::NumDiffs);
+  FArrayBox znd(surroundingNodes(ghosts), 1), detj(ghosts, 1), mf(ghosts, 1);
+  mf.setVal<RunOn::Device>(Real(1));
+  mu.setVal<RunOn::Device>(Real(0));
+  auto turb = mu.array();
+  ParallelFor(ghosts, [=] AMREX_GPU_DEVICE(int i, int j, int k) noexcept {
+    turb(i, j, k, EddyDiff::Q_v) = Real(2) + Real(0.5) * k;
+  });
+  for (int geometry = 0; geometry < 3; ++geometry) {
+    const Real dz0 = Real(1), dz1 = geometry == 0 ? Real(1) : Real(2);
+    Gpu::DeviceVector<Real> dzd(2);
+    const Vector<Real> dzh{dz0, dz1};
+    Gpu::copy(Gpu::hostToDevice, dzh.begin(), dzh.end(), dzd.begin());
+    auto zn = znd.array();
+    auto dj = detj.array();
+    ParallelFor(znd.box(), [=] AMREX_GPU_DEVICE(int i, int j, int k) noexcept {
+      zn(i, j, k) = k <= 1 ? Real(k) * dz0 : dz0 + Real(k - 1) * dz1;
+    });
+    ParallelFor(ghosts, [=] AMREX_GPU_DEVICE(int i, int j, int k) noexcept {
+      dj(i, j, k) = k <= 0 ? dz0 : dz1;
+    });
+    for (Real fac : {Real(0.5), Real(1)}) {
+      for (bool boundary_flux : {false, true}) {
+        for (bool uniform : {false, true}) {
+          state.setVal<RunOn::Device>(Real(-77));
+          auto s = state.array();
+          ParallelFor(ghosts, [=] AMREX_GPU_DEVICE(int i, int j,
+                                                   int k) noexcept {
+            const Real rho = k <= 0 ? Real(1) : Real(2);
+            s(i, j, k, Rho_comp) = rho;
+            s(i, j, k, vapor) =
+                rho * (uniform ? Real(0.3) : (k <= 0 ? Real(0.8) : Real(0.2)));
+          });
+          GpuArray<Real, 6> gradient{};
+          gradient[2] = boundary_flux ? Real(0.03) : Real(0);
+          gradient[5] = boundary_flux ? Real(-0.02) : Real(0);
+          constexpr double dt = 4;
+          if (geometry == 0) {
+            ImplicitDiffForStateLU_N(column, column, 0, vapor, dt, gradient,
+                                     state.array(), inv, {}, mu.const_array(),
+                                     solver, bcs.data(), false, fac);
+          } else if (geometry == 1) {
+            ImplicitDiffForStateLU_S(column, column, 0, vapor, dt, gradient,
+                                     state.array(), dzd, {}, mu.const_array(),
+                                     solver, bcs.data(), false, fac);
+          } else {
+            ImplicitDiffForStateLU_T(
+                column, column, 0, vapor, dt, gradient, state.array(),
+                znd.const_array(), detj.const_array(), inv, {},
+                mu.const_array(), solver, bcs.data(), false, fac,
+                mf.const_array(), mf.const_array(), false);
+          }
+          FArrayBox host(ghosts, NVAR_max, The_Pinned_Arena());
+          copy_to_host(state, host);
+          const auto h = host.const_array();
+          // Independent 2x2 finite-volume balance: the internal face transfers
+          // equal mass between unequal density/volume cells; boundary gradients
+          // add known mass.
+          const double t = dt * double(fac);
+          const double conductance = 2.25 / (0.5 * (double(dz0) + double(dz1)));
+          const double m0 = double(dz0), m1 = 2 * double(dz1);
+          const double r0 =
+              m0 * (uniform ? 0.3 : 0.8) - t * 1.75 * double(gradient[2]);
+          const double r1 =
+              m1 * (uniform ? 0.3 : 0.2) + t * 2.75 * double(gradient[5]);
+          const double a = t * conductance;
+          const double determinant = m0 * m1 + a * (m0 + m1);
+          const double q0 = ((m1 + a) * r0 + a * r1) / determinant;
+          const double q1 = (a * r0 + (m0 + a) * r1) / determinant;
+          SCOPED_TRACE(::testing::Message()
+                       << geometry << " fac=" << fac << " boundary_flux="
+                       << boundary_flux << " uniform=" << uniform);
+          EXPECT_NEAR(h(0, 0, 0, vapor), q0, tolerance());
+          EXPECT_NEAR(h(0, 0, 1, vapor) / Real(2), q1, tolerance());
+          EXPECT_NEAR(double(dz0) * h(0, 0, 0, vapor) +
+                          double(dz1) * h(0, 0, 1, vapor),
+                      r0 + r1, tolerance(Real(r0 + r1)));
+          EXPECT_LT(std::abs(q0 - q1), 0.6);
+          if (uniform && !boundary_flux) {
+            EXPECT_NEAR(h(0, 0, 0, vapor), 0.3, tolerance());
+            EXPECT_NEAR(h(0, 0, 1, vapor) / Real(2), 0.3, tolerance());
+          }
+          EXPECT_EQ(h(0, 0, 0, vapor + 1), Real(-77));
+        }
+      }
+    }
+  }
+}
+
+
+namespace {
+
+/** Nodal heights k dz + slope x over terrain_node_box(cells), and cell-center
+ * heights (the mean of each cell's eight nodes) over `cells`. */
+void
+fill_sloped_heights (FArrayBox& z_nd, FArrayBox& z_cc, const Real dx,
+                     const Real dz, const Real slope)
+{
+  const auto zn = z_nd.array();
+  ParallelFor(z_nd.box(), [=] AMREX_GPU_DEVICE(int i, int j, int k) noexcept {
+    zn(i, j, k) = Real(k) * dz + slope * Real(i) * dx;
+  });
+  const auto zc = z_cc.array();
+  ParallelFor(z_cc.box(), [=] AMREX_GPU_DEVICE(int i, int j, int k) noexcept {
+    Real sum = Real(0.0);
+    for (int dk = 0; dk < 2; ++dk) {
+      for (int dj = 0; dj < 2; ++dj) {
+        for (int di = 0; di < 2; ++di) {
+          sum += zn(i + di, j + dj, k + dk);
+        }
+      }
+    }
+    zc(i, j, k) = Real(0.125) * sum;
+  });
+}
+
+} // namespace
+
+// erf-model/ERF#5385: at an open lateral face (ext_dir, ext_dir_prim, or
+// ext_dir_upwind where the flow enters) the ghost cell holds the face value,
+// half a cell from the edge-cell center. For a linear profile the constant-dz,
+// stretched-dz and terrain builders must then all give the interior flux on
+// that face; a two-point difference against the ghost gives half of it. Faces
+// where ext_dir_upwind flows out keep the two-point difference; the test fills
+// their ghosts to continue the profile (ERF's own fill there is foextrap).
+ERF_GPU_TEST(ScalarDiffusionPrimitives, OpenLateralFacesTakeOneSidedStencilOnEveryGrid)
+{
+  const Box domain(IntVect(0, 0, 0), IntVect(3, 3, 3));
+  const Box data_box = grow_box(domain, 2);
+  const Box xfaces = surroundingNodes(domain, 0);
+  const Box yfaces = surroundingNodes(domain, 1);
+  const Box zfaces = surroundingNodes(domain, 2);
+  constexpr Real dx = Real(0.5), dy = Real(0.25), dz = Real(0.4);
+  constexpr Real a = Real(1.7), b = Real(-0.9), c = Real(0.6), alpha = Real(0.3);
+  const GpuArray<Real, AMREX_SPACEDIM> inv{{Real(1.0) / dx, Real(1.0) / dy, Real(1.0) / dz}};
+
+  // xlo ext_dir, xhi ext_dir_upwind (inflow at even j), ylo ext_dir_upwind
+  // (inflow at even i), yhi ext_dir_prim.
+  FArrayBox u(grow_box(xfaces, 1), 1), v(grow_box(yfaces, 1), 1);
+  const auto u4 = u.array();
+  const auto v4 = v.array();
+  ParallelFor(u.box(), [=] AMREX_GPU_DEVICE(int i, int j, int k) noexcept {
+    u4(i, j, k) = (j % 2 == 0) ? Real(-1.0) : Real(1.0);
+  });
+  ParallelFor(v.box(), [=] AMREX_GPU_DEVICE(int i, int j, int k) noexcept {
+    v4(i, j, k) = (i % 2 == 0) ? Real(1.0) : Real(-1.0);
+  });
+
+  FArrayBox scalar(data_box, 1), rho(data_box, 1), mu(data_box, EddyDiff::NumDiffs);
+  const auto s = scalar.array();
+  ParallelFor(data_box, [=] AMREX_GPU_DEVICE(int i, int j, int k) noexcept {
+    // Cell-center coordinates, moved to the face on an open face's ghost.
+    Real x = (Real(i) + Real(0.5)) * dx;
+    Real y = (Real(j) + Real(0.5)) * dy;
+    const Real z = (Real(k) + Real(0.5)) * dz;
+    const bool in_y = j >= 0 && j <= 3;
+    const bool in_x = i >= 0 && i <= 3;
+    if (i == -1 && in_y) { x = Real(0.0); }
+    if (i == 4 && in_y && j % 2 == 0) { x = Real(4.0) * dx; }
+    if (j == -1 && in_x && i % 2 == 0) { y = Real(0.0); }
+    if (j == 4 && in_x) { y = Real(4.0) * dy; }
+    s(i, j, k) = a * x + b * y + c * z;
+  });
+  rho.setVal<RunOn::Device>(Real(1.0));
+  mu.setVal<RunOn::Device>(Real(0.0));
+
+  FArrayBox one_x(surroundingNodes(grow_box(Box(IntVect(0, 0, 0), IntVect(3, 3, 0)), 1), 0), 1);
+  FArrayBox one_y(surroundingNodes(grow_box(Box(IntVect(0, 0, 0), IntVect(3, 3, 0)), 1), 1), 1);
+  one_x.setVal<RunOn::Device>(Real(1.0));
+  one_y.setVal<RunOn::Device>(Real(1.0));
+
+  Vector<Real> dz_host(4, dz);
+  Gpu::DeviceVector<Real> dz_dev(4);
+  Gpu::copy(Gpu::hostToDevice, dz_host.begin(), dz_host.end(), dz_dev.begin());
+
+  FArrayBox z_nd(terrain_node_box(data_box), 1), z_cc(data_box, 1);
+  fill_sloped_heights(z_nd, z_cc, dx, dz, Real(0.0));
+
+  BCRec bc;
+  bc.setLo(0, ERFBCType::ext_dir);
+  bc.setHi(0, ERFBCType::ext_dir_upwind);
+  bc.setLo(1, ERFBCType::ext_dir_upwind);
+  bc.setHi(1, ERFBCType::ext_dir_prim);
+  bc.setLo(2, ERFBCType::foextrap);
+  bc.setHi(2, ERFBCType::foextrap);
+  Gpu::DeviceVector<BCRec> bc_dev(1);
+  Gpu::copy(Gpu::hostToDevice, &bc, &bc + 1, bc_dev.begin());
+  Gpu::streamSynchronize();
+
+  ScalarDiffusionFluxPolicy policy;
+  policy.coefficients = {alpha, EddyDiff::Scalar_h, EddyDiff::Scalar_v};
+  policy.coefficient_mode = {false, false};
+
+  for (int grid = 0; grid < 3; ++grid) {
+    FArrayBox fx(xfaces, 1), fy(yfaces, 1), fz(zfaces, 1);
+    fx.setVal<RunOn::Device>(Real(-701.0));
+    fy.setVal<RunOn::Device>(Real(-702.0));
+    fz.setVal<RunOn::Device>(Real(-703.0));
+    ScalarDiffusionFieldViews field;
+    field.scalar = scalar.const_array();
+    field.density = rho.const_array();
+    field.mu_turb = mu.const_array();
+    field.xflux = fx.array();
+    field.yflux = fy.array();
+    field.zflux = fz.array();
+    if (grid == 0) {
+      BuildScalarDiffusionFluxes_N(
+        domain, domain, field, policy, inv, u.const_array(), v.const_array(),
+        one_x.const_array(), one_x.const_array(), one_y.const_array(),
+        one_y.const_array(), bc_dev.data(), 0);
+    } else if (grid == 1) {
+      BuildScalarDiffusionFluxes_S(
+        domain, domain, field, policy, inv[0], inv[1], dz_dev.data(), 0, 3,
+        u.const_array(), v.const_array(), one_x.const_array(),
+        one_x.const_array(), one_y.const_array(), one_y.const_array(),
+        bc_dev.data(), 0);
+    } else {
+      BuildScalarDiffusionFluxes_T(
+        domain, domain, field, policy, false, z_nd.const_array(),
+        z_cc.const_array(), inv, u.const_array(), v.const_array(),
+        one_x.const_array(), one_y.const_array(), bc_dev.data(), 0);
+    }
+    Gpu::streamSynchronize();
+    FArrayBox hx(xfaces, 1, The_Pinned_Arena()), hy(yfaces, 1, The_Pinned_Arena());
+    copy_to_host(fx, hx);
+    copy_to_host(fy, hy);
+    const auto x4 = hx.const_array();
+    const auto y4 = hy.const_array();
+    const char* name[3] = {"N", "S", "T"};
+    for (BoxIterator it(xfaces); it.ok(); ++it) {
+      const IntVect p = it();
+      EXPECT_NEAR(x4(p), -alpha * a, tolerance(alpha * a))
+        << name[grid] << " x face " << p;
+    }
+    for (BoxIterator it(yfaces); it.ok(); ++it) {
+      const IntVect p = it();
+      EXPECT_NEAR(y4(p), -alpha * b, tolerance(alpha * b))
+        << name[grid] << " y face " << p;
+    }
+  }
+}
+
+// erf-model/ERF#5385: on terrain, the cross term of an open lateral face's flux
+// takes the vertical derivative of the face trace in the ghost column, not the
+// average with the edge column. A constant inflow state over an interior that
+// varies in height has no cross term there, so the flux is the one-sided x
+// derivative alone.
+ERF_GPU_TEST(ScalarDiffusionPrimitives, TerrainOpenFaceCrossTermUsesFaceTrace)
+{
+  const Box domain(IntVect(0, 0, 0), IntVect(3, 3, 3));
+  const Box data_box = grow_box(domain, 2);
+  const Box xfaces = surroundingNodes(domain, 0);
+  const Box yfaces = surroundingNodes(domain, 1);
+  const Box zfaces = surroundingNodes(domain, 2);
+  constexpr Real dx = Real(0.5), dy = Real(0.5), dz = Real(0.4);
+  constexpr Real slope = Real(0.3), c = Real(0.8), inflow = Real(2.5), alpha = Real(0.3);
+  const GpuArray<Real, AMREX_SPACEDIM> inv{{Real(1.0) / dx, Real(1.0) / dy, Real(1.0) / dz}};
+
+  FArrayBox z_nd(terrain_node_box(data_box), 1), z_cc(data_box, 1);
+  fill_sloped_heights(z_nd, z_cc, dx, dz, slope);
+  FArrayBox scalar(data_box, 1), rho(data_box, 1), mu(data_box, EddyDiff::NumDiffs);
+  const auto s = scalar.array();
+  const auto zc = z_cc.const_array();
+  ParallelFor(data_box, [=] AMREX_GPU_DEVICE(int i, int j, int k) noexcept {
+    s(i, j, k) = (i < 0 || i > 3) ? inflow : c * zc(i, j, k);
+  });
+  rho.setVal<RunOn::Device>(Real(1.0));
+  mu.setVal<RunOn::Device>(Real(0.0));
+  FArrayBox one_x(surroundingNodes(grow_box(Box(IntVect(0, 0, 0), IntVect(3, 3, 0)), 1), 0), 1);
+  FArrayBox one_y(surroundingNodes(grow_box(Box(IntVect(0, 0, 0), IntVect(3, 3, 0)), 1), 1), 1);
+  one_x.setVal<RunOn::Device>(Real(1.0));
+  one_y.setVal<RunOn::Device>(Real(1.0));
+
+  BCRec bc;
+  for (int d = 0; d < AMREX_SPACEDIM; ++d) {
+    bc.setLo(d, d == 0 ? ERFBCType::ext_dir : ERFBCType::foextrap);
+    bc.setHi(d, d == 0 ? ERFBCType::ext_dir : ERFBCType::foextrap);
+  }
+  Gpu::DeviceVector<BCRec> bc_dev(1);
+  Gpu::copy(Gpu::hostToDevice, &bc, &bc + 1, bc_dev.begin());
+
+  FArrayBox fx(xfaces, 1), fy(yfaces, 1), fz(zfaces, 1);
+  ScalarDiffusionFieldViews field;
+  field.scalar = scalar.const_array();
+  field.density = rho.const_array();
+  field.mu_turb = mu.const_array();
+  field.xflux = fx.array();
+  field.yflux = fy.array();
+  field.zflux = fz.array();
+  ScalarDiffusionFluxPolicy policy;
+  policy.coefficients = {alpha, EddyDiff::Scalar_h, EddyDiff::Scalar_v};
+  policy.coefficient_mode = {false, false};
+  Gpu::streamSynchronize();
+  BuildScalarDiffusionFluxes_T(
+    domain, domain, field, policy, false, z_nd.const_array(), z_cc.const_array(),
+    inv, Array4<const Real>{}, Array4<const Real>{}, one_x.const_array(),
+    one_y.const_array(), bc_dev.data(), 0);
+  Gpu::streamSynchronize();
+
+  FArrayBox hx(xfaces, 1, The_Pinned_Arena()), hs(data_box, 1, The_Pinned_Arena());
+  copy_to_host(fx, hx);
+  copy_to_host(scalar, hs);
+  const auto x4 = hx.const_array();
+  const auto s4 = hs.const_array();
+  for (int k = 0; k <= 3; ++k) {
+    for (int j = 0; j <= 3; ++j) {
+      const Real lo = -alpha * inv[0] *
+        (-(Real(8.0) / Real(3.0)) * s4(-1, j, k) + Real(3.0) * s4(0, j, k) -
+         (Real(1.0) / Real(3.0)) * s4(1, j, k));
+      const Real hi = -alpha * inv[0] *
+        ((Real(8.0) / Real(3.0)) * s4(4, j, k) - Real(3.0) * s4(3, j, k) +
+         (Real(1.0) / Real(3.0)) * s4(2, j, k));
+      EXPECT_NEAR(x4(0, j, k), lo, tolerance(lo)) << "xlo face j " << j << " k " << k;
+      EXPECT_NEAR(x4(4, j, k), hi, tolerance(hi)) << "xhi face j " << j << " k " << k;
+    }
+  }
+}
+
+
+// erf-model/ERF#5388 review: a linear field chi = a x + c z over terrain whose
+// column depth varies in x (Gal-Chen levels over a ramp), with the ghosts at
+// the open x faces holding chi at each row's face height. The terrain flux
+// -alpha (d chi/d xi - h_xi d chi/dz) is then -alpha a on every x face,
+// the open faces included: the one-sided x derivative is exact along a
+// level, and the face trace's vertical derivative, over the face's own height
+// spacing, is exactly c. The y faces carry no flux.
+ERF_GPU_TEST(ScalarDiffusionPrimitives, TerrainOpenFaceLinearFieldOverVaryingColumnDepth)
+{
+  const Box domain(IntVect(0, 0, 0), IntVect(3, 3, 3));
+  const Box data_box = grow_box(domain, 2);
+  const Box xfaces = surroundingNodes(domain, 0);
+  const Box yfaces = surroundingNodes(domain, 1);
+  const Box zfaces = surroundingNodes(domain, 2);
+  constexpr Real dx = Real(0.5), dy = Real(0.5), dz = Real(0.4);
+  constexpr Real slope = Real(0.2), ztop = Real(4.0) * dz;
+  constexpr Real a = Real(1.3), c = Real(0.7), alpha = Real(0.3);
+  const GpuArray<Real, AMREX_SPACEDIM> inv{{Real(1.0) / dx, Real(1.0) / dy, Real(1.0) / dz}};
+
+  FArrayBox z_nd(terrain_node_box(data_box), 1), z_cc(data_box, 1);
+  const auto zn = z_nd.array();
+  ParallelFor(z_nd.box(), [=] AMREX_GPU_DEVICE(int i, int j, int k) noexcept {
+    const Real h = slope * Real(i) * dx;
+    zn(i, j, k) = h + Real(k) * dz * (Real(1.0) - h / ztop);
+  });
+  const auto zc = z_cc.array();
+  ParallelFor(data_box, [=] AMREX_GPU_DEVICE(int i, int j, int k) noexcept {
+    Real sum = Real(0.0);
+    for (int dk = 0; dk < 2; ++dk) {
+      for (int dj = 0; dj < 2; ++dj) {
+        for (int di = 0; di < 2; ++di) {
+          sum += zn(i + di, j + dj, k + dk);
+        }
+      }
+    }
+    zc(i, j, k) = Real(0.125) * sum;
+  });
+  FArrayBox scalar(data_box, 1), rho(data_box, 1), mu(data_box, EddyDiff::NumDiffs);
+  const auto s4 = scalar.array();
+  ParallelFor(data_box, [=] AMREX_GPU_DEVICE(int i, int j, int k) noexcept {
+    // The ghost beyond each open x face holds chi at that row's face point.
+    const int face = i < 0 ? 0 : (i > 3 ? 4 : -1);
+    if (face >= 0) {
+      const Real zf = Real(0.25) * (zn(face, j, k) + zn(face, j + 1, k) +
+                                    zn(face, j, k + 1) + zn(face, j + 1, k + 1));
+      s4(i, j, k) = a * Real(face) * dx + c * zf;
+    } else {
+      s4(i, j, k) = a * (Real(i) + Real(0.5)) * dx + c * zc(i, j, k);
+    }
+  });
+  rho.setVal<RunOn::Device>(Real(1.0));
+  mu.setVal<RunOn::Device>(Real(0.0));
+  FArrayBox one_x(surroundingNodes(grow_box(Box(IntVect(0, 0, 0), IntVect(3, 3, 0)), 1), 0), 1);
+  FArrayBox one_y(surroundingNodes(grow_box(Box(IntVect(0, 0, 0), IntVect(3, 3, 0)), 1), 1), 1);
+  one_x.setVal<RunOn::Device>(Real(1.0));
+  one_y.setVal<RunOn::Device>(Real(1.0));
+
+  BCRec bc;
+  for (int d = 0; d < AMREX_SPACEDIM; ++d) {
+    bc.setLo(d, d == 0 ? ERFBCType::ext_dir : ERFBCType::foextrap);
+    bc.setHi(d, d == 0 ? ERFBCType::ext_dir : ERFBCType::foextrap);
+  }
+  Gpu::DeviceVector<BCRec> bc_dev(1);
+  Gpu::copy(Gpu::hostToDevice, &bc, &bc + 1, bc_dev.begin());
+
+  FArrayBox fx(xfaces, 1), fy(yfaces, 1), fz(zfaces, 1);
+  ScalarDiffusionFieldViews field;
+  field.scalar = scalar.const_array();
+  field.density = rho.const_array();
+  field.mu_turb = mu.const_array();
+  field.xflux = fx.array();
+  field.yflux = fy.array();
+  field.zflux = fz.array();
+  ScalarDiffusionFluxPolicy policy;
+  policy.coefficients = {alpha, EddyDiff::Scalar_h, EddyDiff::Scalar_v};
+  policy.coefficient_mode = {false, false};
+  Gpu::streamSynchronize();
+  BuildScalarDiffusionFluxes_T(
+    domain, domain, field, policy, false, z_nd.const_array(), z_cc.const_array(),
+    inv, Array4<const Real>{}, Array4<const Real>{}, one_x.const_array(),
+    one_y.const_array(), bc_dev.data(), 0);
+  Gpu::streamSynchronize();
+
+  FArrayBox hx(xfaces, 1, The_Pinned_Arena()), hy(yfaces, 1, The_Pinned_Arena());
+  copy_to_host(fx, hx);
+  copy_to_host(fy, hy);
+  const auto x4 = hx.const_array();
+  const auto y4 = hy.const_array();
+  for (BoxIterator it(xfaces); it.ok(); ++it) {
+    const IntVect p = it();
+    EXPECT_NEAR(x4(p), -alpha * a, tolerance(alpha * a)) << "x face " << p;
+  }
+  for (BoxIterator it(yfaces); it.ok(); ++it) {
+    const IntVect p = it();
+    EXPECT_NEAR(y4(p), Real(0.0), tolerance(alpha * a)) << "y face " << p;
+  }
 }
 
 #undef ERF_GPU_TEST

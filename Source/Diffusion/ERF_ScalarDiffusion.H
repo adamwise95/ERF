@@ -3,6 +3,7 @@
 
 #include <type_traits>
 
+#include "AMReX_BCRec.H"
 #include "AMReX_Box.H"
 #include "AMReX_FArrayBox.H"
 #include "AMReX_Gpu.H"
@@ -152,6 +153,99 @@ StretchedDiffusionDirichletWeights (
 }
 
 /**
+ * Whether the x (Direction 0) or y (Direction 1) face at (i, j, k) is an open
+ * domain face whose diffusive flux takes the one-sided stencil against the face
+ * value held in the ghost cell: ext_dir, ext_dir_prim, or ext_dir_upwind where
+ * the face velocity `vel` points into the domain. The face index is tested
+ * first, so `vel` is read only on a domain face with ext_dir_upwind (a box away
+ * from the domain face holds no velocity there, and a caller whose BCs never
+ * use ext_dir_upwind may pass an empty array).
+ *
+ * The stencil this selects assumes the ghost cell holds the scalar at the face
+ * point of the same cell row: on a terrain-fitted grid, at that row's height
+ * on the face. A ghost filled at another height (for example a profile
+ * interpolated to flat-grid levels while the boundary terrain is raised) gives
+ * a flux error at the face of order one that does not shrink with dx, about
+ * 8/3 times the error of the two-point difference (erf-model/ERF#5391).
+ */
+template <int Direction>
+AMREX_GPU_HOST_DEVICE AMREX_FORCE_INLINE void
+ScalarDiffusionLateralExtDir (
+  const amrex::BCRec& bc,
+  const amrex::Array4<const amrex::Real>& vel,
+  const int i,
+  const int j,
+  const int k,
+  const amrex::Dim3& dom_lo,
+  const amrex::Dim3& dom_hi,
+  bool& ext_lo,
+  bool& ext_hi) noexcept
+{
+  static_assert(Direction == 0 || Direction == 1);
+  const int n = Direction == 0 ? i : j;
+  const int face_lo = Direction == 0 ? dom_lo.x : dom_lo.y;
+  const int face_hi = (Direction == 0 ? dom_hi.x : dom_hi.y) + 1;
+  ext_lo = false;
+  ext_hi = false;
+  if (n == face_lo) {
+    const int type = bc.lo(Direction);
+    if (type == ERFBCType::ext_dir || type == ERFBCType::ext_dir_prim) {
+      ext_lo = true;
+    } else if (type == ERFBCType::ext_dir_upwind) {
+      AMREX_ASSERT(vel.dataPtr() != nullptr);
+      ext_lo = vel(i, j, k) >= amrex::Real(0.0);
+    }
+  } else if (n == face_hi) {
+    const int type = bc.hi(Direction);
+    if (type == ERFBCType::ext_dir || type == ERFBCType::ext_dir_prim) {
+      ext_hi = true;
+    } else if (type == ERFBCType::ext_dir_upwind) {
+      AMREX_ASSERT(vel.dataPtr() != nullptr);
+      ext_hi = vel(i, j, k) <= amrex::Real(0.0);
+    }
+  }
+}
+
+/**
+ * The horizontal difference of the scalar at an x (Direction 0) or y
+ * (Direction 1) face: its gradient there times the cell size. At an open domain face
+ * (ext_dir_lo / ext_dir_hi, from ScalarDiffusionLateralExtDir) the ghost cell
+ * holds the face value, half a cell from the edge-cell center, and the
+ * (-8/3, 3, -1/3) stencil gives the gradient to the face to second order;
+ * elsewhere it is the two-point difference.
+ */
+template <int Direction>
+AMREX_GPU_HOST_DEVICE AMREX_FORCE_INLINE amrex::Real
+ScalarDiffusionHorizontalDelta (
+  const amrex::Array4<const amrex::Real>& scalar,
+  const int scalar_comp,
+  const int i,
+  const int j,
+  const int k,
+  const bool ext_dir_lo,
+  const bool ext_dir_hi) noexcept
+{
+  static_assert(Direction == 0 || Direction == 1);
+  constexpr int di = Direction == 0 ? 1 : 0;
+  constexpr int dj = Direction == 1 ? 1 : 0;
+  if (ext_dir_lo) {
+    return -(amrex::Real(8.0) / amrex::Real(3.0)) *
+             scalar(i - di, j - dj, k, scalar_comp) +
+           amrex::Real(3.0) * scalar(i, j, k, scalar_comp) -
+           (amrex::Real(1.0) / amrex::Real(3.0)) *
+             scalar(i + di, j + dj, k, scalar_comp);
+  }
+  if (ext_dir_hi) {
+    return
+      (amrex::Real(8.0) / amrex::Real(3.0)) * scalar(i, j, k, scalar_comp) -
+      amrex::Real(3.0) * scalar(i - di, j - dj, k, scalar_comp) +
+      (amrex::Real(1.0) / amrex::Real(3.0)) *
+        scalar(i - 2 * di, j - 2 * dj, k, scalar_comp);
+  }
+  return scalar(i, j, k, scalar_comp) - scalar(i - di, j - dj, k, scalar_comp);
+}
+
+/**
  * Compute the existing N-grid signed face flux, F^D=-K grad(chi). `scalar_comp`
  * selects the intensive scalar and `flux_comp` is applied by the caller to its
  * independent face-flux view. Horizontal map-factor numerator and denominator
@@ -176,38 +270,9 @@ ScalarDiffusionFlux_N (
 {
   static_assert(Direction >= 0 && Direction < 3);
   amrex::Real grad;
-  if constexpr (Direction == 0) {
-    if (ext_dir_lo) {
-      grad = -(amrex::Real(8.0) / amrex::Real(3.0)) *
-               scalar(i - 1, j, k, scalar_comp) +
-             amrex::Real(3.0) * scalar(i, j, k, scalar_comp) -
-             (amrex::Real(1.0) / amrex::Real(3.0)) *
-               scalar(i + 1, j, k, scalar_comp);
-    } else if (ext_dir_hi) {
-      grad =
-        (amrex::Real(8.0) / amrex::Real(3.0)) * scalar(i, j, k, scalar_comp) -
-        amrex::Real(3.0) * scalar(i - 1, j, k, scalar_comp) +
-        (amrex::Real(1.0) / amrex::Real(3.0)) *
-          scalar(i - 2, j, k, scalar_comp);
-    } else {
-      grad = scalar(i, j, k, scalar_comp) - scalar(i - 1, j, k, scalar_comp);
-    }
-  } else if constexpr (Direction == 1) {
-    if (ext_dir_lo) {
-      grad = -(amrex::Real(8.0) / amrex::Real(3.0)) *
-               scalar(i, j - 1, k, scalar_comp) +
-             amrex::Real(3.0) * scalar(i, j, k, scalar_comp) -
-             (amrex::Real(1.0) / amrex::Real(3.0)) *
-               scalar(i, j + 1, k, scalar_comp);
-    } else if (ext_dir_hi) {
-      grad =
-        (amrex::Real(8.0) / amrex::Real(3.0)) * scalar(i, j, k, scalar_comp) -
-        amrex::Real(3.0) * scalar(i, j - 1, k, scalar_comp) +
-        (amrex::Real(1.0) / amrex::Real(3.0)) *
-          scalar(i, j - 2, k, scalar_comp);
-    } else {
-      grad = scalar(i, j, k, scalar_comp) - scalar(i, j - 1, k, scalar_comp);
-    }
+  if constexpr (Direction == 0 || Direction == 1) {
+    grad = ScalarDiffusionHorizontalDelta<Direction>(
+      scalar, scalar_comp, i, j, k, ext_dir_lo, ext_dir_hi);
   } else {
     if (ext_dir_lo) {
       grad = -(amrex::Real(8.0) / amrex::Real(3.0)) *
@@ -245,7 +310,8 @@ StretchedScalarGradient (
   const int klo,
   const int khi,
   const bool ext_dir_lo,
-  const bool ext_dir_hi) noexcept
+  const bool ext_dir_hi,
+  const bool periodic_z = false) noexcept
 {
   if (ext_dir_lo) {
     const auto w = StretchedDiffusionDirichletWeights(dz[k], dz[k + 1]);
@@ -262,16 +328,20 @@ StretchedScalarGradient (
              w.c2 * scalar(i, j, k - 1, scalar_comp) +
              w.c3 * scalar(i, j, k - 2, scalar_comp)));
   }
-  const amrex::Real inv = (k == klo) ? amrex::Real(1.0) / dz[k]
+  const amrex::Real inv = (k == klo)
+                            ? (periodic_z ? amrex::Real(2.0) / (dz[klo] + dz[khi])
+                                          : amrex::Real(1.0) / dz[k])
                           : (k == khi + 1)
-                            ? amrex::Real(1.0) / dz[k - 1]
+                            ? (periodic_z ? amrex::Real(2.0) / (dz[klo] + dz[khi])
+                                          : amrex::Real(1.0) / dz[k - 1])
                             : amrex::Real(2.0) / (dz[k] + dz[k - 1]);
   return inv *
          (scalar(i, j, k, scalar_comp) - scalar(i, j, k - 1, scalar_comp));
 }
 
 /** Existing S-grid horizontal raw flux before its separate map-factor
- * adjustment kernel. */
+ * adjustment kernel. The horizontal spacing is uniform, so an open domain face
+ * takes the N-grid one-sided stencil (ScalarDiffusionHorizontalDelta). */
 template <int Direction>
 AMREX_GPU_HOST_DEVICE AMREX_FORCE_INLINE amrex::Real
 ScalarDiffusionFlux_S_Horizontal (
@@ -282,13 +352,13 @@ ScalarDiffusionFlux_S_Horizontal (
   const int k,
   const amrex::Real coeff,
   const amrex::Real inv_spacing,
-  const amrex::Real face_map) noexcept
+  const amrex::Real face_map,
+  const bool ext_dir_lo,
+  const bool ext_dir_hi) noexcept
 {
   static_assert(Direction == 0 || Direction == 1);
-  const amrex::Real delta =
-    Direction == 0
-      ? scalar(i, j, k, scalar_comp) - scalar(i - 1, j, k, scalar_comp)
-      : scalar(i, j, k, scalar_comp) - scalar(i, j - 1, k, scalar_comp);
+  const amrex::Real delta = ScalarDiffusionHorizontalDelta<Direction>(
+    scalar, scalar_comp, i, j, k, ext_dir_lo, ext_dir_hi);
   const amrex::Real gradient = inv_spacing * delta;
   return -coeff * face_map * gradient;
 }
@@ -316,10 +386,40 @@ ScalarDiffusionFlux_Ty (
 }
 
 /**
+ * 1 / (z(k+1) - z(k-1)) on an x (Direction 0) or y (Direction 1) face, with
+ * z(kk) the height of the face center in cell row kk: the mean of the face's
+ * four nodes. The vertical derivative of the face trace at an open domain
+ * face is taken over this spacing, not over the ghost column's, which sits
+ * half a cell outside the face.
+ */
+template <int Direction>
+AMREX_GPU_HOST_DEVICE AMREX_FORCE_INLINE amrex::Real
+TerrainFaceHeightSpacingInv (
+  const amrex::Array4<const amrex::Real>& z_nd,
+  const int i,
+  const int j,
+  const int k) noexcept
+{
+  static_assert(Direction == 0 || Direction == 1);
+  constexpr int di = Direction == 1 ? 1 : 0;
+  constexpr int dj = Direction == 0 ? 1 : 0;
+  const auto z_face = [&] (const int kk) {
+    return amrex::Real(0.25) *
+           (z_nd(i, j, kk) + z_nd(i + di, j + dj, kk) +
+            z_nd(i, j, kk + 1) + z_nd(i + di, j + dj, kk + 1));
+  };
+  return amrex::Real(1.0) / (z_face(k + 1) - z_face(k - 1));
+}
+
+/**
  * Terrain x-face raw diffusion flux, including ERF's x-face map factor.
  * `coeff` is the already selected effective face coefficient. Prescribed
  * surface flux replacement is boundary policy and is intentionally outside
- * this geometry primitive.
+ * this geometry primitive. At an open domain face (ext_dir_lo / ext_dir_hi,
+ * from ScalarDiffusionLateralExtDir) the ghost column holds the face trace:
+ * the x derivative takes the one-sided stencil against it, and the vertical
+ * derivative in the cross term is the trace's own, over the face's own height
+ * spacing (TerrainFaceHeightSpacingInv).
  */
 AMREX_GPU_HOST_DEVICE AMREX_FORCE_INLINE amrex::Real
 TerrainScalarDiffusionFluxAtIFace (
@@ -332,25 +432,42 @@ TerrainScalarDiffusionFluxAtIFace (
   const amrex::Array4<const amrex::Real>& z_nd,
   const amrex::Array4<const amrex::Real>& z_cc,
   const amrex::GpuArray<amrex::Real, AMREX_SPACEDIM>& cellSizeInv,
-  const amrex::Array4<const amrex::Real>& mf_ux) noexcept
+  const amrex::Array4<const amrex::Real>& mf_ux,
+  const bool ext_dir_lo,
+  const bool ext_dir_hi) noexcept
 {
   const amrex::Real h_xi = Compute_h_xi_AtIface(i, j, k, cellSizeInv, z_nd);
   const amrex::Real idz_hi =
     amrex::Real(1.0) / (z_cc(i, j, k + 1) - z_cc(i, j, k - 1));
   const amrex::Real idz_lo =
     amrex::Real(1.0) / (z_cc(i - 1, j, k + 1) - z_cc(i - 1, j, k - 1));
-  const amrex::Real grad_z =
-    amrex::Real(0.5) * (scalar(i, j, k + 1, scalar_comp) * idz_hi +
-                        scalar(i - 1, j, k + 1, scalar_comp) * idz_lo -
-                        scalar(i, j, k - 1, scalar_comp) * idz_hi -
-                        scalar(i - 1, j, k - 1, scalar_comp) * idz_lo);
+  // At an open domain face the ghost column holds the face trace, so the
+  // vertical derivative along the face is that trace's own, over the face's
+  // height spacing; elsewhere it is the average of the two columns.
+  amrex::Real grad_z;
+  if (ext_dir_lo) {
+    grad_z = (scalar(i - 1, j, k + 1, scalar_comp) -
+              scalar(i - 1, j, k - 1, scalar_comp)) *
+             TerrainFaceHeightSpacingInv<0>(z_nd, i, j, k);
+  } else if (ext_dir_hi) {
+    grad_z = (scalar(i, j, k + 1, scalar_comp) -
+              scalar(i, j, k - 1, scalar_comp)) *
+             TerrainFaceHeightSpacingInv<0>(z_nd, i, j, k);
+  } else {
+    grad_z =
+      amrex::Real(0.5) * (scalar(i, j, k + 1, scalar_comp) * idz_hi +
+                          scalar(i - 1, j, k + 1, scalar_comp) * idz_lo -
+                          scalar(i, j, k - 1, scalar_comp) * idz_hi -
+                          scalar(i - 1, j, k - 1, scalar_comp) * idz_lo);
+  }
   const amrex::Real grad_xi =
-    cellSizeInv[0] *
-    (scalar(i, j, k, scalar_comp) - scalar(i - 1, j, k, scalar_comp));
+    cellSizeInv[0] * ScalarDiffusionHorizontalDelta<0>(
+      scalar, scalar_comp, i, j, k, ext_dir_lo, ext_dir_hi);
   return ScalarDiffusionFlux_Tx(coeff, mf_ux(i, j, 0), grad_xi, h_xi, grad_z);
 }
 
-/** Terrain y-face raw diffusion flux, including ERF's y-face map factor. */
+/** Terrain y-face raw diffusion flux, including ERF's y-face map factor; open
+ * domain faces as in TerrainScalarDiffusionFluxAtIFace. */
 AMREX_GPU_HOST_DEVICE AMREX_FORCE_INLINE amrex::Real
 TerrainScalarDiffusionFluxAtJFace (
   const amrex::Array4<const amrex::Real>& scalar,
@@ -362,21 +479,37 @@ TerrainScalarDiffusionFluxAtJFace (
   const amrex::Array4<const amrex::Real>& z_nd,
   const amrex::Array4<const amrex::Real>& z_cc,
   const amrex::GpuArray<amrex::Real, AMREX_SPACEDIM>& cellSizeInv,
-  const amrex::Array4<const amrex::Real>& mf_vy) noexcept
+  const amrex::Array4<const amrex::Real>& mf_vy,
+  const bool ext_dir_lo,
+  const bool ext_dir_hi) noexcept
 {
   const amrex::Real h_eta = Compute_h_eta_AtJface(i, j, k, cellSizeInv, z_nd);
   const amrex::Real idz_hi =
     amrex::Real(1.0) / (z_cc(i, j, k + 1) - z_cc(i, j, k - 1));
   const amrex::Real idz_lo =
     amrex::Real(1.0) / (z_cc(i, j - 1, k + 1) - z_cc(i, j - 1, k - 1));
-  const amrex::Real grad_z =
-    amrex::Real(0.5) * (scalar(i, j, k + 1, scalar_comp) * idz_hi +
-                        scalar(i, j - 1, k + 1, scalar_comp) * idz_lo -
-                        scalar(i, j, k - 1, scalar_comp) * idz_hi -
-                        scalar(i, j - 1, k - 1, scalar_comp) * idz_lo);
+  // At an open domain face the ghost column holds the face trace, so the
+  // vertical derivative along the face is that trace's own, over the face's
+  // height spacing; elsewhere it is the average of the two columns.
+  amrex::Real grad_z;
+  if (ext_dir_lo) {
+    grad_z = (scalar(i, j - 1, k + 1, scalar_comp) -
+              scalar(i, j - 1, k - 1, scalar_comp)) *
+             TerrainFaceHeightSpacingInv<1>(z_nd, i, j, k);
+  } else if (ext_dir_hi) {
+    grad_z = (scalar(i, j, k + 1, scalar_comp) -
+              scalar(i, j, k - 1, scalar_comp)) *
+             TerrainFaceHeightSpacingInv<1>(z_nd, i, j, k);
+  } else {
+    grad_z =
+      amrex::Real(0.5) * (scalar(i, j, k + 1, scalar_comp) * idz_hi +
+                          scalar(i, j - 1, k + 1, scalar_comp) * idz_lo -
+                          scalar(i, j, k - 1, scalar_comp) * idz_hi -
+                          scalar(i, j - 1, k - 1, scalar_comp) * idz_lo);
+  }
   const amrex::Real grad_eta =
-    cellSizeInv[1] *
-    (scalar(i, j, k, scalar_comp) - scalar(i, j - 1, k, scalar_comp));
+    cellSizeInv[1] * ScalarDiffusionHorizontalDelta<1>(
+      scalar, scalar_comp, i, j, k, ext_dir_lo, ext_dir_hi);
   return ScalarDiffusionFlux_Ty(coeff, mf_vy(i, j, 0), grad_eta, h_eta, grad_z);
 }
 
@@ -696,18 +829,9 @@ BuildScalarDiffusionFluxes_N_Impl (
       MultiplyMolecularByDensity, AddTurbulence>(
       density, rho_comp, mu_turb, coefficients, i, j, k, 1, 0, 0,
       coefficients.eddy_h_comp);
-    const bool ext_lo =
-      ((bc_ptr[bc_comp].lo(0) == ERFBCType::ext_dir) ||
-       (bc_ptr[bc_comp].lo(0) == ERFBCType::ext_dir_prim) ||
-       (bc_ptr[bc_comp].lo(0) == ERFBCType::ext_dir_upwind &&
-        u(dom_lo.x, j, k) >= Real(0.0))) &&
-      i == dom_lo.x;
-    const bool ext_hi =
-      ((bc_ptr[bc_comp].hi(0) == ERFBCType::ext_dir) ||
-       (bc_ptr[bc_comp].hi(0) == ERFBCType::ext_dir_prim) ||
-       (bc_ptr[bc_comp].hi(0) == ERFBCType::ext_dir_upwind &&
-        u(dom_hi.x + 1, j, k) <= Real(0.0))) &&
-      i == dom_hi.x + 1;
+    bool ext_lo, ext_hi;
+    ScalarDiffusionLateralExtDir<0>(bc_ptr[bc_comp], u, i, j, k, dom_lo, dom_hi,
+                                    ext_lo, ext_hi);
     const bool on_surface =
       (surface.xlo && i == dom_lo.x) ||
       (surface.xhi && i == dom_hi.x + 1);
@@ -734,18 +858,9 @@ BuildScalarDiffusionFluxes_N_Impl (
       MultiplyMolecularByDensity, AddTurbulence>(
       density, rho_comp, mu_turb, coefficients, i, j, k, 0, 1, 0,
       coefficients.eddy_h_comp);
-    const bool ext_lo =
-      ((bc_ptr[bc_comp].lo(1) == ERFBCType::ext_dir) ||
-       (bc_ptr[bc_comp].lo(1) == ERFBCType::ext_dir_prim) ||
-       (bc_ptr[bc_comp].lo(1) == ERFBCType::ext_dir_upwind &&
-        v(i, dom_lo.y, k) >= Real(0.0))) &&
-      j == dom_lo.y;
-    const bool ext_hi =
-      ((bc_ptr[bc_comp].hi(1) == ERFBCType::ext_dir) ||
-       (bc_ptr[bc_comp].hi(1) == ERFBCType::ext_dir_prim) ||
-       (bc_ptr[bc_comp].hi(1) == ERFBCType::ext_dir_upwind &&
-        v(i, dom_hi.y + 1, k) <= Real(0.0))) &&
-      j == dom_hi.y + 1;
+    bool ext_lo, ext_hi;
+    ScalarDiffusionLateralExtDir<1>(bc_ptr[bc_comp], v, i, j, k, dom_lo, dom_hi,
+                                    ext_lo, ext_hi);
     const bool on_surface =
       (surface.ylo && j == dom_lo.y) ||
       (surface.yhi && j == dom_hi.y + 1);
@@ -859,6 +974,8 @@ BuildScalarDiffusionFluxes_S_Impl (
   const amrex::Real* dz,
   const int klo,
   const int khi,
+  const amrex::Array4<const amrex::Real>& u,
+  const amrex::Array4<const amrex::Real>& v,
   const amrex::Array4<const amrex::Real>& mf_ux,
   const amrex::Array4<const amrex::Real>& mf_uy,
   const amrex::Array4<const amrex::Real>& mf_vx,
@@ -894,11 +1011,15 @@ BuildScalarDiffusionFluxes_S_Impl (
     const bool on_surface =
       (surface.xlo && i == dom_lo.x) ||
       (surface.xhi && i == dom_hi.x + 1);
+    bool ext_lo, ext_hi;
+    ScalarDiffusionLateralExtDir<0>(bc_ptr[bc_comp], u, i, j, k, dom_lo, dom_hi,
+                                    ext_lo, ext_hi);
     if (on_surface && prescribed.use_x_on_side) {
       xflux(i, j, k, flux_comp) = prescribed.x(i, j, k, prescribed.x_comp);
     } else {
       xflux(i, j, k, flux_comp) = ScalarDiffusionFlux_S_Horizontal<0>(
-        scalar, scalar_comp, i, j, k, coeff, dx_inv, mf_ux(i, j, 0));
+        scalar, scalar_comp, i, j, k, coeff, dx_inv, mf_ux(i, j, 0),
+        ext_lo, ext_hi);
     }
   });
 
@@ -910,11 +1031,15 @@ BuildScalarDiffusionFluxes_S_Impl (
     const bool on_surface =
       (surface.ylo && j == dom_lo.y) ||
       (surface.yhi && j == dom_hi.y + 1);
+    bool ext_lo, ext_hi;
+    ScalarDiffusionLateralExtDir<1>(bc_ptr[bc_comp], v, i, j, k, dom_lo, dom_hi,
+                                    ext_lo, ext_hi);
     if (on_surface && prescribed.use_y_on_side) {
       yflux(i, j, k, flux_comp) = prescribed.y(i, j, k, prescribed.y_comp);
     } else {
       yflux(i, j, k, flux_comp) = ScalarDiffusionFlux_S_Horizontal<1>(
-        scalar, scalar_comp, i, j, k, coeff, dy_inv, mf_vy(i, j, 0));
+        scalar, scalar_comp, i, j, k, coeff, dy_inv, mf_vy(i, j, 0),
+        ext_lo, ext_hi);
     }
   });
 
@@ -934,8 +1059,9 @@ BuildScalarDiffusionFluxes_S_Impl (
     const bool on_surface =
       (surface.zlo && k == dom_lo.z) ||
       (surface.zhi && k == dom_hi.z + 1);
+    const bool periodic_z = (bc_ptr[bc_comp].lo(2) == ERFBCType::int_dir);
     const Real grad = StretchedScalarGradient(
-      scalar, scalar_comp, i, j, k, dz, klo, khi, ext_lo, ext_hi);
+      scalar, scalar_comp, i, j, k, dz, klo, khi, ext_lo, ext_hi, periodic_z);
     if (on_surface && prescribed.use_z_on_side) {
       zflux(i, j, k, flux_comp) = prescribed.z(i, j, k, prescribed.z_comp);
     } else if (on_surface) {
@@ -970,6 +1096,8 @@ BuildScalarDiffusionFluxes_S (
   const amrex::Real* dz,
   const int klo,
   const int khi,
+  const amrex::Array4<const amrex::Real>& u,
+  const amrex::Array4<const amrex::Real>& v,
   const amrex::Array4<const amrex::Real>& mf_ux,
   const amrex::Array4<const amrex::Real>& mf_uy,
   const amrex::Array4<const amrex::Real>& mf_vx,
@@ -981,21 +1109,21 @@ BuildScalarDiffusionFluxes_S (
   if (mode.molecular_is_kinematic) {
     if (mode.add_turbulence) {
       BuildScalarDiffusionFluxes_S_Impl<true, true>(
-        bx, domain, field, policy, dx_inv, dy_inv, dz, klo, khi, mf_ux,
-        mf_uy, mf_vx, mf_vy, bc_ptr, bc_comp);
+        bx, domain, field, policy, dx_inv, dy_inv, dz, klo, khi, u, v,
+        mf_ux, mf_uy, mf_vx, mf_vy, bc_ptr, bc_comp);
     } else {
       BuildScalarDiffusionFluxes_S_Impl<true, false>(
-        bx, domain, field, policy, dx_inv, dy_inv, dz, klo, khi, mf_ux,
-        mf_uy, mf_vx, mf_vy, bc_ptr, bc_comp);
+        bx, domain, field, policy, dx_inv, dy_inv, dz, klo, khi, u, v,
+        mf_ux, mf_uy, mf_vx, mf_vy, bc_ptr, bc_comp);
     }
   } else if (mode.add_turbulence) {
     BuildScalarDiffusionFluxes_S_Impl<false, true>(
-      bx, domain, field, policy, dx_inv, dy_inv, dz, klo, khi, mf_ux,
-      mf_uy, mf_vx, mf_vy, bc_ptr, bc_comp);
+      bx, domain, field, policy, dx_inv, dy_inv, dz, klo, khi, u, v,
+      mf_ux, mf_uy, mf_vx, mf_vy, bc_ptr, bc_comp);
   } else {
     BuildScalarDiffusionFluxes_S_Impl<false, false>(
-      bx, domain, field, policy, dx_inv, dy_inv, dz, klo, khi, mf_ux,
-      mf_uy, mf_vx, mf_vy, bc_ptr, bc_comp);
+      bx, domain, field, policy, dx_inv, dy_inv, dz, klo, khi, u, v,
+      mf_ux, mf_uy, mf_vx, mf_vy, bc_ptr, bc_comp);
   }
 }
 
@@ -1006,10 +1134,13 @@ BuildScalarDiffusionFluxes_T_Impl (
   const amrex::Box& domain,
   const ScalarDiffusionFieldViews& field,
   const ScalarDiffusionFluxPolicy& policy,
+  const ScalarDiffusionCoefficients& vertical_coefficients,
   const bool rotate,
   const amrex::Array4<const amrex::Real>& z_nd,
   const amrex::Array4<const amrex::Real>& z_cc,
   const amrex::GpuArray<amrex::Real, AMREX_SPACEDIM>& cellSizeInv,
+  const amrex::Array4<const amrex::Real>& u,
+  const amrex::Array4<const amrex::Real>& v,
   const amrex::Array4<const amrex::Real>& mf_ux,
   const amrex::Array4<const amrex::Real>& mf_vy,
   const amrex::BCRec* bc_ptr,
@@ -1027,6 +1158,7 @@ BuildScalarDiffusionFluxes_T_Impl (
   if (ybx.bigEnd(2) != dom_hi.z) ybx.growHi(2, 1);
 
   const auto coefficients = policy.coefficients;
+  const auto vertical = vertical_coefficients;
   const auto prescribed = policy.prescribed;
   const auto diagnostic = policy.diagnostic;
   const auto surface = policy.surface;
@@ -1056,8 +1188,12 @@ BuildScalarDiffusionFluxes_T_Impl (
     } else if (on_bottom_z && prescribed.use_x_on_bottom_z) {
       xflux(i, j, k, flux_comp) = prescribed.x(i, j, 0, prescribed.x_comp);
     } else {
+      bool ext_lo, ext_hi;
+      ScalarDiffusionLateralExtDir<0>(bc_ptr[bc_comp], u, i, j, k, dom_lo,
+                                      dom_hi, ext_lo, ext_hi);
       xflux(i, j, k, flux_comp) = TerrainScalarDiffusionFluxAtIFace(
-        scalar, scalar_comp, coeff, i, j, k, z_nd, z_cc, cellSizeInv, mf_ux);
+        scalar, scalar_comp, coeff, i, j, k, z_nd, z_cc, cellSizeInv, mf_ux,
+        ext_lo, ext_hi);
     }
   });
 
@@ -1077,16 +1213,20 @@ BuildScalarDiffusionFluxes_T_Impl (
     } else if (on_bottom_z && prescribed.use_y_on_bottom_z) {
       yflux(i, j, k, flux_comp) = prescribed.y(i, j, 0, prescribed.y_comp);
     } else {
+      bool ext_lo, ext_hi;
+      ScalarDiffusionLateralExtDir<1>(bc_ptr[bc_comp], v, i, j, k, dom_lo,
+                                      dom_hi, ext_lo, ext_hi);
       yflux(i, j, k, flux_comp) = TerrainScalarDiffusionFluxAtJFace(
-        scalar, scalar_comp, coeff, i, j, k, z_nd, z_cc, cellSizeInv, mf_vy);
+        scalar, scalar_comp, coeff, i, j, k, z_nd, z_cc, cellSizeInv, mf_vy,
+        ext_lo, ext_hi);
     }
   });
 
   ParallelFor(zbx, [=] AMREX_GPU_DEVICE(int i, int j, int k) noexcept {
     const Real coeff = ScalarDiffusionFaceCoefficient<
       MultiplyMolecularByDensity, AddTurbulence>(
-      density, rho_comp, mu_turb, coefficients, i, j, k, 0, 0, 1,
-      coefficients.eddy_v_comp);
+      density, rho_comp, mu_turb, vertical, i, j, k, 0, 0, 1,
+      vertical.eddy_v_comp);
     const bool ext_lo =
       ((bc_ptr[bc_comp].lo(2) == ERFBCType::ext_dir) ||
        (bc_ptr[bc_comp].lo(2) == ERFBCType::ext_dir_prim)) &&
@@ -1115,8 +1255,57 @@ BuildScalarDiffusionFluxes_T_Impl (
   });
 }
 
-/** Build all native terrain-grid face fluxes, including the grown horizontal
- * face regions needed by the mapped z-face transfer. */
+/**
+ * Build all native terrain-grid face fluxes, including the grown horizontal
+ * face regions needed by the mapped z-face transfer. The x and y faces read
+ * policy.coefficients and the z faces read `vertical_coefficients` (its
+ * molecular coefficient and eddy_v_comp). Each raw flux carries the
+ * coefficient of its own direction before the single terrain mapping, whose
+ * vertical transfer then combines both. A pass that gives every raw flux the
+ * vertical coefficient does not produce that transfer, even with K_v = 0.
+ */
+inline void
+BuildScalarDiffusionFluxes_T (
+  const amrex::Box& bx,
+  const amrex::Box& domain,
+  const ScalarDiffusionFieldViews& field,
+  const ScalarDiffusionFluxPolicy& policy,
+  const ScalarDiffusionCoefficients& vertical_coefficients,
+  const bool rotate,
+  const amrex::Array4<const amrex::Real>& z_nd,
+  const amrex::Array4<const amrex::Real>& z_cc,
+  const amrex::GpuArray<amrex::Real, AMREX_SPACEDIM>& cellSizeInv,
+  const amrex::Array4<const amrex::Real>& u,
+  const amrex::Array4<const amrex::Real>& v,
+  const amrex::Array4<const amrex::Real>& mf_ux,
+  const amrex::Array4<const amrex::Real>& mf_vy,
+  const amrex::BCRec* bc_ptr,
+  const int bc_comp)
+{
+  const auto mode = policy.coefficient_mode;
+  const auto& vertical = vertical_coefficients;
+  if (mode.molecular_is_kinematic) {
+    if (mode.add_turbulence) {
+      BuildScalarDiffusionFluxes_T_Impl<true, true>(
+        bx, domain, field, policy, vertical, rotate, z_nd, z_cc, cellSizeInv,
+        u, v, mf_ux, mf_vy, bc_ptr, bc_comp);
+    } else {
+      BuildScalarDiffusionFluxes_T_Impl<true, false>(
+        bx, domain, field, policy, vertical, rotate, z_nd, z_cc, cellSizeInv,
+        u, v, mf_ux, mf_vy, bc_ptr, bc_comp);
+    }
+  } else if (mode.add_turbulence) {
+    BuildScalarDiffusionFluxes_T_Impl<false, true>(
+      bx, domain, field, policy, vertical, rotate, z_nd, z_cc, cellSizeInv,
+      u, v, mf_ux, mf_vy, bc_ptr, bc_comp);
+  } else {
+    BuildScalarDiffusionFluxes_T_Impl<false, false>(
+      bx, domain, field, policy, vertical, rotate, z_nd, z_cc, cellSizeInv,
+      u, v, mf_ux, mf_vy, bc_ptr, bc_comp);
+  }
+}
+
+/** As above, with policy.coefficients on every face. */
 inline void
 BuildScalarDiffusionFluxes_T (
   const amrex::Box& bx,
@@ -1127,31 +1316,16 @@ BuildScalarDiffusionFluxes_T (
   const amrex::Array4<const amrex::Real>& z_nd,
   const amrex::Array4<const amrex::Real>& z_cc,
   const amrex::GpuArray<amrex::Real, AMREX_SPACEDIM>& cellSizeInv,
+  const amrex::Array4<const amrex::Real>& u,
+  const amrex::Array4<const amrex::Real>& v,
   const amrex::Array4<const amrex::Real>& mf_ux,
   const amrex::Array4<const amrex::Real>& mf_vy,
   const amrex::BCRec* bc_ptr,
   const int bc_comp)
 {
-  const auto mode = policy.coefficient_mode;
-  if (mode.molecular_is_kinematic) {
-    if (mode.add_turbulence) {
-      BuildScalarDiffusionFluxes_T_Impl<true, true>(
-        bx, domain, field, policy, rotate, z_nd, z_cc, cellSizeInv, mf_ux,
-        mf_vy, bc_ptr, bc_comp);
-    } else {
-      BuildScalarDiffusionFluxes_T_Impl<true, false>(
-        bx, domain, field, policy, rotate, z_nd, z_cc, cellSizeInv, mf_ux,
-        mf_vy, bc_ptr, bc_comp);
-    }
-  } else if (mode.add_turbulence) {
-    BuildScalarDiffusionFluxes_T_Impl<false, true>(
-      bx, domain, field, policy, rotate, z_nd, z_cc, cellSizeInv, mf_ux,
-      mf_vy, bc_ptr, bc_comp);
-  } else {
-    BuildScalarDiffusionFluxes_T_Impl<false, false>(
-      bx, domain, field, policy, rotate, z_nd, z_cc, cellSizeInv, mf_ux,
-      mf_vy, bc_ptr, bc_comp);
-  }
+  BuildScalarDiffusionFluxes_T(bx, domain, field, policy, policy.coefficients,
+                               rotate, z_nd, z_cc, cellSizeInv, u, v, mf_ux, mf_vy,
+                               bc_ptr, bc_comp);
 }
 
 /**
@@ -1570,6 +1744,79 @@ ScaleScalarDiffusionVerticalFlux (
   amrex::ParallelFor(zbx, [=] AMREX_GPU_DEVICE(int i, int j, int k) noexcept {
     raw_Fz(i, j, k, flux_comp) *= explicit_fac;
   });
+}
+
+/**
+ * Add the nonlocal PBL countergradient flux +rhoAlpha * gamma to raw F_z on interior
+ * z/zeta faces (dom_klo < k <= dom_khi).  Because gamma does not depend on the unknown
+ * scalar, the full flux (factor 1) is added here in the explicit vertical flux rather
+ * than split across the implicit vertical solve and reflux reconstruction.
+ *
+ * Domain bottom and top faces carry no countergradient flux (surface layer / BC below,
+ * lid above), and a closed immersed wall face (wall_face == 0) carries none either;
+ * nonzero wall_face values on the face above a partial wall cell are finite-difference
+ * derivative spacing factors (dz/dz_eff) and do not scale this non-derivative flux.
+ */
+template <bool MultiplyMolecularByDensity, bool AddTurbulence>
+inline void
+AddScalarCountergradientVerticalFlux_Impl (
+  const amrex::Box& zbx,
+  const amrex::Box& domain,
+  const ScalarDiffusionFieldViews& field,
+  const ScalarDiffusionCoefficients& coefficients,
+  const int eddy_cg_comp,
+  const amrex::Array4<const amrex::Real>& wall_face)
+{
+  using namespace amrex;
+  const int dom_klo = domain.smallEnd(2);
+  const int dom_khi = domain.bigEnd(2);
+  const auto density = field.density;
+  const auto mu_turb = field.mu_turb;
+  const auto zflux = field.zflux;
+  const int rho_comp = field.rho_comp;
+  const int flux_comp = field.flux_comp;
+  ParallelFor(zbx, [=] AMREX_GPU_DEVICE(int i, int j, int k) noexcept {
+    if (k <= dom_klo || k > dom_khi) { return; }
+    if (wall_face && wall_face.contains(i, j, k) && wall_face(i, j, k) == Real(0.0)) {
+      return;
+    }
+    const Real rhoAlpha = ScalarDiffusionFaceCoefficient<
+      MultiplyMolecularByDensity, AddTurbulence>(
+      density, rho_comp, mu_turb, coefficients, i, j, k, 0, 0, 1,
+      coefficients.eddy_v_comp);
+    const Real gam_face = Real(0.5) *
+      (mu_turb(i, j, k, eddy_cg_comp) + mu_turb(i, j, k - 1, eddy_cg_comp));
+    zflux(i, j, k, flux_comp) += rhoAlpha * gam_face;
+  });
+}
+
+/** Dispatch AddScalarCountergradientVerticalFlux_Impl on the coefficient mode. */
+inline void
+AddScalarCountergradientVerticalFlux (
+  const amrex::Box& zbx,
+  const amrex::Box& domain,
+  const ScalarDiffusionFieldViews& field,
+  const ScalarDiffusionFluxPolicy& policy,
+  const int eddy_cg_comp,
+  const amrex::Array4<const amrex::Real>& wall_face = {})
+{
+  if (!field.mu_turb) { return; }
+  const auto mode = policy.coefficient_mode;
+  if (mode.molecular_is_kinematic) {
+    if (mode.add_turbulence) {
+      AddScalarCountergradientVerticalFlux_Impl<true, true>(
+        zbx, domain, field, policy.coefficients, eddy_cg_comp, wall_face);
+    } else {
+      AddScalarCountergradientVerticalFlux_Impl<true, false>(
+        zbx, domain, field, policy.coefficients, eddy_cg_comp, wall_face);
+    }
+  } else if (mode.add_turbulence) {
+    AddScalarCountergradientVerticalFlux_Impl<false, true>(
+      zbx, domain, field, policy.coefficients, eddy_cg_comp, wall_face);
+  } else {
+    AddScalarCountergradientVerticalFlux_Impl<false, false>(
+      zbx, domain, field, policy.coefficients, eddy_cg_comp, wall_face);
+  }
 }
 
 

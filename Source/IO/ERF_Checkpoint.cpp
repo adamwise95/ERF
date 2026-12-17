@@ -5,12 +5,14 @@
 #include <iostream>
 #include "ERF_Constants.H"
 #include <fstream>
+#include <iterator>
 #include <cmath>
 #include <sstream>
 #include <vector>
 #include <string>
 
 #include "ERF.H"
+#include "ERF_ReadFromWRFInput.H"
 #include "AMReX_ParmParse.H"
 #include "AMReX_PlotFileUtil.H"
 #include "ERF_ReadFromERFBdy.H"
@@ -18,10 +20,16 @@
 #include "ERF_IntervalMeansCheckpoint.H"
 #include "ERF_CheckpointSurfaceTemperature.H"
 #include "ERF_CheckpointLsmData.H"
+#include "ERF_CheckpointLandmask.H"
+#include "ERF_PlanarBoundary.H"
 #include "ERF_ReadCheckpointMF.H"
+#include "ERF_SBMAMRFluxRegister.H"
+#include "ERF_SBMAMRTime.H"
 #include "ERF_SBMStateManager.H"
 #include "ERF_SBMRestart.H"
 #include "ERF_SBMTransport.H"
+#include "ERF_SurfaceTemperature.H"
+#include "ERF_TerrainMetrics.H"
 
 using namespace amrex;
 
@@ -30,13 +38,11 @@ namespace
 
 bool provenance_warning_emitted = false;
 
-constexpr const char* surface_temperature_contract_file =
-    "surface_temperature_contract";
-
 void
 write_surface_temperature_contract (const std::string& checkpointname)
 {
-    const std::string filename = checkpointname + "/" + surface_temperature_contract_file;
+    const std::string filename = checkpointname + "/" +
+                                 erf_checkpoint_surface_temperature::contract_file_name;
     std::ofstream output(filename, std::ofstream::out |
                                    std::ofstream::trunc |
                                    std::ofstream::binary);
@@ -44,94 +50,6 @@ write_surface_temperature_contract (const std::string& checkpointname)
         amrex::FileOpenFailed(filename);
     }
     erf_checkpoint_surface_temperature::write_contract_version(output);
-}
-
-void
-validate_surface_temperature_contract (const std::string& checkpointname,
-                                       const int finest_level)
-{
-    const std::string marker_name = checkpointname + "/" + surface_temperature_contract_file;
-    const bool marker_present = amrex::FileExists(marker_name);
-
-    if (marker_present) {
-        amrex::Vector<char> marker_chars;
-        amrex::ParallelDescriptor::ReadAndBcastFile(marker_name, marker_chars);
-        std::istringstream marker_stream(std::string(marker_chars.dataPtr()),
-                                          std::istringstream::in);
-        int version = 0;
-        const auto status = erf_checkpoint_surface_temperature::read_contract_version(
-            marker_stream, version);
-        if (status == erf_checkpoint_surface_temperature::ContractReadStatus::Malformed) {
-            amrex::Abort("Malformed surface-temperature contract marker in '" + marker_name + "'");
-        }
-        if (status == erf_checkpoint_surface_temperature::ContractReadStatus::UnknownVersion) {
-            amrex::Abort("Unsupported surface-temperature contract version " +
-                         std::to_string(version) + " in '" + marker_name + "'");
-        }
-        return;
-    }
-
-    const int legacy_level = erf_checkpoint_surface_temperature::first_legacy_surface_temperature_level(
-        checkpointname, finest_level);
-    if (legacy_level < 0) {
-        return;
-    }
-
-    const std::string job_info_name = checkpointname + "/job_info";
-    erf_checkpoint_surface_temperature::LegacyInitType legacy_init_type =
-        erf_checkpoint_surface_temperature::LegacyInitType::Unknown;
-    if (amrex::FileExists(job_info_name)) {
-        amrex::Vector<char> job_info_chars;
-        amrex::ParallelDescriptor::ReadAndBcastFile(job_info_name, job_info_chars);
-        std::istringstream job_info_stream(std::string(job_info_chars.dataPtr()),
-                                            std::istringstream::in);
-        legacy_init_type =
-            erf_checkpoint_surface_temperature::parse_legacy_init_type_from_job_info(
-                job_info_stream);
-    }
-
-    if (legacy_init_type == erf_checkpoint_surface_temperature::LegacyInitType::Unknown) {
-        amrex::ParmParse pp_erf("erf");
-        constexpr const char* key = "legacy_surface_temperature_init_type";
-        if (pp_erf.countval(key) > 0) {
-            std::string asserted_source;
-            pp_erf.get(key, asserted_source);
-            const auto asserted_type =
-                erf_checkpoint_surface_temperature::parse_legacy_init_type_value(asserted_source);
-            if (asserted_type == erf_checkpoint_surface_temperature::LegacyInitType::Unknown) {
-                amrex::Abort("Invalid erf." + std::string(key) + " value '" + asserted_source +
-                             "'; accepted values are WRFInput and Metgrid (case-insensitive).");
-            }
-            legacy_init_type = asserted_type;
-            if (asserted_type == erf_checkpoint_surface_temperature::LegacyInitType::WRFInput) {
-                amrex::Print() << "WARNING: checkpoint '" << checkpointname
-                               << "' has no usable legacy surface-temperature provenance; "
-                               << "trusting the explicit erf." << key
-                               << " = WRFInput assertion.\n";
-            }
-        }
-    }
-
-    const auto compatibility =
-        erf_checkpoint_surface_temperature::classify_legacy_surface_temperature_checkpoint(
-            false, true, legacy_init_type);
-    if (compatibility ==
-        erf_checkpoint_surface_temperature::LegacySurfaceTemperatureCompatibility::UnsafeMetgrid) {
-        amrex::Abort("Legacy Metgrid checkpoint '" + checkpointname +
-                     "' contains SST_0/TSK_0 at AMR level " + std::to_string(legacy_level) +
-                     " without a surface-temperature contract marker; the legacy absolute-"
-                     "temperature arrays cannot be safely restored as the current potential-"
-                     "temperature representation.");
-    }
-    if (compatibility ==
-        erf_checkpoint_surface_temperature::LegacySurfaceTemperatureCompatibility::UnknownProvenance) {
-        amrex::Abort("Markerless checkpoint '" + checkpointname +
-                     "' contains SST_0/TSK_0 at AMR level " + std::to_string(legacy_level) +
-                     ", but the original initialization source cannot be established from checkpoint job_info. "
-                     "If and only if the old checkpoint was written from WRFInput, set "
-                     "erf.legacy_surface_temperature_init_type = WRFInput; legacy Metgrid arrays "
-                     "cannot be repaired from checkpoint contents.");
-    }
 }
 
 } // namespace
@@ -182,14 +100,44 @@ ERF::WriteCheckpointFile () const
     PreBuildDirectorHierarchy(checkpointname, "Level_", nlevels, true);
 
     if (sbm_state_manager) {
+        // A checkpoint holds one accepted spectrum per level, so it may only be
+        // written at a synchronized instant with no partial step or reflux.
+        for (int lev = 0; lev <= finest_level; ++lev) {
+            const bool at_level_time = sbm_state_manager->is_defined(lev) &&
+                sbm_state_manager->new_valid(lev) &&
+                erf_sbm::level_time_matches(sbm_state_manager->new_time(lev),
+                                            t_new[lev], dt[lev]);
+            AMREX_ALWAYS_ASSERT_WITH_MESSAGE(
+                at_level_time && !sbm_state_manager->step_active(lev),
+                "SBM checkpoint requires a synchronized accepted spectrum on every level");
+        }
+        for (const auto& flux_register : sbm_amr_flux_regs) {
+            AMREX_ALWAYS_ASSERT_WITH_MESSAGE(
+                !flux_register || !flux_register->has_outstanding_amount(),
+                "SBM checkpoint requires every interface reflux amount to be consumed");
+        }
         const std::string schema_file = checkpointname + "/SBM_Schema";
+        const auto& boundaries = sbm_transport->physical_boundaries();
         if (ParallelDescriptor::IOProcessor()) {
             std::ofstream schema(schema_file, std::ofstream::out |
                                               std::ofstream::trunc |
                                               std::ofstream::binary);
             if (!schema.good()) FileOpenFailed(schema_file);
-            schema << erf_sbm::restart_schema(sbm_state_manager->layout());
+            schema << erf_sbm::restart_schema(sbm_state_manager->layout(),
+                                              boundaries.identity(),
+                                              erf_sbm::particle_mixing_schema(
+                                                  sbm_transport->particle_mixing(), boundaries,
+                                                  sbm_transport->mixing_mesh()));
             if (!schema.good()) FileOpenFailed(schema_file);
+            if (!boundaries.all_periodic()) {
+                const std::string ledger_file = checkpointname + "/SBM_BoundaryLedger";
+                std::ofstream ledger(ledger_file, std::ofstream::out |
+                                                  std::ofstream::trunc |
+                                                  std::ofstream::binary);
+                if (!ledger.good()) FileOpenFailed(ledger_file);
+                ledger << sbm_transport->boundary_ledger().serialize();
+                if (!ledger.good()) FileOpenFailed(ledger_file);
+            }
         }
         ParallelDescriptor::Barrier();
     }
@@ -229,7 +177,8 @@ ERF::WriteCheckpointFile () const
        HeaderFile << ncomp_cons << "\n";
 
        // The passive-scalar block is compile-time (NSCALARS: the base scalar,
-       // plus smoke with ERF_USE_FIRE), so record it next to the header: a
+       // plus the dust scalars with ERF_ENABLE_DUST, plus smoke with
+       // ERF_USE_FIRE), so record it next to the header: a
        // reader built differently would otherwise shift every component after
        // it (and with a difference of one take the QKE backward-compatibility
        // path below).
@@ -316,6 +265,48 @@ ERF::WriteCheckpointFile () const
            }
        }
 
+       // The CFL limit of erf.fixed_dt (ERF::CheckFixedDtCFLLimit): erf.cfl, and per level the
+       // fixed dt and fixed fast dt given in the inputs and those the run reached (lower if the
+       // limit lowered them), so a restart with the same inputs continues with exactly the
+       // same dt and does not check the restored grids again
+       if (fixed_dt_cfl_limit && fixed_dt_input[0] > 0.0) {
+           std::string FixedDtFileName(checkpointname + "/fixed_dt_cfl_limit");
+           std::ofstream FixedDtFile;
+           FixedDtFile.open(FixedDtFileName.c_str(), std::ofstream::out   |
+                                                     std::ofstream::trunc |
+                                                     std::ofstream::binary);
+           if(! FixedDtFile.good()) {
+               FileOpenFailed(FixedDtFileName);
+           } else {
+               FixedDtFile.precision(17);
+               FixedDtFile << static_cast<double>(cfl) << " " << max_level+1 << "\n";
+               for (int lev = 0; lev <= max_level; ++lev) {
+                   FixedDtFile << fixed_dt_input[lev] << " " << fixed_fast_dt_input[lev] << " "
+                               << fixed_dt[lev]       << " " << fixed_fast_dt[lev]       << "\n";
+               }
+           }
+       }
+
+       // erf.beta_s raised during the run to the stability limit of the terrain
+       // (ERF::CheckBetaSStability).  The level that needed it may no longer exist on restart, and
+       // a moving terrain may since have flattened, so the raised value itself is kept, with the
+       // inputs it was raised from
+       if (solverChoice.auto_raise_beta_s && solverChoice.beta_s > solverChoice.beta_s_input) {
+           std::string BetaSFileName(checkpointname + "/raised_beta_s");
+           std::ofstream BetaSFile;
+           BetaSFile.open(BetaSFileName.c_str(), std::ofstream::out   |
+                                                 std::ofstream::trunc |
+                                                 std::ofstream::binary);
+           if(! BetaSFile.good()) {
+               FileOpenFailed(BetaSFileName);
+           } else {
+               BetaSFile.precision(17);
+               BetaSFile << static_cast<double>(solverChoice.beta_s_input)  << " "
+                         << static_cast<double>(solverChoice.beta_s_lambda) << " "
+                         << static_cast<double>(solverChoice.beta_s)        << "\n";
+           }
+       }
+
        // Persist the state of the exponential time filter used by the surface layer
        // when erf.most.time_average is on.  The plane and EB averaging policies hold
        // that state in the plane averages below; every policy needs the per-level
@@ -326,7 +317,8 @@ ERF::WriteCheckpointFile () const
        int n_faces = 0;
        for (OrientationIter oit; oit; ++oit) {
            Orientation ori = oit();
-           if (phys_bc_type[ori] == ERF_BC::surface_layer) {
+           const bool eb_surface_layer = static_cast<int>(ori) == Orientation::zlo() && use_eb_surface_layer();
+           if ((phys_bc_type[ori] == ERF_BC::surface_layer) || eb_surface_layer) {
                n_faces += 1;
            }
        }
@@ -419,7 +411,7 @@ ERF::WriteCheckpointFile () const
         MultiFab::Copy(zvel,vars_new[lev][Vars::zvel],0,0,1,0);
         VisMF::Write(zvel, MultiFabFileFullPrefix(lev, checkpointname, "Level_", "ZFace"));
 
-        if (solverChoice.anelastic[lev] == 1) {
+        if (solverChoice.compressibility_type[lev] != CompressibilityType::FullyCompressible) {
             MultiFab ppinc(grids[lev],dmap[lev],1,0);
             MultiFab::Copy(ppinc,pp_inc[lev],0,0,1,0);
             VisMF::Write(ppinc, MultiFabFileFullPrefix(lev, checkpointname, "Level_", "PP_Inc"));
@@ -435,6 +427,21 @@ ERF::WriteCheckpointFile () const
             MultiFab gpz(convert(grids[lev],IntVect(0,0,1)),dmap[lev],1,0);
             MultiFab::Copy(gpz,gradp[lev][GpVars::gpz],0,0,1,0);
             VisMF::Write(gpz, MultiFabFileFullPrefix(lev, checkpointname, "Level_", "Gpz"));
+        }
+
+        // Pseudo-incompressible: the upwind direction of the latest projection, with which the
+        // first stage after the restart advects the cell-centered scalars
+        if (pi_upw_dir[lev][0]) {
+            const char* names[AMREX_SPACEDIM] = {"PiUpwDirX", "PiUpwDirY", "PiUpwDirZ"};
+            for (int idim = 0; idim < AMREX_SPACEDIM; ++idim) {
+                VisMF::Write(*pi_upw_dir[lev][idim],
+                             MultiFabFileFullPrefix(lev, checkpointname, "Level_", names[idim]));
+            }
+        }
+        // ... and the non-advective tendency of (rho theta) of the latest stage, the Q of the
+        // constraint of the first projection after the restart
+        if (pi_src[lev]) {
+            VisMF::Write(*pi_src[lev], MultiFabFileFullPrefix(lev, checkpointname, "Level_", "PiSrc"));
         }
 
         // Surface momentum and scalar fluxes handed to an ocean model in
@@ -531,10 +538,12 @@ ERF::WriteCheckpointFile () const
         }
 #endif
 
-        // Two-stream radiation: the force-restore surface state
-        if (solverChoice.rad_type == RadiationType::TwoStream) {
-            two_stream_rad.write_checkpoint(lev, checkpointname);
+        // The force-restore ground of the surface energy balance
+        if (force_restore_land.active()) {
+            force_restore_land.write_checkpoint(lev, checkpointname);
         }
+        // With RRTMGP driving it, the down fluxes held since RRTMGP's last call
+        rrtmgp_land.write_checkpoint(lev, checkpointname);
 
         // Write the LSM data
         if (solverChoice.lsm_type != LandSurfaceType::None) {
@@ -589,6 +598,20 @@ ERF::WriteCheckpointFile () const
             VisMF::Write(mf_rad, amrex::MultiFabFileFullPrefix(lev, checkpointname, "Level_", "Qrad"));
         }
 
+        // The lagged microphysical heating (erf.lagged_mp_heating)
+        if (solverChoice.lagged_mp_heating && mp_heating[lev]) {
+            VisMF::Write(*mp_heating[lev], amrex::MultiFabFileFullPrefix(lev, checkpointname, "Level_", "MPHeating"));
+        }
+
+        // SHOC's carried state: its turbulence and buoyancy flux from its last call, and the
+        // cloud fraction radiation reads before its next one
+        if (native_shoc_driver[lev] && native_shoc_driver[lev]->has_carried_state()) {
+            MultiFab shoc_carried(grids[lev],dmap[lev],ShocDriver::NumCarried,0);
+            ShocDriver::set_carried_state_unknown(shoc_carried);
+            native_shoc_driver[lev]->get_carried_state(shoc_carried);
+            VisMF::Write(shoc_carried, MultiFabFileFullPrefix(lev, checkpointname, "Level_", "ShocCarried"));
+        }
+
         IntVect ng = mapfac[lev][MapFacType::m_x]->nGrowVect();
         MultiFab mf_m(ba2d[lev],dmap[lev],1,ng);
         MultiFab::Copy(mf_m,*mapfac[lev][MapFacType::m_x],0,0,1,ng);
@@ -625,11 +648,12 @@ ERF::WriteCheckpointFile () const
         }
 #endif
 
-        // Count number of surface layer boundaries to determine face prefix
+        // Count SurfaceLayer owners (including EB) to determine the state-file prefix
         int n_faces = 0;
         for (OrientationIter oit; oit; ++oit) {
             Orientation ori = oit();
-            if (phys_bc_type[ori] == ERF_BC::surface_layer) {
+            const bool eb_surface_layer = static_cast<int>(ori) == Orientation::zlo() && use_eb_surface_layer();
+            if ((phys_bc_type[ori] == ERF_BC::surface_layer) || eb_surface_layer) {
                 n_faces += 1;
             }
         }
@@ -677,6 +701,15 @@ ERF::WriteCheckpointFile () const
                     }
                 }
             }
+        }
+
+        // MYNN-EDMF carries el, sh, sm, tsq, qsq, cov and its subgrid clouds between
+        // steps, and the PBL height and plume summary per column (the TKE is in cons)
+        if (mynnedmf_state[lev] && mynnedmf_state[lev]->initialized()) {
+            VisMF::Write(mynnedmf_state[lev]->state(),
+                         MultiFabFileFullPrefix(lev, checkpointname, "Level_", "MYNNEDMF_State"));
+            VisMF::Write(mynnedmf_state[lev]->columns(),
+                         MultiFabFileFullPrefix(lev, checkpointname, "Level_", "MYNNEDMF_Columns"));
         }
 
         if (sst_lev[lev][0]) {
@@ -730,6 +763,22 @@ ERF::WriteCheckpointFile () const
                                                                     "SOILTYPE_" + std::to_string(nt)));
                 }
             }
+
+            if (underlying_lmask_lev[lev]) {
+                MultiFab underlying_at_t(ba2d[lev], dmap[lev], 1, ng);
+                for (MFIter mfi(underlying_at_t); mfi.isValid(); ++mfi) {
+                    const Box& bx = mfi.growntilebox();
+                    Array4<int>  const& src_arr = underlying_lmask_lev[lev]->array(mfi);
+                    Array4<Real> const& dst_arr = underlying_at_t.array(mfi);
+                    ParallelFor(bx, [=] AMREX_GPU_DEVICE (int i, int j, int k)
+                    {
+                        dst_arr(i,j,k) = Real(src_arr(i,j,k));
+                    });
+                }
+                VisMF::Write(underlying_at_t,
+                             MultiFabFileFullPrefix(lev, checkpointname, "Level_",
+                                                    "LMASK_UNDERLYING_0"));
+            }
         }
 
         if (urb_frac_lev[lev][0]) {
@@ -756,9 +805,7 @@ ERF::WriteCheckpointFile () const
             VisMF::Write(lon, MultiFabFileFullPrefix(lev, checkpointname, "Level_", "LON"));
         }
 
-
-#ifdef ERF_USE_NETCDF
-        // Write sinPhi and cosPhi if it exists
+        // Write sinPhi and cosPhi if it exists (a CustomBinary run has them without NetCDF)
         if (cosPhi_m[lev] && sinPhi_m[lev] && solverChoice.variable_coriolis) {
             amrex::Print() << "Writing Coriolis factors at level " << lev << std::endl;
             MultiFab sphi(ba2d[lev],dmap[lev],1,ngv);
@@ -769,9 +816,10 @@ ERF::WriteCheckpointFile () const
             VisMF::Write(cphi, MultiFabFileFullPrefix(lev, checkpointname, "Level_", "CosPhi"));
         }
 
+#ifdef ERF_USE_NETCDF
         if (solverChoice.use_real_bcs && solverChoice.init_type == InitType::WRFInput) {
             if (lev == 0) {
-                amrex::Print() << "Writing C1H/C2H/RDNW/MUB/PHB variables at level " << lev << std::endl;
+                amrex::Print() << "Writing C1H/C2H/C1F/C2F/RDNW/MUB/PHB variables at level " << lev << std::endl;
                 MultiFab tmp1d(ba1d[0],dmap[0],1,0);
 
                 MultiFab::Copy(tmp1d,*wrf_C1H,0,0,1,0);
@@ -779,6 +827,14 @@ ERF::WriteCheckpointFile () const
 
                 MultiFab::Copy(tmp1d,*wrf_C2H,0,0,1,0);
                 VisMF::Write(tmp1d, MultiFabFileFullPrefix(lev, checkpointname, "Level_", "C2H"));
+
+                MultiFab tmp1d_nd(convert(ba1d[0],IntVect(0,0,1)),dmap[0],1,0);
+
+                MultiFab::Copy(tmp1d_nd,*wrf_C1F,0,0,1,0);
+                VisMF::Write(tmp1d_nd, MultiFabFileFullPrefix(lev, checkpointname, "Level_", "C1F"));
+
+                MultiFab::Copy(tmp1d_nd,*wrf_C2F,0,0,1,0);
+                VisMF::Write(tmp1d_nd, MultiFabFileFullPrefix(lev, checkpointname, "Level_", "C2F"));
 
                 MultiFab::Copy(tmp1d,*wrf_RDNW,0,0,1,0);
                 VisMF::Write(tmp1d, MultiFabFileFullPrefix(lev, checkpointname, "Level_", "RDNW"));
@@ -797,6 +853,42 @@ ERF::WriteCheckpointFile () const
 #endif
     } // for lev
 
+    if (solverChoice.lsm_type == LandSurfaceType::NOAHMP) {
+        // Ensure all ranks have finished collective NetCDF writes before rank 0
+        // stamps per-payload identity attributes and writes noahmp_restart/Manifest.
+        ParallelDescriptor::Barrier();
+        std::vector<erf_wrf_nest::NoahmpRestartEntry> manifest_entries;
+        for (int lev = 0; lev <= finest_level; ++lev) {
+            if (!lsm.Runs_Own_Land_Driver(lev)) { continue; }
+            auto lev_entries = lsm.Get_Lsm_Restart_Entries(lev);
+            manifest_entries.insert(manifest_entries.end(), lev_entries.begin(), lev_entries.end());
+        }
+        if (ParallelDescriptor::IOProcessor() && !manifest_entries.empty()) {
+            const std::string LsmRestartDir(checkpointname + "/noahmp_restart");
+            amrex::UtilCreateDirectory(LsmRestartDir, 0755);
+#ifdef ERF_USE_NETCDF
+            for (const auto& entry : manifest_entries) {
+                const std::string nc_path = LsmRestartDir + "/" + entry.file;
+                std::string stamp_err;
+                if (!write_noahmp_restart_nc_identity(nc_path, entry, stamp_err)) {
+                    amrex::Abort(stamp_err);
+                }
+            }
+#endif
+            const std::string ManifestFile(LsmRestartDir + "/Manifest");
+            std::ofstream mout(ManifestFile, std::ios::out | std::ios::trunc);
+            if (!mout) {
+                amrex::Abort("Failed to write Noah-MP restart manifest '" + ManifestFile + "'.");
+            }
+            mout << erf_wrf_nest::format_noahmp_restart_manifest(manifest_entries);
+            mout.close();
+        }
+        ParallelDescriptor::Barrier();
+    }
+
+     // The wrfinput land and soil fields that no land model takes (none for most runs)
+     wrf_surface_fields.write_checkpoint(checkpointname, finest_level+1);
+
 #ifdef ERF_USE_FIRE
     // The fire: the engine's state (FireEngine::write_checkpoint), then the
     // coupling's lagged fluxes, on the level the fire grid refines
@@ -805,8 +897,44 @@ ERF::WriteCheckpointFile () const
     }
 #endif
 
+#ifdef ERF_USE_FLOOD
+    // The flood: the engine's state (FloodEngine::write_checkpoint), then the
+    // flood grid it belongs to (Level_<lev>/FloodGrid)
+    if (m_flood_coupler) {
+        m_flood_coupler->write_checkpoint(checkpointname);
+    }
+#endif
+
+#ifdef ERF_USE_DUST
+    // The dust model's own state (DustModel::write_checkpoint), which
+    // DustModel::initialize reads back on a restart
+    if (m_dust_model) {
+        m_dust_model->write_checkpoint(checkpointname);
+    }
+#endif
+
+#ifdef ERF_USE_MOVING_BODIES
+    // The structure model's own state, under checkpointname/<model name>
+    if (m_structure_model) {
+        m_structure_model->write_checkpoint(checkpointname);
+        // and its source on its level, which the coarser levels take at their first step after a restart
+        write_structure_coarse_source_checkpoint(checkpointname);
+    }
+#endif
+
     if (m_SurfaceModel) {
         m_SurfaceModel->WriteCheckpoint(checkpointname);
+    }
+
+    if (solverChoice.if_momentum_ramp_delay > zero || solverChoice.if_momentum_ramp_duration > zero) {
+        if (ParallelDescriptor::IOProcessor()) {
+            const std::string filename = checkpointname + "/IFMomentumLevelCreationTime";
+            std::ofstream output(filename);
+            if (!output.good()) { FileOpenFailed(filename); }
+            output.precision(17);
+            output << if_level_creation_time.size() << '\n';
+            for (double creation_time : if_level_creation_time) { output << creation_time << '\n'; }
+        }
     }
 
     // Write zlevels to its own directory and read it as well, similar to bdy data
@@ -836,7 +964,7 @@ ERF::WriteCheckpointFile () const
 #ifdef ERF_USE_NETCDF
             //
             // The height of the top of the domain that the wrfinput path derived from PH/PHB
-            // at level 0.  zlevels_stag does not carry it: with erf.avg_grid_faces_to_nodes
+            // at level 0.  zlevels_stag does not carry it: with erf.terrain_reconstruction = Average
             // the vertical grid is never rebuilt from z_top, so the two differ there.  A level
             // created from a wrfinput file AFTER a restart -- a nest whose start time has not
             // been reached yet when the checkpoint was written -- builds its terrain from this
@@ -844,6 +972,10 @@ ERF::WriteCheckpointFile () const
             // before this line simply ends after the per-level data.
             //
             ZLevelsFile << z_top << "\n";
+
+            // The method that built that terrain, so that a restart can say when a level it
+            // builds from a file later would be built differently
+            ZLevelsFile << amrex::getEnumNameString(solverChoice.terrain_reconstruction) << "\n";
 #endif
         }
     }
@@ -932,7 +1064,7 @@ ERF::read_checkpoint_mf_if_present (MultiFab& dst,
                                     const IntVect& dst_ghosts,
                                     bool src_ghosts)
 {
-    if (!amrex::FileExists(mf_name + "_H")) { return false; }
+    if (!erf_checkpoint::file_exists_on_io(mf_name + "_H")) { return false; }
     read_checkpoint_mf(dst, mf_name, lev, scomp, dcomp, ncomp, dst_ghosts, src_ghosts);
     return true;
 }
@@ -1002,6 +1134,331 @@ ERF::convert_legacy_precip_accumulations (int lev)
 }
 
 /**
+ * Convert the SST and TSK of a level read from a checkpoint that holds them as potential
+ * temperature (contract version 1, or WRFInput without a contract marker) to the absolute
+ * temperature they are now kept as, as plan_surface_temperature_migration decided from the
+ * provenance of the checkpoint (not from the init type of the restart).
+ *
+ * InputPressure, for a checkpoint written by a WRFInput run, uses the first init file's PSFC
+ * at level 0 and the own-file/parent pressure mapping in legacy_wrfinput_pressure_source at
+ * finer levels. mf_PSFC is allocated but not filled on restart; it is filled here so finer
+ * levels can inherit pressure and a level whose required pressure cannot be recovered aborts.
+ * Fine-level conversion is approximate if RemakeLevel replaced checkpoint temperatures with
+ * parent-interpolated potential temperature; the checkpoint carries no per-cell provenance.
+ *
+ * RestartPressure, for a checkpoint written by a Metgrid run, is approximate: the input
+ * pressure is absent. Ground-touching boxes use pressure diagnosed from their ground-state
+ * cells; aloft-only boxes use the parent level's ground pressure rather than an elevated
+ * stand-in. If the level is later regridded to the ground, its migrated kelvin field is kept
+ * and converted by the surface layer at the new local ground pressure.
+ *
+ * Either way, every cell that holds a finite, positive potential temperature is converted.
+ * The land mask, restored before this, decides where the surface layer takes each field, at
+ * a level with an SST; at one without, it takes neither (see
+ * cst::restart_surface_temperature_use).  A cell where it does not take the field, and that
+ * holds no temperature, such as a zero SST over land, is a placeholder, kept as it is.  The
+ * restart aborts on a valid cell where the surface layer takes the field that holds no
+ * finite, positive potential temperature, and on one that holds such a temperature but has
+ * no finite, positive surface pressure to convert it with.
+ *
+ * @param lev            AMR level whose SST and TSK were just read
+ * @param plan           how the SST and TSK of the checkpoint are migrated
+ * @param legacy_psfc_ready per level, whether pressure for legacy migration has been populated
+ *                          and validated
+ */
+void
+ERF::convert_legacy_surface_temperature (
+    int lev,
+    const erf_checkpoint_surface_temperature::SurfaceTemperatureMigrationPlan& plan,
+    Vector<int>& legacy_psfc_ready)
+{
+    namespace cst = erf_checkpoint_surface_temperature;
+
+    MultiFab* sst = (!sst_lev[lev].empty()) ? sst_lev[lev][0].get() : nullptr;
+    MultiFab* tsk = (!tsk_lev[lev].empty()) ? tsk_lev[lev][0].get() : nullptr;
+    const Real rdOcp = solverChoice.rdOcp;
+    const Periodicity period = geom[lev].periodicity();
+    const std::string level = std::to_string(lev);
+    const std::string recorded_by =
+        (plan.provenance.origin == cst::ProvenanceOrigin::JobInfo)
+            ? "its job_info records that "
+            : "erf." + std::string(cst::legacy_init_type_key) + " asserts that ";
+
+    // The surface pressure to convert them with
+    const MultiFab* p_sfc = nullptr;
+
+    if (plan.method == cst::SurfaceTemperatureMigration::InputPressure) {
+#ifdef ERF_USE_NETCDF
+        AMREX_ALWAYS_ASSERT(mf_PSFC[lev]);
+        const int num_own_init_files =
+            has_own_init_file(lev) ? static_cast<int>(nc_init_file[lev].size()) : 0;
+
+        // Whether an init file after the first, of a finer level that reads its own, had
+        // started by the time of the checkpoint, as the binary that wrote the checkpoint timed
+        // it: ErrorEst then measured it from the first init file of the coarser level, not from
+        // level 0 as it does now, which differs for a level of 2 or more whose parent started
+        // late. Without the coarser level's file, it may have
+        bool later_init_file_started = false;
+        std::string started_file;
+        if (lev > 0 && num_own_init_files > 1 && (nc_low_file.empty() || has_own_low_file(lev))) {
+            later_init_file_started = true;
+            if (has_own_init_file(lev-1) &&
+                static_cast<int>(nc_init_file_start[lev].size()) == num_own_init_files &&
+                (lev-1 == 0 || !nc_init_file_start[lev-1].empty()))
+            {
+                // Both measured from the start of level 0 (set_nest_start_times)
+                const std::vector<double> start_times(nc_init_file_start[lev].begin(),
+                                                      nc_init_file_start[lev].end());
+                const double coarser_start = (lev-1 == 0) ? 0.0 : nc_init_file_start[lev-1][0];
+                const int started =
+                    cst::first_started_later_init_file(start_times, coarser_start, t_new[lev-1]);
+                later_init_file_started = (started > 0);
+                if (later_init_file_started) {
+                    std::ostringstream os;
+                    os << nc_init_file[lev][started] << ", after the first, had started by "
+                       << "the time of the checkpoint (it starts at t = "
+                       << start_times[started] - coarser_start << " s at level " << lev-1
+                       << ", and the checkpoint is at t = " << t_new[lev-1] << " s)";
+                    started_file = os.str();
+                }
+            }
+        }
+        const auto source = cst::legacy_wrfinput_pressure_source(
+            lev, num_own_init_files, later_init_file_started, !nc_low_file.empty(),
+            has_own_low_file(lev), lev > 0 && legacy_psfc_ready[lev-1] != 0);
+
+        // Seed newly regridded cells and ghost regions from an available parent pressure.
+        // The file read below overlays its footprint, as init_from_wrfinput does for fields
+        // that were initialized partly from a parent and partly from a level's own file.
+        mf_PSFC[lev]->setVal(zero);
+        const bool parent_pressure_available = lev > 0 && legacy_psfc_ready[lev-1] != 0;
+        if (parent_pressure_available) {
+            interp_psfc_from_coarse(lev);
+        }
+        std::string from;
+        if (source == cst::LegacySurfacePressureSource::OwnInitFile) {
+            const bool used_p0_fallback =
+                read_psfc_from_own_init_file(lev, parent_pressure_available);
+            mf_PSFC[lev]->FillBoundary(period);
+            from = "the PSFC of " + nc_init_file[lev][0];
+            if (used_p0_fallback) {
+                from += " (all covered valid PSFC samples read for the level were zero; "
+                        "covered cells were replaced by p_0)";
+            }
+            if (lev > 0 && num_own_init_files > 1) {
+                from += ", the first of its " + std::to_string(num_own_init_files) +
+                        " init files: none of the others had started by the time of the "
+                        "checkpoint, so the run that wrote it read no other";
+            }
+        } else if (source == cst::LegacySurfacePressureSource::CoarserLevel) {
+            from = "the PSFC of level " + std::to_string(lev-1) +
+                   ", interpolated, as the level took its SST and TSK from that level";
+        }
+        if (source != cst::LegacySurfacePressureSource::Unavailable) {
+            cst::fill_outside_domain_from_nearest(*mf_PSFC[lev], geom[lev]);
+            legacy_psfc_ready[lev] = 1;
+        }
+
+        if (!sst && !tsk) { return; }
+        if (source == cst::LegacySurfacePressureSource::Unavailable) {
+            const std::string why =
+                (lev == 0) ? "erf.nc_init_file_0 names no file" :
+                !started_file.empty()
+                    ? "the level lists " + std::to_string(num_own_init_files) + " init files "
+                      "(erf.nc_init_file_" + level + "), and " + started_file + ": the "
+                      "run that wrote it may have read that file as well, or regridded the "
+                      "level for it, and the checkpoint does not record where the level's "
+                      "SST and TSK came from" :
+                later_init_file_started
+                    ? "the level lists " + std::to_string(num_own_init_files) + " init files "
+                      "(erf.nc_init_file_" + level + "), and level " + std::to_string(lev-1) +
+                      ", which lists none, cannot tell when they start"
+                    : "the level took them from level " + std::to_string(lev-1) +
+                      ", whose wrfinput surface pressure was not recovered";
+            Abort("Restart checkpoint " + restart_chkfile + " holds the SST and TSK as "
+                  "potential temperature, converted by a WRFInput run, but the surface "
+                  "pressure they were converted with at level " + level + " cannot be "
+                  "recovered: " + why + ". Restart from a checkpoint that holds them as "
+                  "absolute temperature (surface-temperature contract version 2), or start "
+                  "again from the wrfinput files.");
+        }
+        p_sfc = mf_PSFC[lev].get();
+        if (lev > 0) {
+            Warning("Restart checkpoint " + restart_chkfile + " has legacy WRFInput surface "
+                    "temperatures at level " + level + ". APPROXIMATE migration: " + from +
+                    " is the best available pressure source, but the checkpoint does not "
+                    "record whether RemakeLevel replaced some fine values with parent-interpolated "
+                    "potential temperature. Pressure-dependent conversion and spatial "
+                    "interpolation do not commute, so those cells cannot be recovered exactly.");
+        }
+        Print() << "Restart checkpoint " << restart_chkfile << " holds the SST and TSK as "
+                << "potential temperature, and " << recorded_by << "a WRFInput run converted "
+                << "them: pressure recovery at level " << lev << " with " << from << "\n";
+#else
+        amrex::ignore_unused(legacy_psfc_ready);
+        Abort("convert_legacy_surface_temperature: recovering the SST and TSK with the "
+              "wrfinput surface pressure needs a build with NetCDF");
+#endif
+    } else if (plan.method == cst::SurfaceTemperatureMigration::RestartPressure) {
+        AMREX_ALWAYS_ASSERT(mf_PSFC[lev]);
+
+        // Diagnose pressure only in boxes that contain the domain's ground plane.  Boxes
+        // aloft keep the pressure interpolated from the coarser level; their lowest cell is
+        // not a surface-pressure sample.
+        const int klo = geom[lev].Domain().smallEnd(2);
+        const Real dz = geom[lev].CellSize(2);
+        const MultiFab& cons = vars_new[lev][Vars::cons];
+        const bool moist = solverChoice.moisture_type != MoistureType::None;
+        const bool have_rho_qv = cons.nComp() > RhoQ1_comp;
+
+        mf_PSFC[lev]->setVal(zero);
+        if (lev > 0) {
+            if (legacy_psfc_ready[lev-1] == 0) {
+                Abort("Cannot prepare legacy Metgrid surface pressure at level " + level +
+                      ": pressure at parent level " + std::to_string(lev-1) +
+                      " was not populated. The restart cannot safely migrate the SST/TSK "
+                      "or prepare pressure for this aloft level.");
+            }
+            IntVect ng = mf_PSFC[lev]->nGrowVect(); ng[2] = 0;
+            const IntVect rr2d(refRatio(lev-1)[0], refRatio(lev-1)[1], 1);
+            InterpFromCoarseLevel(*mf_PSFC[lev], ng, IntVect(0,0,0),
+                                  *mf_PSFC[lev-1], 0, 0, 1,
+                                  geom[lev-1], geom[lev], rr2d, &cell_cons_interp,
+                                  domain_bcs_type, BCVars::cons_bc);
+        }
+
+        BoxList ground_box_list;
+        Vector<int> ground_processors;
+        Vector<int> ground_source_indices;
+        const BoxArray& cons_ba = cons.boxArray();
+        Gpu::DeviceScalar<erf_surface_temperature::ConversionFailure>
+            d_pressure_fail(erf_surface_temperature::ConversionFailure{});
+        auto* pressure_fail = d_pressure_fail.dataPtr();
+        for (int ib = 0; ib < cons_ba.size(); ++ib) {
+            if (cons_ba[ib].smallEnd(2) != klo) { continue; }
+            Box ground_box = ba2d[lev][ib];
+            ground_box_list.push_back(ground_box);
+            ground_processors.push_back(cons.DistributionMap()[ib]);
+            ground_source_indices.push_back(ib);
+        }
+
+        if (!ground_box_list.isEmpty()) {
+            BoxArray ground_ba(std::move(ground_box_list));
+            DistributionMapping ground_dm(std::move(ground_processors));
+            MultiFab ground_pressure(ground_ba, ground_dm, 1, 0);
+            for (MFIter mfi(ground_pressure); mfi.isValid(); ++mfi) {
+                const int source_index = ground_source_indices[mfi.index()];
+                const auto p_arr    = ground_pressure.array(mfi);
+                const auto cons_arr = cons.const_array(source_index);
+                const auto z_arr    = (z_phys_nd[lev])
+                    ? z_phys_nd[lev]->const_array(source_index) : Array4<const Real>{};
+                const Box bx = mfi.validbox();
+                const int source_klo = klo;
+                ParallelFor(bx, [=] AMREX_GPU_DEVICE (int i, int j, int k) noexcept
+                {
+                    const Real rho = cons_arr(i,j,source_klo,Rho_comp);
+                    const Real rho_theta = cons_arr(i,j,source_klo,RhoTheta_comp);
+                    const Real rho_qv = (moist && have_rho_qv)
+                        ? cons_arr(i,j,source_klo,RhoQ1_comp) : Real(0.0);
+                    const Real delta_z = (z_arr)
+                        ? Compute_Z_AtCellCenter(i,j,source_klo,z_arr) -
+                          Compute_Z_AtWFace(i,j,source_klo,z_arr)
+                        : myhalf*dz;
+                    const auto ground_pressure =
+                        erf_surface_temperature::diagnose_surface_pressure(
+                            rho, rho_theta, rho_qv, moist, have_rho_qv, delta_z);
+                    if (ground_pressure.error !=
+                        erf_surface_temperature::SurfacePressureError::none) {
+                        erf_surface_temperature::record_conversion_failure(
+                            pressure_fail, true,
+                            erf_surface_temperature::conversion_error(ground_pressure.error),
+                            i, j, source_klo, rho, rho_theta, rho_qv, Real(0.0),
+                            ground_pressure.pressure, delta_z);
+                    } else {
+                        p_arr(i,j,k) = cst::restart_surface_pressure(
+                            true, ground_pressure.pressure, Real(0.0));
+                    }
+                });
+            }
+            mf_PSFC[lev]->ParallelCopy(ground_pressure, 0, 0, 1,
+                                       IntVect(0), IntVect(0), period);
+        }
+        Gpu::streamSynchronize();
+        erf_surface_temperature::abort_on_conversion_failure(
+            "legacy checkpoint surface-pressure recovery", lev,
+            d_pressure_fail.dataValue());
+        mf_PSFC[lev]->FillBoundary(period);
+        cst::fill_outside_domain_from_nearest(*mf_PSFC[lev], geom[lev]);
+
+        // Allocation alone does not make a pressure field ready. Check every valid cell
+        // after parent interpolation and any ground-state overwrite, before a descendant
+        // is allowed to interpolate from this level.
+        Gpu::DeviceScalar<int> d_bad_pressure(0);
+        auto* bad_pressure = d_bad_pressure.dataPtr();
+        for (MFIter mfi(*mf_PSFC[lev], false); mfi.isValid(); ++mfi) {
+            const auto pressure = mf_PSFC[lev]->const_array(mfi);
+            ParallelFor(mfi.validbox(), [=] AMREX_GPU_DEVICE (int i, int j, int k) noexcept
+            {
+                if (!amrex::Math::isfinite(pressure(i,j,k)) || pressure(i,j,k) <= Real(0.0)) {
+                    Gpu::Atomic::Exch(bad_pressure, 1);
+                }
+            });
+        }
+        int any_bad_pressure = d_bad_pressure.dataValue();
+        ParallelDescriptor::ReduceIntMax(any_bad_pressure);
+        if (any_bad_pressure != 0) {
+            Abort("Cannot prepare legacy Metgrid surface pressure at level " + level +
+                  ": one or more valid cells have no finite, positive parent or diagnosed "
+                  "ground pressure. The restart cannot safely migrate the SST/TSK.");
+        }
+        legacy_psfc_ready[lev] = 1;
+
+        // A level with no surface arrays still has to prepare pressure for an aloft child.
+        if (!sst && !tsk) { return; }
+
+        Warning("Restart checkpoint " + restart_chkfile + " holds the SST and TSK as potential "
+                "temperature, and " + recorded_by + "a Metgrid run converted them with the "
+                "surface pressure of its input, which a restart does not read. APPROXIMATE "
+                "migration at level " + level + ": where this level reaches the ground, use "
+                "the restarted ground-state pressure; where it is refined aloft, use the "
+                "coarser level's ground pressure. This is the best available pressure "
+                "policy, but the input pressure and any regrid history are absent from the "
+                "checkpoint, so the original absolute temperature cannot be recovered "
+                "exactly.");
+
+        p_sfc = mf_PSFC[lev].get();
+    } else {
+        return;
+    }
+
+    // Where the surface layer takes each of them, by the land mask restored before them.  It
+    // takes either only at a level with an SST (SurfaceLayer::update_fluxes).  A finer level
+    // without an SST of its own is given its parent's once the levels are restored
+    // (Interp2DArrays), so this level has one if it or any coarser level has one in the
+    // checkpoint.  With a wrflow file, a restart past its first interval may leave such a
+    // level without one (Interp2DArrays makes only the slices from then on); its TSK is then
+    // judged as taken, which it is not.
+    bool have_sst = false;
+    for (int l = 0; l <= lev; ++l) {
+        have_sst = have_sst || (!sst_lev[l].empty() && sst_lev[l][0]);
+    }
+    const iMultiFab* lmask = (!lmask_lev[lev].empty()) ? lmask_lev[lev][0].get() : nullptr;
+    const auto use = cst::restart_surface_temperature_use(lmask, have_sst, tsk != nullptr);
+    using Source = erf_surface_temperature::SurfaceTemperatureSource;
+    for (const auto& [field, source] : {std::pair<MultiFab*, Source>{sst, Source::sst},
+                                        std::pair<MultiFab*, Source>{tsk, Source::tsk}}) {
+        if (field) {
+            const auto fail = cst::potential_to_absolute_temperature(*field, source, use,
+                                                                     *p_sfc, rdOcp, period);
+            cst::abort_on_legacy_conversion_failure(
+                fail, source, "Restart checkpoint " + restart_chkfile + ": converting the " +
+                              cst::surface_field_name(source) + " at level " + level +
+                              " to absolute temperature");
+        }
+    }
+}
+
+/**
  * ERF function for reading data from a checkpoint file during restart.
  */
 void
@@ -1011,14 +1468,36 @@ ERF::ReadCheckpointFile ()
 
     if (sbm_state_manager) {
         const std::string schema_file = restart_chkfile + "/SBM_Schema";
-        if (!FileExists(schema_file)) {
+        if (!erf_checkpoint::file_exists_on_io(schema_file)) {
             Abort("SBM restart is missing required exact-schema file '" + schema_file + "'");
         }
         Vector<char> schema_chars;
         ParallelDescriptor::ReadAndBcastFile(schema_file, schema_chars);
         const std::string persisted_schema(schema_chars.dataPtr());
-        if (!erf_sbm::restart_schema_matches(sbm_state_manager->layout(), persisted_schema)) {
-            Abort("SBM restart schema does not exactly match the active spectral layout and M3 transport identity");
+        const auto& boundaries = sbm_transport->physical_boundaries();
+        if (!erf_sbm::restart_schema_matches(sbm_state_manager->layout(), persisted_schema,
+                                             boundaries.identity(),
+                                             erf_sbm::particle_mixing_schema(
+                                                 sbm_transport->particle_mixing(), boundaries,
+                                                 sbm_transport->mixing_mesh()))) {
+            Abort("SBM restart schema does not exactly match the active spectral layout, "
+                  "M3 transport, physical boundary identity and particle mixing");
+        }
+        if (!boundaries.all_periodic()) {
+            const std::string ledger_file = restart_chkfile + "/SBM_BoundaryLedger";
+            if (!erf_checkpoint::file_exists_on_io(ledger_file)) {
+                Abort("SBM restart is missing its boundary ledger '" + ledger_file + "'");
+            }
+            Vector<char> ledger_chars;
+            ParallelDescriptor::ReadAndBcastFile(ledger_file, ledger_chars);
+            erf_sbm::SBMBoundaryLedger ledger;
+            std::string reason;
+            if (!erf_sbm::SBMBoundaryLedger::parse(std::string(ledger_chars.dataPtr()),
+                                                   sbm_state_manager->layout().ncomp(),
+                                                   ledger, reason)) {
+                Abort("SBM restart boundary ledger is invalid: " + reason);
+            }
+            sbm_transport->restore_boundary_ledger(ledger);
         }
     }
 
@@ -1071,7 +1550,26 @@ ERF::ReadCheckpointFile ()
     is >> finest_level;
     GotoNextLine(is);
 
-    validate_surface_temperature_contract(restart_chkfile, finest_level);
+    // How the SST and TSK of the checkpoint are brought to the absolute temperature they are
+    // now kept as, from what they hold and the init type that wrote them; decided before any
+    // data are read, so that a checkpoint that cannot be migrated is rejected at once
+#ifdef ERF_USE_NETCDF
+    const bool restart_reads_wrfinput = (solverChoice.init_type == InitType::WRFInput);
+#else
+    const bool restart_reads_wrfinput = false;
+#endif
+    const auto surface_temperature_plan =
+        erf_checkpoint_surface_temperature::plan_surface_temperature_migration(
+            erf_checkpoint_surface_temperature::read_surface_temperature_provenance(
+                restart_chkfile, finest_level),
+            restart_reads_wrfinput, restart_chkfile);
+    if (surface_temperature_plan.method ==
+        erf_checkpoint_surface_temperature::SurfaceTemperatureMigration::Reject) {
+        Abort(surface_temperature_plan.reason);
+    }
+    // Per level, whether pressure for legacy migration has been populated and validated.
+    // A Metgrid level without surface fields still prepares pressure for its descendants.
+    Vector<int> legacy_psfc_ready(finest_level+1, 0);
 
     // read the number of components
     // for each variable we store
@@ -1104,6 +1602,7 @@ ERF::ReadCheckpointFile ()
             istep[i++] = std::stoi(word);
         }
     }
+    m_restart_step = istep[0];
 
     // read in array of dt
     std::getline(is, line);
@@ -1129,7 +1628,7 @@ ERF::ReadCheckpointFile ()
     // NOTE: This read should occur before MakeNewLevelFromScratch
     {
         std::string ZLevelsFile(restart_chkfile + "/zlevels");
-        if (amrex::FileExists(ZLevelsFile)) {
+        if (erf_checkpoint::file_exists_on_io(ZLevelsFile)) {
             Vector<char> ZLevelsfileCharPtr;
             ParallelDescriptor::ReadAndBcastFile(ZLevelsFile, ZLevelsfileCharPtr);
             std::string ZLevelsfileCharPtrString(ZLevelsfileCharPtr.dataPtr());
@@ -1178,6 +1677,23 @@ ERF::ReadCheckpointFile ()
 
 #ifdef ERF_USE_NETCDF
             isz >> z_top;
+
+            // Absent from a checkpoint written before it was stored
+            std::string chk_reconstruction;
+            if (isz >> chk_reconstruction) {
+                std::string const inputs_reconstruction =
+                    amrex::getEnumNameString(solverChoice.terrain_reconstruction);
+                bool const from_file = solverChoice.init_type == InitType::WRFInput ||
+                                       solverChoice.init_type == InitType::Metgrid;
+                if (from_file && amrex::toLower(chk_reconstruction) != amrex::toLower(inputs_reconstruction)) {
+                    Print() << "WARNING: the terrain in this checkpoint was built with "
+                               "erf.terrain_reconstruction = " << amrex::toLower(chk_reconstruction)
+                            << ", but the inputs ask for " << amrex::toLower(inputs_reconstruction)
+                            << ".  A level built from a file after this restart uses "
+                            << amrex::toLower(inputs_reconstruction)
+                            << ", so its terrain will not match the levels read from the checkpoint.\n";
+                }
+            }
 #endif
         } // zlevels file exists
 
@@ -1187,15 +1703,16 @@ ERF::ReadCheckpointFile ()
         // restart does not do, so without the value just read it would stay at zero and any
         // level created from a wrfinput file later in the run would build a degenerate
         // vertical grid.  Fall back to the top of the level-0 grid for a checkpoint written
-        // before z_top was stored; that is exactly z_top unless avg_grid_faces_to_nodes is
-        // set, in which case the vertical grid was never rebuilt from it and we cannot know.
+        // before z_top was stored; that is exactly z_top unless terrain_reconstruction is
+        // Average, in which case the vertical grid was never rebuilt from it and we cannot know.
         //
         if (z_top == zero && !zlevels_stag.empty() && !zlevels_stag[0].empty()) {
             z_top = zlevels_stag[0].back();
-            if (solverChoice.init_type == InitType::WRFInput && solverChoice.avg_grid_faces_to_nodes) {
+            if (solverChoice.init_type == InitType::WRFInput &&
+                solverChoice.terrain_reconstruction == NodalTerrainReconstruction::Average) {
                 Print() << "WARNING: this checkpoint does not store z_top; falling back to the top "
                            "of the level-0 grid (" << z_top << " m), which with "
-                           "erf.avg_grid_faces_to_nodes is not the value the original run used.\n";
+                           "erf.terrain_reconstruction = average is not the value the original run used.\n";
             }
         }
 #endif
@@ -1247,22 +1764,11 @@ ERF::ReadCheckpointFile ()
             (regrid_level_0_on_restart || ba.size() < ParallelDescriptor::NProcs()))
         {
             //
-            // Coarsening before we split the grids ensures that each resulting
-            // grid will have an even number of cells in each direction.
+            // The grids a fresh start would build.  MakeBaseGrids keeps every box inside the
+            // domain when a direction has an odd number of cells (it then does not coarsen
+            // that direction before splitting), and it honors amr.no_box_split_dir.
             //
-            BoxArray new_ba(amrex::coarsen(Geom(0).Domain(),2));
-            //
-            // Now split up into list of grids within max_grid_size[0] limit.
-            //
-            new_ba.maxSize(max_grid_size[0]/2);
-            //
-            // Now refine these boxes back to level zero
-            //
-            new_ba.refine(2);
-
-            if (refine_grid_layout) {
-                ChopGrids(0, new_ba, ParallelDescriptor::NProcs());
-            }
+            BoxArray new_ba = MakeBaseGrids();
 
             if (new_ba != ba) {
                 ba_target = new_ba;
@@ -1305,6 +1811,15 @@ ERF::ReadCheckpointFile ()
                                   "level the fire grid is on)");
         }
 #endif
+#ifdef ERF_USE_FLOOD
+        // As for the fire: the flood grid is built from the level's boxes and
+        // the engine's state is read onto them.
+        if (m_flood_coupler) {
+            unsupported.push_back("the flood coupling (its flood grid is built from the run's level "
+                                  "boxes and the engine's state is read onto them; refused whichever "
+                                  "level the flood grid is on)");
+        }
+#endif
 
         if (!unsupported.empty()) {
             std::string msg("Restarting with the level-0 grids re-made -- which happens when "
@@ -1319,6 +1834,32 @@ ERF::ReadCheckpointFile ()
             }
             msg += ". See ERF issue 4225.";
             Abort(msg);
+        }
+    }
+
+    if (solverChoice.if_momentum_ramp_delay > zero || solverChoice.if_momentum_ramp_duration > zero) {
+        const std::string filename = restart_chkfile + "/IFMomentumLevelCreationTime";
+        if (FileExists(filename)) {
+            Vector<char> chars;
+            ParallelDescriptor::ReadAndBcastFile(filename, chars);
+            std::istringstream input(std::string(chars.dataPtr()));
+            int count = 0;
+            input >> count;
+            if (count != static_cast<int>(if_level_creation_time.size())) {
+                Abort("Invalid level count in " + filename);
+            }
+            for (double& creation_time : if_level_creation_time) {
+                if (!(input >> creation_time)) { Abort("Invalid creation time in " + filename); }
+            }
+        } else {
+            // Older checkpoints have no ramp state. Their existing levels have already
+            // been running without this ramp; keep their drag fully active.
+            for (int lev = 0; lev <= finest_level; ++lev) {
+                if_level_creation_time[lev] = t_new[lev] -
+                    solverChoice.if_momentum_ramp_delay - solverChoice.if_momentum_ramp_duration;
+            }
+            Print() << "NOTE: restart checkpoint has no immersed momentum ramp state; "
+                       "existing levels retain full building drag.\n";
         }
     }
 
@@ -1344,7 +1885,7 @@ ERF::ReadCheckpointFile ()
 
     if (solverChoice.compute_mean_vars) {
         const std::string metadata_name(restart_chkfile + "/IntervalMeansHeader");
-        if (!amrex::FileExists(metadata_name)) {
+        if (!erf_checkpoint::file_exists_on_io(metadata_name)) {
             for (int lev = 0; lev <= finest_level; ++lev) {
                 AMREX_ALWAYS_ASSERT(interval_means[lev] != nullptr);
                 interval_means[lev]->setVal(zero);
@@ -1389,7 +1930,7 @@ ERF::ReadCheckpointFile ()
 
                 const std::string mf_name =
                     MultiFabFileFullPrefix(lev, restart_chkfile, "Level_", "IntervalMeans");
-                if (!amrex::FileExists(mf_name + "_H")) {
+                if (!erf_checkpoint::file_exists_on_io(mf_name + "_H")) {
                     Abort("Interval-mean metadata exists but data is missing for level " +
                           std::to_string(lev));
                 }
@@ -1412,7 +1953,8 @@ ERF::ReadCheckpointFile ()
 
     // The passive-scalar block of the writer (ScalarLayout): a different
     // NSCALARS means a build with or without the fire coupling's smoke scalar,
-    // whose components would be read shifted. Read on the IO rank and
+    // or with another number of dust scalars, whose components would be read
+    // shifted. Read on the IO rank and
     // broadcast, so every rank takes the same decision. A checkpoint without
     // the file was written before it was recorded, so with one passive scalar.
     {
@@ -1429,14 +1971,14 @@ ERF::ReadCheckpointFile ()
             ("Checkpoint " + restart_chkfile + " was written with " + std::to_string(nsc)
              + " passive scalar(s)" + (recorded ? "" : " (it records no scalar layout, so it predates the"
              " fire coupling's smoke scalar)") + " but this build has " + std::to_string(NSCALARS)
-             + " (ERF_USE_FIRE adds the smoke scalar); restart with a build configured like the one"
-             " that wrote it").c_str());
+             + " (ERF_USE_FIRE adds the smoke scalar, ERF_ENABLE_DUST adds ERF_NUM_DUST_SCALARS dust scalars);"
+             " restart with a build configured like the one that wrote it").c_str());
     }
 
     // NOTE: QKE was removed so this is for backward compatibility
     AMREX_ALWAYS_ASSERT_WITH_MESSAGE((chk_ncomp_cons==ncomp_cons) || ((chk_ncomp_cons-1)==ncomp_cons),
         ("Checkpoint has " + std::to_string(chk_ncomp_cons) + " conserved components, this build "
-         + std::to_string(ncomp_cons) + ": was it written by a build with other modules (fire, moisture)?").c_str());
+         + std::to_string(ncomp_cons) + ": was it written by a build with other modules (fire, dust, moisture)?").c_str());
     //
     // See if we have a written separate file that tells how many components and how many ghost cells
     // we have of the base state
@@ -1448,7 +1990,7 @@ ERF::ReadCheckpointFile ()
     {
          std::string BaseStateFile(restart_chkfile + "/num_base_state_comps");
 
-         if (amrex::FileExists(BaseStateFile))
+         if (erf_checkpoint::file_exists_on_io(BaseStateFile))
          {
              Vector<char> BaseStatefileCharPtr;
              ParallelDescriptor::ReadAndBcastFile(BaseStateFile, BaseStatefileCharPtr);
@@ -1491,10 +2033,26 @@ ERF::ReadCheckpointFile ()
             vars_new[lev][Vars::cons].setBndry(bogus_large_value);
         }
 
+        if (mynnedmf_state[lev]) {
+            const std::string st_file  = MultiFabFileFullPrefix(lev, restart_chkfile, "Level_", "MYNNEDMF_State");
+            const std::string col_file = MultiFabFileFullPrefix(lev, restart_chkfile, "Level_", "MYNNEDMF_Columns");
+            if (FileExists(st_file + "_H") && FileExists(col_file + "_H")) {
+                MultiFab st_chk, col_chk;
+                VisMF::Read(st_chk, st_file);
+                VisMF::Read(col_chk, col_file);
+                mynnedmf_state[lev]->restore(vars_new[lev][Vars::cons].boxArray(),
+                                             vars_new[lev][Vars::cons].DistributionMap(),
+                                             st_chk, col_chk);
+            } else {
+                amrex::Print() << "NOTE: this checkpoint does not carry the MYNN-EDMF state at level "
+                               << lev << "; it will be initialized afresh" << std::endl;
+            }
+        }
+
         if (sbm_state_manager) {
             const std::string spectrum_file =
                 MultiFabFileFullPrefix(lev, restart_chkfile, "Level_", "SBMSpectrum");
-            if (!FileExists(spectrum_file + "_H")) {
+            if (!erf_checkpoint::file_exists_on_io(spectrum_file + "_H")) {
                 Abort("SBM restart is missing authoritative spectrum for level " + std::to_string(lev));
             }
             auto& spectrum = sbm_state_manager->new_state_for_initialization(lev);
@@ -1535,7 +2093,7 @@ ERF::ReadCheckpointFile ()
         vars_new[lev][Vars::zvel].ParallelCopy(zvel,0,0,1,IntVect(0),IntVect(0));
         vars_new[lev][Vars::zvel].setBndry(bogus_large_value);
 
-        if (solverChoice.anelastic[lev] == 1) {
+        if (solverChoice.compressibility_type[lev] != CompressibilityType::FullyCompressible) {
             MultiFab ppinc(ba_chkfile[lev],dm_chkfile[lev],1,0);
             VisMF::Read(ppinc, MultiFabFileFullPrefix(lev, restart_chkfile, "Level_", "PP_Inc"));
             pp_inc[lev].ParallelCopy(ppinc,0,0,1,IntVect(0),IntVect(0));
@@ -1557,6 +2115,31 @@ ERF::ReadCheckpointFile ()
             gradp[lev][GpVars::gpz].FillBoundary(geom[lev].periodicity());
         }
 
+        // Pseudo-incompressible: the upwind direction of the latest projection (see the write
+        // above).  A checkpoint without it leaves the direction zero, the centered blend, for the
+        // first stage, so (rho theta) can depart from rho0 theta0 by the upwind correction there.
+        if (solverChoice.compressibility_type[lev] == CompressibilityType::PseudoIncompressible &&
+            solverChoice.terrain_type != TerrainType::EB) {
+            define_pi_upw_dir(lev);
+            const char* names[AMREX_SPACEDIM] = {"PiUpwDirX", "PiUpwDirY", "PiUpwDirZ"};
+            for (int idim = 0; idim < AMREX_SPACEDIM; ++idim) {
+                if (!read_checkpoint_mf_if_present(*pi_upw_dir[lev][idim],
+                                                   MultiFabFileFullPrefix(lev, restart_chkfile, "Level_", names[idim]),
+                                                   lev, 0, 0, 1, IntVect(0), false)) {
+                    amrex::Print() << "WARNING: checkpoint has no " << names[idim] << " at level " << lev
+                                   << "; the pseudo-incompressible upwind direction starts centered" << std::endl;
+                }
+            }
+            pi_src[lev] = std::make_unique<MultiFab>(grids[lev], dmap[lev], 1, 0);
+            pi_src[lev]->setVal(zero);
+            if (!read_checkpoint_mf_if_present(*pi_src[lev],
+                                               MultiFabFileFullPrefix(lev, restart_chkfile, "Level_", "PiSrc"),
+                                               lev, 0, 0, 1, IntVect(0), false)) {
+                amrex::Print() << "WARNING: checkpoint has no PiSrc at level " << lev
+                               << "; the first pseudo-incompressible projection takes Q = 0" << std::endl;
+            }
+        }
+
         // Restore the surface fluxes an ocean model is driven by in flux-passing
         // mode. Without this they are zero until the first advance, and the
         // coupler packs them before that happens. See the matching write above.
@@ -1575,7 +2158,7 @@ ERF::ReadCheckpointFile ()
                 if (dst == nullptr) { return; }
                 const std::string name =
                     MultiFabFileFullPrefix(lev, restart_chkfile, "Level_", tag);
-                if (amrex::FileExists(name + "_H")) {
+                if (erf_checkpoint::file_exists_on_io(name + "_H")) {
                     MultiFab tmp(convert(ba_chkfile[lev],ixtype),dm_chkfile[lev],1,0);
                     VisMF::Read(tmp, name);
                     dst->ParallelCopy(tmp,0,0,1,IntVect(0),IntVect(0));
@@ -1684,11 +2267,26 @@ ERF::ReadCheckpointFile ()
                 0, 0, 1, ng, /*src_ghosts=*/true, erf_checkpoint::lateral_periodicity(geom[lev]));
             update_terrain_arrays(lev);
 
+            // update_terrain_arrays made z_phys_cc from the nodes; a nested base state needs the
+            //    heights that hold it in balance.  They are placed by rebuilding it, which gives
+            //    the base state the checkpoint holds (it depends only on the level's columns)
+            if (nested_base_state(lev)) {
+                build_nested_base_state(lev, base_state[lev]);
+            }
+
 #if 0
             if ( (solverChoice.init_type != InitType::WRFInput) && (solverChoice.init_type != InitType::Metgrid) ) {
                 check_mesh_type(lev);
             }
 #endif
+        } else {
+            // z_phys_nd keeps the heights init_stuff gave it, but z_sfc_nd is made from it only here
+            update_zsfc_nd(lev);
+
+            // As above, for a nested base state on a flat ConstantDz mesh
+            if (nested_base_state(lev)) {
+                build_nested_base_state(lev, base_state[lev]);
+            }
         }
 
         // Level creation may initially see placeholder metric fields. Rebuild
@@ -1705,12 +2303,15 @@ ERF::ReadCheckpointFile ()
                     *mapfac[lev][MapFacType::m_y], diagnostic)) {
                 amrex::Abort("SBM M3 restart mapped measure: " + diagnostic);
             }
+            if (!sbm_transport->admit_terrain_geometry(lev, *z_phys_nd[lev], diagnostic)) {
+                amrex::Abort(diagnostic);
+            }
         }
 
         // The min dz the microphysics sizes its sedimentation substeps with, for
         // every mesh type as init_zphys does on a fresh start. Set only on fitted
         // meshes before, so a restart on a constant-dz mesh left Kessler's (and
-        // SAM's, Morrison's) dzmin uninitialised and the substep count unbounded:
+        // SAM's, Morrison's) dzmin uninitialized and the substep count unbounded:
         // the first restarted step of a raining run never finished.
         {
             Real dzmin = get_dzmin_terrain(*z_phys_nd[lev]);
@@ -1722,13 +2323,21 @@ ERF::ReadCheckpointFile ()
         std::vector<std::string> qmoist_names;
         micro->Get_Qmoist_Restart_Vars(lev, solverChoice, qmoist_indices, qmoist_names);
         int qmoist_nvar = static_cast<int>(qmoist_indices.size());
+        // a super-droplet checkpoint written before the accumulators were kept lacks them
+        const bool sdm = (solverChoice.moisture_type == MoistureType::SuperDroplets);
         bool precip_accum_missing = false;
         for (int var = 0; var < qmoist_nvar; var++) {
             const int ncomp  = 1;
             IntVect ng_moist = qmoist[lev][qmoist_indices[var]]->nGrowVect();
             const std::string qmoist_file =
                 amrex::MultiFabFileFullPrefix(lev, restart_chkfile, "Level_", qmoist_names[var]);
-            if (qmoist_names[var] == "PrecipAccum") {
+            if (sdm) {
+                if (!read_checkpoint_mf_if_present(*(qmoist[lev][qmoist_indices[var]]), qmoist_file,
+                                                   lev, 0, 0, ncomp, ng_moist, /*src_ghosts=*/true)) {
+                    Warning("Restart checkpoint " + restart_chkfile + " has no " + qmoist_names[var]
+                            + " at level " + std::to_string(lev) + "; it starts from zero");
+                }
+            } else if (qmoist_names[var] == "PrecipAccum") {
                 // Checkpoints written before the precipitation total was kept separately
                 // have no such file; it is rebuilt from the others below
                 precip_accum_missing = !read_checkpoint_mf_if_present(*(qmoist[lev][qmoist_indices[var]]),
@@ -1785,7 +2394,7 @@ ERF::ReadCheckpointFile ()
             if (solverChoice.lsm_type == LandSurfaceType::SLM) {
                 const std::string precip_file =
                     MultiFabFileFullPrefix(lev, restart_chkfile, "Level_", "SlmPrecip");
-                if (amrex::FileExists(precip_file + "_H")) {
+                if (erf_checkpoint::file_exists_on_io(precip_file + "_H")) {
                     read_checkpoint_mf(*precip[lev], precip_file, lev, 0, 0, precip[lev]->nComp(),
                                        precip[lev]->nGrowVect(), /*src_ghosts=*/true);
                 } else {
@@ -1815,21 +2424,45 @@ ERF::ReadCheckpointFile ()
             lsm.ReadCheckpoint(lev, restart_chkfile);
         }
 
-        // Two-stream radiation: the force-restore surface state
-        if (solverChoice.rad_type == RadiationType::TwoStream) {
+        // The force-restore ground of the surface energy balance
+        if (force_restore_land.active()) {
             // Its fields are planar: periodic laterally as the level is, never in z
-            two_stream_rad.read_checkpoint(lev, restart_chkfile,
-                                           erf_checkpoint::lateral_periodicity(geom[lev]));
+            force_restore_land.read_checkpoint(lev, restart_chkfile,
+                                               erf_checkpoint::lateral_periodicity(geom[lev]));
         }
+        rrtmgp_land.read_checkpoint(lev, restart_chkfile,
+                                    erf_checkpoint::lateral_periodicity(geom[lev]));
 
         // Read the radiation heating rates
         std::string RadFileName = MultiFabFileFullPrefix(lev, restart_chkfile, "Level_", "Qrad_H");
-        if ((solverChoice.rad_type != RadiationType::None) && amrex::FileExists(RadFileName)) {
+        if ((solverChoice.rad_type != RadiationType::None) && erf_checkpoint::file_exists_on_io(RadFileName)) {
             amrex::Print() << "Reading radiation heating rates" << std::endl;
             int nrad = qheating_rates[lev]->nComp();
             read_checkpoint_mf(*qheating_rates[lev],
                                MultiFabFileFullPrefix(lev, restart_chkfile, "Level_", "Qrad"),
                                lev, 0, 0, nrad, IntVect(0));
+        }
+
+        // The lagged microphysical heating. Without it (a checkpoint from a run without
+        // erf.lagged_mp_heating) it stays zero, and the first step heats impulsively.
+        if (solverChoice.lagged_mp_heating) {
+            if (!read_checkpoint_mf_if_present(*mp_heating[lev],
+                    MultiFabFileFullPrefix(lev, restart_chkfile, "Level_", "MPHeating"),
+                    lev, 0, 0, 1, IntVect(0))) {
+                amrex::Print() << "Checkpoint has no lagged microphysical heating on level " << lev
+                               << "; it starts from zero" << std::endl;
+            }
+        }
+
+        // SHOC's carried state. Without it (a checkpoint from before it was written, or from a
+        // run without SHOC on this level) SHOC starts afresh, as on a new level.
+        if (native_shoc_driver[lev]) {
+            MultiFab shoc_carried(grids[lev],dmap[lev],ShocDriver::NumCarried,0);
+            if (read_checkpoint_mf_if_present(shoc_carried,
+                    MultiFabFileFullPrefix(lev, restart_chkfile, "Level_", "ShocCarried"),
+                    lev, 0, 0, ShocDriver::NumCarried, IntVect(0))) {
+                native_shoc_driver[lev]->set_carried_state(shoc_carried);
+            }
         }
 
         IntVect ng = mapfac[lev][MapFacType::m_x]->nGrowVect();
@@ -1840,7 +2473,7 @@ ERF::ReadCheckpointFile ()
         std::string MapFacMFileName = MultiFabFileFullPrefix(lev, restart_chkfile, "Level_", "MapFactor_mx_H");
         read_checkpoint_mf(*mapfac[lev][MapFacType::m_x],
                            MultiFabFileFullPrefix(lev, restart_chkfile, "Level_",
-                                                  amrex::FileExists(MapFacMFileName) ? "MapFactor_mx" : "MapFactor_m"),
+                                                  erf_checkpoint::file_exists_on_io(MapFacMFileName) ? "MapFactor_mx" : "MapFactor_m"),
                            lev, 0, 0, 1, ng, /*src_ghosts=*/true);
 
 #if 0
@@ -1858,7 +2491,7 @@ ERF::ReadCheckpointFile ()
         std::string MapFacUFileName = MultiFabFileFullPrefix(lev, restart_chkfile, "Level_", "MapFactor_ux_H");
         read_checkpoint_mf(*mapfac[lev][MapFacType::u_x],
                            MultiFabFileFullPrefix(lev, restart_chkfile, "Level_",
-                                                  amrex::FileExists(MapFacUFileName) ? "MapFactor_ux" : "MapFactor_u"),
+                                                  erf_checkpoint::file_exists_on_io(MapFacUFileName) ? "MapFactor_ux" : "MapFactor_u"),
                            lev, 0, 0, 1, ng, /*src_ghosts=*/true);
 
 #if 0
@@ -1876,7 +2509,7 @@ ERF::ReadCheckpointFile ()
         std::string MapFacVFileName = MultiFabFileFullPrefix(lev, restart_chkfile, "Level_", "MapFactor_vx_H");
         read_checkpoint_mf(*mapfac[lev][MapFacType::v_x],
                            MultiFabFileFullPrefix(lev, restart_chkfile, "Level_",
-                                                  amrex::FileExists(MapFacVFileName) ? "MapFactor_vx" : "MapFactor_v"),
+                                                  erf_checkpoint::file_exists_on_io(MapFacVFileName) ? "MapFactor_vx" : "MapFactor_v"),
                            lev, 0, 0, 1, ng, /*src_ghosts=*/true);
 
 #if 0
@@ -1889,41 +2522,10 @@ ERF::ReadCheckpointFile ()
 
         // NOTE: We read MOST data in ReadCheckpointFileMOST (see below)!
 
-        // See if we wrote out SST data
-        std::string FirstSSTFileName = MultiFabFileFullPrefix(lev, restart_chkfile, "Level_", "SST_0_H");
-        if (amrex::FileExists(FirstSSTFileName))
-        {
-            amrex::Print() << "Reading SST data" << std::endl;
-            int ntimes = 1;
-            ng = vars_new[lev][Vars::cons].nGrowVect(); ng[2]=0;
-            sst_lev[lev][0] = std::make_unique<MultiFab>(ba2d[lev],dmap[lev],1,ng);
-            for (int nt(0); nt<ntimes; ++nt) {
-                read_checkpoint_mf(*sst_lev[lev][nt],
-                                   MultiFabFileFullPrefix(lev, restart_chkfile, "Level_",
-                                                          "SST_" + std::to_string(nt)),
-                                   lev, 0, 0, 1, ng, /*src_ghosts=*/true);
-            }
-        }
-
-        // See if we wrote out TSK data
-        std::string FirstTSKFileName = MultiFabFileFullPrefix(lev, restart_chkfile, "Level_", "TSK_0_H");
-        if (amrex::FileExists(FirstTSKFileName))
-        {
-            amrex::Print() << "Reading TSK data" << std::endl;
-            int ntimes = 1;
-            ng = vars_new[lev][Vars::cons].nGrowVect(); ng[2]=0;
-            tsk_lev[lev][0] = std::make_unique<MultiFab>(ba2d[lev],dmap[lev],1,ng);
-            for (int nt(0); nt<ntimes; ++nt) {
-                read_checkpoint_mf(*tsk_lev[lev][nt],
-                                   MultiFabFileFullPrefix(lev, restart_chkfile, "Level_",
-                                                          "TSK_" + std::to_string(nt)),
-                                   lev, 0, 0, 1, ng, /*src_ghosts=*/true);
-            }
-        }
-
-        // See if we wrote out LMASK data
+        // See if we wrote out LMASK data.  It is restored before the SST and TSK, as it
+        // decides where the surface layer takes each of them.
         std::string LMaskFileName = MultiFabFileFullPrefix(lev, restart_chkfile, "Level_", "LMASK_0_H");
-        if (amrex::FileExists(LMaskFileName))
+        if (erf_checkpoint::file_exists_on_io(LMaskFileName))
         {
             amrex::Print() << "Reading LMASK data" << std::endl;
             int ntimes = 1;
@@ -1954,8 +2556,91 @@ ERF::ReadCheckpointFile ()
             lmask_lev[lev][0]->FillBoundary(geom[lev].periodicity());
         }
 
+        std::string UnderlyingLMaskFileName = MultiFabFileFullPrefix(
+            lev, restart_chkfile, "Level_", "LMASK_UNDERLYING_0_H");
+        if (erf_checkpoint::file_exists_on_io(UnderlyingLMaskFileName))
+        {
+            amrex::Print() << "Reading underlying LMASK data" << std::endl;
+            ng = vars_new[lev][Vars::cons].nGrowVect(); ng[2]=0;
+            MultiFab underlying_at_t(ba2d[lev], dmap[lev], 1, ng);
+            read_checkpoint_mf(underlying_at_t,
+                               MultiFabFileFullPrefix(lev, restart_chkfile, "Level_",
+                                                      "LMASK_UNDERLYING_0"),
+                               lev, 0, 0, 1, ng, /*src_ghosts=*/true);
+            underlying_lmask_lev[lev] = std::make_unique<iMultiFab>(ba2d[lev], dmap[lev], 1, ng);
+            for (MFIter mfi(underlying_at_t); mfi.isValid(); ++mfi) {
+                const Box& bx = mfi.growntilebox();
+                Array4<int>  const& dst_arr = underlying_lmask_lev[lev]->array(mfi);
+                Array4<Real> const& src_arr = underlying_at_t.array(mfi);
+                ParallelFor(bx, [=] AMREX_GPU_DEVICE (int i, int j, int k)
+                {
+                    dst_arr(i,j,k) = int(src_arr(i,j,k));
+                });
+            }
+        } else if (solverChoice.buildings_type == BuildingsType::ImmersedForcing) {
+            // A checkpoint predating LMASK_UNDERLYING_0 cannot tell whether an old
+            // immersed footprint covered land or water.  Retain the historical
+            // land fallback before taking its baseline copy.
+            erf_checkpoint_landmask::restore_coarse_building_landmask(*lmask_lev[lev][0]);
+            capture_underlying_landmask(lev);
+        }
+
+        if (solverChoice.buildings_type == BuildingsType::ImmersedForcing) {
+            if (immersed_forcing_active(lev)) {
+                // The checkpoint may predate the buffer or have a different fine patch.
+                sync_immersed_landmask(lev);
+            } else if (underlying_lmask_lev[lev]) {
+                // The checkpoint may have been written while buildings were active on this
+                // level.  Disabling them restores the original land/water classification.
+                iMultiFab::Copy(*lmask_lev[lev][0], *underlying_lmask_lev[lev],
+                                0, 0, 1, lmask_lev[lev][0]->nGrowVect());
+                lmask_lev[lev][0]->FillBoundary(geom[lev].periodicity());
+            }
+        }
+
+        // See if we wrote out SST data
+        std::string FirstSSTFileName = MultiFabFileFullPrefix(lev, restart_chkfile, "Level_", "SST_0_H");
+        if (erf_checkpoint::file_exists_on_io(FirstSSTFileName))
+        {
+            amrex::Print() << "Reading SST data" << std::endl;
+            int ntimes = 1;
+            ng = vars_new[lev][Vars::cons].nGrowVect(); ng[2]=0;
+            sst_lev[lev][0] = std::make_unique<MultiFab>(ba2d[lev],dmap[lev],1,ng);
+            for (int nt(0); nt<ntimes; ++nt) {
+                read_checkpoint_mf(*sst_lev[lev][nt],
+                                   MultiFabFileFullPrefix(lev, restart_chkfile, "Level_",
+                                                          "SST_" + std::to_string(nt)),
+                                   lev, 0, 0, 1, ng, /*src_ghosts=*/true);
+            }
+        }
+
+        // See if we wrote out TSK data
+        std::string FirstTSKFileName = MultiFabFileFullPrefix(lev, restart_chkfile, "Level_", "TSK_0_H");
+        if (erf_checkpoint::file_exists_on_io(FirstTSKFileName))
+        {
+            amrex::Print() << "Reading TSK data" << std::endl;
+            int ntimes = 1;
+            ng = vars_new[lev][Vars::cons].nGrowVect(); ng[2]=0;
+            tsk_lev[lev][0] = std::make_unique<MultiFab>(ba2d[lev],dmap[lev],1,ng);
+            for (int nt(0); nt<ntimes; ++nt) {
+                read_checkpoint_mf(*tsk_lev[lev][nt],
+                                   MultiFabFileFullPrefix(lev, restart_chkfile, "Level_",
+                                                          "TSK_" + std::to_string(nt)),
+                                   lev, 0, 0, 1, ng, /*src_ghosts=*/true);
+            }
+        }
+
+        // SST and TSK are kept as absolute temperature; an older checkpoint may hold them as
+        // potential temperature.  The land mask, restored above, decides where the surface
+        // layer takes each of them.
+        if (surface_temperature_plan.method !=
+            erf_checkpoint_surface_temperature::SurfaceTemperatureMigration::None) {
+            convert_legacy_surface_temperature(lev, surface_temperature_plan,
+                                               legacy_psfc_ready);
+        }
+
         std::string LTypeFileName = MultiFabFileFullPrefix(lev, restart_chkfile, "Level_", "LANDTYPE_0_H");
-        if (amrex::FileExists(LTypeFileName))
+        if (erf_checkpoint::file_exists_on_io(LTypeFileName))
         {
             amrex::Print() << "Reading LANDTYPE data" << std::endl;
             int ntimes = 1;
@@ -1984,7 +2669,7 @@ ERF::ReadCheckpointFile ()
         }
 
         std::string STypeFileName = MultiFabFileFullPrefix(lev, restart_chkfile, "Level_", "SOILTYPE_0_H");
-        if (amrex::FileExists(STypeFileName))
+        if (erf_checkpoint::file_exists_on_io(STypeFileName))
         {
             amrex::Print() << "Reading SOILTYPE data" << std::endl;
             int ntimes = 1;
@@ -2013,7 +2698,7 @@ ERF::ReadCheckpointFile ()
         }
 
         std::string FirstUrbanFracFileName = MultiFabFileFullPrefix(lev, restart_chkfile, "Level_", "URBAN_FRAC_0_H");
-        if (amrex::FileExists(FirstUrbanFracFileName))
+        if (erf_checkpoint::file_exists_on_io(FirstUrbanFracFileName))
         {
             amrex::Print() << "Reading Urban fraction" << std::endl;
             int ntimes = 1;
@@ -2031,7 +2716,7 @@ ERF::ReadCheckpointFile ()
 
         // Read lat/lon if it exists
         std::string LatFileName = MultiFabFileFullPrefix(lev, restart_chkfile, "Level_", "LAT_H");
-        if (amrex::FileExists(LatFileName)) {
+        if (erf_checkpoint::file_exists_on_io(LatFileName)) {
             amrex::Print() << "Reading Lat/Lon variables" << std::endl;
             lat_m[lev] = std::make_unique<MultiFab>(ba2d[lev],dmap[lev],1,ngv);
             lon_m[lev] = std::make_unique<MultiFab>(ba2d[lev],dmap[lev],1,ngv);
@@ -2041,10 +2726,9 @@ ERF::ReadCheckpointFile ()
                                lev, 0, 0, 1, ngv, /*src_ghosts=*/true);
         }
 
-#ifdef ERF_USE_NETCDF
         // Read sinPhi and cosPhi if it exists
         std::string VarCorFileName = MultiFabFileFullPrefix(lev, restart_chkfile, "Level_", "SinPhi_H");
-        if (amrex::FileExists(VarCorFileName)) {
+        if (erf_checkpoint::file_exists_on_io(VarCorFileName)) {
             amrex::Print() << "Reading Coriolis factors" << std::endl;
             sinPhi_m[lev] = std::make_unique<MultiFab>(ba2d[lev],dmap[lev],1,ngv);
             cosPhi_m[lev] = std::make_unique<MultiFab>(ba2d[lev],dmap[lev],1,ngv);
@@ -2054,9 +2738,11 @@ ERF::ReadCheckpointFile ()
                                lev, 0, 0, 1, ngv, /*src_ghosts=*/true);
         }
 
+#ifdef ERF_USE_NETCDF
+
         if (solverChoice.use_real_bcs && solverChoice.init_type == InitType::WRFInput) {
             if (lev == 0) {
-                amrex::Print() << "Reading C1H/C2H/RDNW/MUB/PHB variables at level " << lev << std::endl;
+                amrex::Print() << "Reading C1H/C2H/C1F/C2F/RDNW/MUB/PHB variables at level " << lev << std::endl;
                 //
                 // These are 1-D columns and 2-D/3-D fields on the level-0 grids; all of them
                 // are redistributed the same way, so a changed level-0 decomposition carries
@@ -2066,6 +2752,18 @@ ERF::ReadCheckpointFile ()
                                    lev, 0, 0, 1, IntVect(0), /*src_ghosts=*/true);
                 read_checkpoint_mf(*wrf_C2H,  MultiFabFileFullPrefix(lev, restart_chkfile, "Level_", "C2H"),
                                    lev, 0, 0, 1, IntVect(0), /*src_ghosts=*/true);
+                // Checkpoints written before C1F/C2F were stored keep the c1f = 1, c2f = 0
+                // set when the arrays were made; C1H/C2H cannot rebuild them
+                bool has_cf = read_checkpoint_mf_if_present(*wrf_C1F, MultiFabFileFullPrefix(lev, restart_chkfile, "Level_", "C1F"),
+                                                            lev, 0, 0, 1, IntVect(0), /*src_ghosts=*/true);
+                has_cf = read_checkpoint_mf_if_present(*wrf_C2F, MultiFabFileFullPrefix(lev, restart_chkfile, "Level_", "C2F"),
+                                                       lev, 0, 0, 1, IntVect(0), /*src_ghosts=*/true) && has_cf;
+                if (!has_cf) {
+                    wrf_C1F->setVal(one);
+                    wrf_C2F->setVal(zero);
+                    amrex::Warning("Checkpoint has no C1F/C2F; using c1f = 1, c2f = 0 to decouple the wrfbdy "
+                                   "geopotential, which is right only for hybrid_opt = 0");
+                }
                 read_checkpoint_mf(*wrf_RDNW, MultiFabFileFullPrefix(lev, restart_chkfile, "Level_", "RDNW"),
                                    lev, 0, 0, 1, IntVect(0), /*src_ghosts=*/true);
                 read_checkpoint_mf(*wrf_MUB,  MultiFabFileFullPrefix(lev, restart_chkfile, "Level_", "MUB"),
@@ -2077,6 +2775,120 @@ ERF::ReadCheckpointFile ()
 #endif
     } // for lev
 
+    // The wrfinput land, building and soil fields that no land model takes: data of the initial time,
+    // restored onto this run's grids. Every restart restores what the checkpoint holds,
+    // also one that does not use the fields (the balance off, or a land model): they then
+    // reach the next checkpoint, and a later restart with the balance still finds them.
+    // A checkpoint written before they were stored, or by a run that held none, leaves
+    // the holder empty; where this run would read them at a start (reads_wrf_surface_fields,
+    // from a wrfinput file) a NOTE says so, since the erf.radiation.seb_*_from_file inputs
+    // that are applied again on a restart need the fields.
+    {
+        IntVect ng_sfc = vars_new[0][Vars::cons].nGrowVect(); ng_sfc[2] = 0;
+        Vector<Periodicity> period(finest_level+1);
+        for (int lev = 0; lev <= finest_level; ++lev) { period[lev] = geom[lev].periodicity(); }
+        wrf_surface_fields.read_checkpoint(restart_chkfile, finest_level+1, ba2d, dmap,
+                                           ng_sfc, period, refRatio());
+        bool any_field = false;
+        for (const auto& d : WRFSurfaceFields::catalog()) {
+            any_field = any_field || (wrf_surface_fields.get(0, d.id) != nullptr);
+        }
+        if (!any_field && reads_wrf_surface_fields() &&
+            solverChoice.init_type == InitType::WRFInput) {
+            Print() << "NOTE: the checkpoint holds no wrfinput land and soil field at level 0: "
+                       "it was written without the prognostic two-stream balance, with a land "
+                       "model, from a wrfinput file that gave none, or before these fields "
+                       "were stored. None is restored, and the wrfinput file is not read again "
+                       "on a restart.\n";
+        }
+    }
+
+    // Rebuild the resolved AGL height field after the WRF surface fields are restored above,
+    // including for flat building-only cases. Deferred fitted geometry additionally needs each
+    // level's restored z_phys. Reconstruct coarse to fine so a fileless level can inherit the
+    // closest coarser WRF source.
+    const bool fitted_buildings = defer_fitted_building_eb();
+    if (solverChoice.buildings_type == BuildingsType::ImmersedForcing) {
+        for (int lev = 0; lev <= finest_level; ++lev) {
+            if (fitted_buildings) { build_fitted_building_eb(lev); }
+            build_immersed_building_heights(lev);
+            if (fitted_buildings) {
+                make_terrain_blanking(lev);
+                check_if_cf_mismatch(lev);
+                if (immersed_forcing_active(lev)) { sync_immersed_landmask(lev); }
+            }
+        }
+    }
+
+    // The fixed dt of the run that wrote the checkpoint, if the inputs still give the same fixed
+    // dt on every level: restored exactly (lowered if the CFL limit lowered it).  With the same
+    // erf.cfl the restored grids are taken as checked, so the restart continues exactly as the
+    // run would have; with a different erf.cfl, ComputeDt checks them again
+    if (fixed_dt_cfl_limit && fixed_dt[0] > zero &&
+        erf_checkpoint::file_exists_on_io(restart_chkfile + "/fixed_dt_cfl_limit")) {
+        Vector<char> FixedDtCharPtr;
+        ParallelDescriptor::ReadAndBcastFile(restart_chkfile + "/fixed_dt_cfl_limit", FixedDtCharPtr);
+        std::istringstream fixed_dt_is(std::string(FixedDtCharPtr.dataPtr()), std::istringstream::in);
+        double chk_cfl = -1.0;
+        int chk_nlevs = 0;
+        fixed_dt_is >> chk_cfl >> chk_nlevs;
+        bool same_inputs = (chk_nlevs == max_level+1);
+        Vector<double> chk_dt(max_level+1), chk_fast_dt(max_level+1);
+        for (int lev = 0; same_inputs && lev <= max_level; ++lev) {
+            double given_dt = 0.0, given_fast_dt = 0.0;
+            fixed_dt_is >> given_dt >> given_fast_dt >> chk_dt[lev] >> chk_fast_dt[lev];
+            same_inputs = !fixed_dt_is.fail() && given_dt == fixed_dt[lev] && given_fast_dt == fixed_fast_dt[lev] &&
+                          chk_dt[lev] > 0.0 && chk_dt[lev] <= fixed_dt[lev];
+        }
+        if (same_inputs) {
+            if (chk_dt[0] < fixed_dt[0]) {
+                fixed_dt      = chk_dt;
+                fixed_fast_dt = chk_fast_dt;
+                Print() << "Restored the fixed dt lowered to the CFL limit from the checkpoint: "
+                        << fixed_dt[0] << " at level 0" << std::endl;
+            }
+            if (chk_cfl == static_cast<double>(cfl)) {
+                fixed_dt_check_grids.resize(finest_level+1);
+                for (int lev = 0; lev <= finest_level; ++lev) {
+                    fixed_dt_check_grids[lev] = grids[lev];
+                }
+            } else {
+                Print() << "erf.cfl = " << cfl << " differs from the " << chk_cfl
+                        << " of the checkpoint; checking the fixed dt against it again" << std::endl;
+            }
+        }
+    }
+
+    // erf.beta_s, if it was raised to the stability limit of the terrain during the run that
+    // wrote the checkpoint and the inputs still leave erf.use_variable_beta_s unset and give the
+    // same erf.beta_s and erf.beta_s_lambda
+    if (solverChoice.auto_raise_beta_s &&
+        erf_checkpoint::file_exists_on_io(restart_chkfile + "/raised_beta_s")) {
+        Vector<char> BetaSCharPtr;
+        ParallelDescriptor::ReadAndBcastFile(restart_chkfile + "/raised_beta_s", BetaSCharPtr);
+        std::istringstream beta_s_is(std::string(BetaSCharPtr.dataPtr()), std::istringstream::in);
+        double chk_beta_s_input = 0.0, chk_lambda = 0.0, chk_beta_s = 0.0;
+        beta_s_is >> chk_beta_s_input >> chk_lambda >> chk_beta_s;
+        if (!beta_s_is.fail() &&
+            chk_beta_s_input == static_cast<double>(solverChoice.beta_s_input) &&
+            chk_lambda       == static_cast<double>(solverChoice.beta_s_lambda) &&
+            chk_beta_s > static_cast<double>(solverChoice.beta_s)) {
+            solverChoice.beta_s = static_cast<Real>(chk_beta_s);
+            Print() << "Restored erf.beta_s raised to the stability limit from the checkpoint: "
+                    << solverChoice.beta_s << std::endl;
+        }
+    }
+
+    // A checkpoint written before erf.beta_s was raised to the stability limit may instead record
+    // that erf.use_variable_beta_s was turned on during the run.  That switch is no longer
+    // restored, so say so: the restarted run raises the constant erf.beta_s instead
+    if (solverChoice.auto_raise_beta_s &&
+        erf_checkpoint::file_exists_on_io(restart_chkfile + "/variable_beta_s")) {
+        Print() << "WARNING: the checkpoint turned on erf.use_variable_beta_s during the run; this is "
+                << "no longer restored, and erf.beta_s is raised to the stability limit of the terrain "
+                << "instead. Set erf.use_variable_beta_s = true to keep the variable beta_s" << std::endl;
+    }
+
     // Restore the LSM scalar step counter (e.g. NoahMP itimestep) so the
     // substepping schedule survives restart. lsm.Init() during
     // MakeNewLevelFromScratch has already reset itimestep to 0 (NoahmpIOVarInit);
@@ -2084,7 +2896,7 @@ ERF::ReadCheckpointFile ()
     // restart with the legacy reset-to-zero behavior.
     if (solverChoice.lsm_type == LandSurfaceType::NOAHMP) {
         std::string LsmStepFileName(restart_chkfile + "/lsm_step");
-        if (amrex::FileExists(LsmStepFileName)) {
+        if (erf_checkpoint::file_exists_on_io(LsmStepFileName)) {
             Vector<char> LsmStepCharPtr;
             ParallelDescriptor::ReadAndBcastFile(LsmStepFileName, LsmStepCharPtr);
             std::string LsmStepStr(LsmStepCharPtr.dataPtr());
@@ -2113,24 +2925,216 @@ ERF::ReadCheckpointFile ()
             // has already cold-initialized this state from wrfinput/tables; this
             // overwrites it with the checkpoint, and NoahMP's per-step In-transfer
             // pulls it into the physics state on the first Advance (issue #3255).
-            // Legacy checkpoints without this directory fall back to cold-init.
-            std::string LsmRestartDir(restart_chkfile + "/noahmp_restart");
-            for (int lev = 0; lev <= finest_level; ++lev) {
-                std::string LsmRestartFile = LsmRestartDir + "/Level_" + std::to_string(lev) + ".nc";
-                if (amrex::FileExists(LsmRestartFile)) {
-                    lsm.Read_Lsm_Restart(lev, LsmRestartDir);
-                    Print() << "Restored full NoahMP prognostic state from "
-                            << LsmRestartFile << " at level " << lev << std::endl;
-                } else {
-                    Print() << "NoahMP restart file " << LsmRestartFile << " is not present at level " << lev << std::endl;
-                    if (lev == 0) {
-                        Print() << "WARNING: NoahMP will cold-initialize from wrfinput at level " << lev << std::endl;
+            //
+            // Validation runs across ALL active driver-owned levels before ANY file
+            // is read, matching each nest by stable identity from noahmp_restart/Manifest
+            // (independent of input file list order or MPI rank count).
+            const std::string LsmRestartDir(restart_chkfile + "/noahmp_restart");
+            const std::string ManifestFile(LsmRestartDir + "/Manifest");
+
+            int restart_mode = 0; // 0 = legacy absent dir (cold-init), 1 = manifest, 2 = legacy single-nest
+            std::string validation_error;
+            Vector<Vector<int>> resolved_slots(finest_level + 1);
+            Vector<Vector<std::string>> resolved_files(finest_level + 1);
+            Vector<int> used_legacy_v1_crop(finest_level + 1, 0);
+
+            if (ParallelDescriptor::IOProcessor()) {
+                const bool dir_exists = amrex::FileSystem::Exists(LsmRestartDir);
+                const bool manifest_exists = dir_exists && amrex::FileExists(ManifestFile);
+
+                if (!dir_exists) {
+                    restart_mode = 0;
+                } else if (manifest_exists) {
+                    restart_mode = 1;
+                    std::ifstream min(ManifestFile);
+                    std::string mtext((std::istreambuf_iterator<char>(min)),
+                                      std::istreambuf_iterator<char>());
+                    std::vector<erf_wrf_nest::NoahmpRestartEntry> manifest_entries;
+                    if (!erf_wrf_nest::parse_noahmp_restart_manifest(mtext, manifest_entries, validation_error)) {
+                        restart_mode = -1;
                     } else {
-                        Print() << "NOTE: NoahMP will cold-initialize if a wrfinput file is present at level " << lev
-                                << " or it will interpolate from coarse if the file does not exist." << std::endl;
+                        // Reject unexpected manifest levels that are no longer active driver-owned levels.
+                        for (const auto& me : manifest_entries) {
+                            if (me.level < 0 || me.level > finest_level || !lsm.Runs_Own_Land_Driver(me.level)) {
+                                validation_error = "Noah-MP restart manifest contains entry '" + me.file +
+                                                   "' for level " + std::to_string(me.level) +
+                                                   ", which does not run its own Noah-MP driver in this restart.";
+                                restart_mode = -1;
+                                break;
+                            }
+                        }
+                    }
+
+                    if (restart_mode == 1) {
+                        for (int lev = 0; lev <= finest_level; ++lev) {
+                            if (!lsm.Runs_Own_Land_Driver(lev)) { continue; }
+                            const auto expected = lsm.Get_Lsm_Restart_Entries(lev);
+                            std::vector<int> slots_vec;
+                            std::vector<std::string> files_vec;
+                            std::vector<bool> legacy_full_vec;
+                            if (!erf_wrf_nest::match_noahmp_restart_level(
+                                    lev, expected, manifest_entries, slots_vec, files_vec,
+                                    validation_error, &legacy_full_vec)) {
+                                restart_mode = -1;
+                                break;
+                            }
+
+                            std::string missing_files;
+                            for (std::size_t n = 0; n < files_vec.size(); ++n) {
+                                const std::string full_path = LsmRestartDir + "/" + files_vec[n];
+                                if (!amrex::FileExists(full_path)) {
+                                    if (!missing_files.empty()) { missing_files += ", "; }
+                                    missing_files += full_path;
+                                }
+                            }
+                            if (!missing_files.empty()) {
+                                validation_error = "Incomplete NoahMP restart checkpoint at level " +
+                                                   std::to_string(lev) + ": missing " + missing_files;
+                                restart_mode = -1;
+                                break;
+                            }
+
+#ifdef ERF_USE_NETCDF
+                            for (std::size_t n = 0; n < files_vec.size(); ++n) {
+                                const std::string full_path = LsmRestartDir + "/" + files_vec[n];
+                                const bool is_legacy_full = (n < legacy_full_vec.size() && legacy_full_vec[n]);
+                                erf_wrf_nest::NoahmpRestartNcMeta nc_meta;
+                                if (!read_noahmp_restart_nc_meta(full_path, nc_meta, validation_error) ||
+                                    !erf_wrf_nest::validate_noahmp_restart_nc_meta(
+                                        expected[n], nc_meta, full_path, validation_error, is_legacy_full)) {
+                                    restart_mode = -1;
+                                    break;
+                                }
+                                if (is_legacy_full) {
+                                    if (!verify_noahmp_restart_nc_active_cells(
+                                            full_path, expected[n], grids[lev], validation_error)) {
+                                        restart_mode = -1;
+                                        break;
+                                    }
+                                    used_legacy_v1_crop[lev] = 1;
+                                }
+                            }
+                            if (restart_mode == -1) { break; }
+#endif
+
+                            resolved_slots[lev].assign(slots_vec.begin(), slots_vec.end());
+                            resolved_files[lev].assign(files_vec.begin(), files_vec.end());
+                        }
+                    }
+                } else {
+                    // Legacy pre-manifest checkpoint: noahmp_restart/ exists without Manifest.
+                    restart_mode = 2;
+                    for (int lev = 0; lev <= finest_level; ++lev) {
+                        if (!lsm.Runs_Own_Land_Driver(lev)) { continue; }
+                        const auto expected = lsm.Get_Lsm_Restart_Entries(lev);
+                        if (expected.size() > 1) {
+                            std::string missing_files;
+                            int found = 0;
+                            for (std::size_t n = 0; n < expected.size(); ++n) {
+                                const std::string f = LsmRestartDir + "/Level_" + std::to_string(lev) +
+                                                      "_" + std::to_string(n) + ".nc";
+                                if (amrex::FileExists(f)) {
+                                    ++found;
+                                } else {
+                                    if (!missing_files.empty()) { missing_files += ", "; }
+                                    missing_files += f;
+                                }
+                            }
+                            if (found < static_cast<int>(expected.size())) {
+                                validation_error = "Incomplete NoahMP multi-nest restart checkpoint at level " +
+                                                   std::to_string(lev) + ": missing " + missing_files +
+                                                   " (and no noahmp_restart/Manifest is present).";
+                            } else {
+                                validation_error = "Legacy positional NoahMP multi-nest checkpoint at level " +
+                                                   std::to_string(lev) + " lacks '" + ManifestFile +
+                                                   "' and cannot safely verify sibling nest identity or file "
+                                                   "ordering. Regenerate the checkpoint with the current ERF version.";
+                            }
+                            restart_mode = -1;
+                            break;
+                        }
+
+                        const std::string single_file = LsmRestartDir + "/Level_" + std::to_string(lev) + ".nc";
+                        if (!amrex::FileExists(single_file)) {
+                            validation_error = "Incomplete NoahMP restart checkpoint: '" + LsmRestartDir +
+                                               "' exists, but active driver-owned level " + std::to_string(lev) +
+                                               " is missing '" + single_file + "'.";
+                            restart_mode = -1;
+                            break;
+                        }
+#ifdef ERF_USE_NETCDF
+                        if (!expected.empty()) {
+                            erf_wrf_nest::NoahmpRestartNcMeta nc_meta;
+                            if (!read_noahmp_restart_nc_meta(single_file, nc_meta, validation_error) ||
+                                !erf_wrf_nest::validate_noahmp_restart_nc_meta(
+                                    expected[0], nc_meta, single_file, validation_error)) {
+                                restart_mode = -1;
+                                break;
+                            }
+                        }
+#endif
+                        resolved_slots[lev] = {-1};
+                        resolved_files[lev] = {"Level_" + std::to_string(lev) + ".nc"};
                     }
                 }
-            } // lev
+            }
+
+            ParallelDescriptor::Bcast(&restart_mode, 1, ParallelDescriptor::IOProcessorNumber());
+            if (restart_mode < 0) {
+                int err_len = static_cast<int>(validation_error.size());
+                ParallelDescriptor::Bcast(&err_len, 1, ParallelDescriptor::IOProcessorNumber());
+                if (!ParallelDescriptor::IOProcessor()) {
+                    validation_error.resize(static_cast<std::size_t>(err_len));
+                }
+                if (err_len > 0) {
+                    ParallelDescriptor::Bcast(validation_error.data(), err_len,
+                                              ParallelDescriptor::IOProcessorNumber());
+                }
+                amrex::Abort(validation_error);
+            }
+
+            if (restart_mode == 0) {
+                Print() << "WARNING: Legacy checkpoint " << restart_chkfile
+                        << " has no noahmp_restart directory; NoahMP will cold-initialize "
+                           "from land setup files on all driver-owned levels." << std::endl;
+            } else {
+                // Broadcast resolved slot mappings so every rank reads the exact validated file per nest.
+                for (int lev = 0; lev <= finest_level; ++lev) {
+                    if (!lsm.Runs_Own_Land_Driver(lev)) { continue; }
+                    int nslots = static_cast<int>(resolved_slots[lev].size());
+                    ParallelDescriptor::Bcast(&nslots, 1, ParallelDescriptor::IOProcessorNumber());
+                    if (!ParallelDescriptor::IOProcessor()) {
+                        resolved_slots[lev].resize(static_cast<std::size_t>(nslots));
+                    }
+                    if (nslots > 0) {
+                        ParallelDescriptor::Bcast(resolved_slots[lev].data(), nslots,
+                                                  ParallelDescriptor::IOProcessorNumber());
+                    }
+
+                    lsm.Read_Lsm_Restart(lev, LsmRestartDir, resolved_slots[lev]);
+
+                    if (ParallelDescriptor::IOProcessor()) {
+                        if (resolved_files[lev].size() > 1) {
+                            std::ostringstream flist;
+                            for (int k = 0; k < static_cast<int>(resolved_files[lev].size()); ++k) {
+                                if (k > 0) { flist << ", "; }
+                                flist << resolved_files[lev][k];
+                            }
+                            Print() << "Restored full NoahMP prognostic state from "
+                                    << resolved_files[lev].size() << " sibling nest files ("
+                                    << flist.str() << ") by nest identity"
+                                    << (used_legacy_v1_crop[lev] ? " (legacy pre-stamp V1 full-footprint manifest)" : "")
+                                    << " at level " << lev << std::endl;
+                        } else if (resolved_files[lev].size() == 1) {
+                            Print() << "Restored full NoahMP prognostic state from "
+                                    << LsmRestartDir << "/" << resolved_files[lev][0]
+                                    << (restart_mode == 2 ? " (legacy single-nest checkpoint)" : "")
+                                    << (used_legacy_v1_crop[lev] ? " (legacy pre-stamp V1 full-footprint manifest)" : "")
+                                    << " at level " << lev << std::endl;
+                        }
+                    }
+                }
+            }
         } // NoahMP
     } // has LSM
 
@@ -2277,7 +3281,7 @@ ERF::ReadCheckpointFile ()
             bdy_data_yhi.resize(ntimes_erfbdy);
 
             // Determine which times we need based on current simulation time.
-            double time_since_start_bdy = t_new[0] + start_time - start_bdy_time;
+            double time_since_start_bdy = t_new[0] + (start_time - start_bdy_time);
             int n_time_old = std::min(static_cast<int>(time_since_start_bdy / bdy_time_interval), ntimes_erfbdy-1);
             int n_time_new = n_time_old + 1;
 
@@ -2302,34 +3306,33 @@ ERF::ReadVelsOnlyFromCheckpointFile (int lev_to_fill, std::string& chkfile_for_v
 {
     Print() << "Reading vels only from native checkpoint " << chkfile_for_vels << " at level " << lev_to_fill << "\n";
 
-    // Header
-    std::string File(chkfile_for_vels + "/Header");
-
-    VisMF::IO_Buffer io_buffer(VisMF::GetIOBufferSize());
-
-    Vector<char> fileCharPtr;
-    ParallelDescriptor::ReadAndBcastFile(File, fileCharPtr);
-    std::string fileCharPtrString(fileCharPtr.dataPtr());
-    std::istringstream is(fileCharPtrString, std::istringstream::in);
-
     AMREX_ALWAYS_ASSERT(lev_to_fill >= 0 && lev_to_fill <= finest_level);
 
     int lev = lev_to_fill;
 
-    MultiFab xvel(convert(grids[lev],IntVect(1,0,0)),dmap[lev],1,0);
-    VisMF::Read(xvel, MultiFabFileFullPrefix(lev, chkfile_for_vels, "Level_", "XFace"));
-    MultiFab::Copy(vars_new[lev][Vars::xvel],xvel,0,0,1,0);
-    vars_new[lev][Vars::xvel].setBndry(bogus_large_value);
+    // The checkpoint may have been written on other grids (other ranks, max_grid_size or
+    // regridding), so each velocity is read on the grids stored with it, then copied onto
+    // this level's grids. The checkpoint's grids must cover this level's.
+    const int ivel[3] = {Vars::xvel, Vars::yvel, Vars::zvel};
+    const char* face_name[3] = {"XFace", "YFace", "ZFace"};
+    for (int idir = 0; idir < 3; ++idir) {
+        const std::string mf_name = MultiFabFileFullPrefix(lev, chkfile_for_vels, "Level_", face_name[idir]);
+        if (!erf_checkpoint::file_exists_on_io(mf_name + "_H")) {
+            Abort("erf.init_vels_from_checkpoint: " + mf_name + "_H not found; does " + chkfile_for_vels +
+                  " have level " + std::to_string(lev) + "?");
+        }
 
-    MultiFab yvel(convert(grids[lev],IntVect(0,1,0)),dmap[lev],1,0);
-    VisMF::Read(yvel, MultiFabFileFullPrefix(lev, chkfile_for_vels, "Level_", "YFace"));
-    MultiFab::Copy(vars_new[lev][Vars::yvel],yvel,0,0,1,0);
-    vars_new[lev][Vars::yvel].setBndry(bogus_large_value);
+        MultiFab vel;
+        VisMF::Read(vel, mf_name);
 
-    MultiFab zvel(convert(grids[lev],IntVect(0,0,1)),dmap[lev],1,0);
-    VisMF::Read(zvel, MultiFabFileFullPrefix(lev, chkfile_for_vels, "Level_", "ZFace"));
-    MultiFab::Copy(vars_new[lev][Vars::zvel],zvel,0,0,1,0);
-    vars_new[lev][Vars::zvel].setBndry(bogus_large_value);
+        MultiFab& dst = vars_new[lev][ivel[idir]];
+        if (!vel.boxArray().contains(dst.boxArray())) {
+            Abort("erf.init_vels_from_checkpoint: the level " + std::to_string(lev) + " grids in " +
+                  chkfile_for_vels + " do not cover the level " + std::to_string(lev) + " grids of this run");
+        }
+        dst.ParallelCopy(vel,0,0,1,IntVect(0),IntVect(0));
+        dst.setBndry(bogus_large_value);
+    }
 }
 
 /**
@@ -2340,11 +3343,12 @@ ERF::ReadVelsOnlyFromCheckpointFile (int lev_to_fill, std::string& chkfile_for_v
 void
 ERF::ReadCheckpointFileSurfaceLayer ()
 {
-    // Count number of surface layer boundaries to determine face prefix
+    // Count SurfaceLayer owners (including EB) to determine the state-file prefix
     int n_faces = 0;
     for (OrientationIter oit; oit; ++oit) {
         Orientation ori = oit();
-        if (phys_bc_type[ori] == ERF_BC::surface_layer) {
+        const bool eb_surface_layer = static_cast<int>(ori) == Orientation::zlo() && use_eb_surface_layer();
+        if ((phys_bc_type[ori] == ERF_BC::surface_layer) || eb_surface_layer) {
             n_faces += 1;
         }
     }
@@ -2370,7 +3374,7 @@ ERF::ReadCheckpointFileSurfaceLayer ()
             Vector<Vector<Real>> most_plane_avg;
             if (most_time_avg) {
                 const std::string MostAvgFile(restart_chkfile + "/most_time_average" + face);
-                if (amrex::FileExists(MostAvgFile)) {
+                if (erf_checkpoint::file_exists_on_io(MostAvgFile)) {
                     Vector<char> fileCharPtr;
                     ParallelDescriptor::ReadAndBcastFile(MostAvgFile, fileCharPtr);
                     std::string fileCharPtrString(fileCharPtr.dataPtr());
@@ -2410,7 +3414,7 @@ ERF::ReadCheckpointFileSurfaceLayer ()
 
                 auto read_most_var = [&] (const std::string& name, MultiFab* dst) {
                     const std::string mf_name = MultiFabFileFullPrefix(lev, restart_chkfile, "Level_", name);
-                    if (amrex::FileExists(mf_name + "_H")) {
+                    if (erf_checkpoint::file_exists_on_io(mf_name + "_H")) {
                         MultiFab m_var;
                         VisMF::Read(m_var, mf_name);
                         // The number of ghost cells depends on whether these live on a 2D or a 3D
@@ -2455,6 +3459,27 @@ ERF::ReadCheckpointFileSurfaceLayer ()
 
                 // Z0
                 read_most_var("Z0" + face, m_SurfaceLayer[ori]->get_z0(lev));
+                if (solverChoice.terrain_type == TerrainType::EB) {
+                    // Periodic copies of checkpoint ghosts can disagree at the
+                    // physical z boundaries, where no valid source overwrites
+                    // them. EB roughness is a horizontal map: restore its
+                    // vertical ghosts from the now-restored interior columns.
+                    MultiFab& z0 = *m_SurfaceLayer[ori]->get_z0(lev);
+                    for (MFIter mfi(z0); mfi.isValid(); ++mfi) {
+                        const int klo = mfi.validbox().smallEnd(2);
+                        const int khi = mfi.validbox().bigEnd(2);
+                        const auto a = z0.array(mfi);
+                        ParallelFor(mfi.fabbox(), [=] AMREX_GPU_DEVICE (int i, int j, int k) {
+                            if (k < klo || k > khi) {
+                                a(i,j,k) = a(i,j,amrex::Clamp(k,klo,khi));
+                            }
+                        });
+                    }
+                }
+
+                // Older checkpoints can contain initialization sentinels in
+                // immersed columns, which skip the usual MOST/LSM updates.
+                m_SurfaceLayer[ori]->set_immersed_surface_params(lev);
 
                 // The exponentially filtered averages.  We only mark the filter as initialized
                 // if every piece of its state came back, so that a partial restore degrades to

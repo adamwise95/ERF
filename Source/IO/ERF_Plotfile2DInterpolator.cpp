@@ -5,6 +5,8 @@
 #include "ERF_Plotfile2DFill.H"
 #include "ERF_EarthRelativeWind.H"
 
+#include <AMReX_Math.H>
+#include <algorithm>
 #include <cmath>
 #include <sstream>
 
@@ -13,8 +15,7 @@ using namespace amrex;
 namespace plotfile2d
 {
 
-namespace
-{
+namespace erf_detail_Plotfile2DInterpolator {
 
 struct SampledEarthWind
 {
@@ -105,6 +106,7 @@ SampledBracket find_sampled_bracket (SampledCoordinate coordinate,
                                      const Array4<const Real>& cons_arr,
                                      const Array4<const Real>& z_phys_cc_arr,
                                      const Array4<const Real>& z_phys_nd_arr,
+                                     const Array4<const Real>& z_sfc_nd_arr,
                                      const Array4<const Real>& p_hse_arr,
                                      bool have_z_phys_cc,
                                      bool use_hse_pressure,
@@ -125,7 +127,7 @@ SampledBracket find_sampled_bracket (SampledCoordinate coordinate,
             : (coordinate == SampledCoordinate::HeightAGL)
                 ? SampledFieldID::HeightAGL
                 : SampledFieldID::Pressure;
-        return sampled_field_value(field_id, cons_arr, z_phys_cc_arr, z_phys_nd_arr, p_hse_arr,
+        return sampled_field_value(field_id, cons_arr, z_phys_cc_arr, z_phys_nd_arr, z_sfc_nd_arr, p_hse_arr,
                                    have_z_phys_cc, use_hse_pressure, i, j, kk, moisture_indices);
     };
 
@@ -153,6 +155,7 @@ SampledBracket find_sampled_bracket (SampledCoordinate coordinate,
 }
 
 } // namespace
+using namespace erf_detail_Plotfile2DInterpolator;
 
 void
 fill_sampled_level_component (MultiFab& dst,
@@ -161,12 +164,14 @@ fill_sampled_level_component (MultiFab& dst,
                               const MultiFab& cons,
                               const MultiFab* z_phys_cc,
                               const MultiFab& z_phys_nd,
+                              const MultiFab& z_sfc_nd,
                               bool have_z_phys_cc,
                               const MoistureComponentIndices& moisture_indices,
                               int klo,
                               int khi,
                               const SampledWindSources& wind_sources,
-                              const MultiFab* p_hse)
+                              const MultiFab* p_hse,
+                              const SampledImmersedSources& immersed_sources)
 {
     const auto* sampled = descriptor.sampled_level ? &*descriptor.sampled_level : nullptr;
     if (sampled == nullptr) {
@@ -185,8 +190,18 @@ fill_sampled_level_component (MultiFab& dst,
     const int target_k = static_cast<int>(std::nearbyint(target));
     const Real missing_value = descriptor.missing_value;
     const bool is_wind_field = sampled_field_is_wind(field_id);
+    const bool is_immersed_field = sampled_field_is_immersed_diagnostic(field_id);
+    const MultiFab* immersed_source =
+        (field_id == SampledFieldID::TerrainIBMask) ? immersed_sources.terrain_ib_mask
+        : (field_id == SampledFieldID::IbsebNFaces) ? immersed_sources.ibseb_nfaces
+        : (field_id == SampledFieldID::IbsebTSkin) ? immersed_sources.ibseb_tskin
+        : (field_id == SampledFieldID::IbsebH) ? immersed_sources.ibseb_H : nullptr;
+    if (is_immersed_field && immersed_source == nullptr) {
+        fill_component_with_value(dst, dst_comp, missing_value);
+        return;
+    }
     const bool have_rotation = (wind_sources.cos_alpha != nullptr) || (wind_sources.sin_alpha != nullptr);
-    // The caller passes the base state pressure only for an anelastic run, in which case
+    // The caller passes the base state pressure only for an anelastic or pseudo-incompressible run, in which case
     //    that -- not the compressible EOS -- is the pressure of the system
     const bool use_hse_pressure = (p_hse != nullptr);
 
@@ -205,9 +220,14 @@ fill_sampled_level_component (MultiFab& dst,
     for (MFIter mfi(dst, TilingIfNotGPU()); mfi.isValid(); ++mfi)
     {
         const Box& bx = mfi.tilebox();
+        const Box source_box = cons.boxArray()[mfi.index()];
+        const int local_klo = std::max(klo, source_box.smallEnd(2));
+        const int local_khi = std::min(khi, source_box.bigEnd(2));
         const auto& dst_arr = dst.array(mfi);
         const auto& cons_arr = cons.const_array(mfi);
+        const auto& immersed_arr = is_immersed_field ? immersed_source->const_array(mfi) : cons_arr;
         const auto& z_phys_nd_arr = z_phys_nd.const_array(mfi);
+        const auto& z_sfc_nd_arr = z_sfc_nd.const_array(mfi);
         const auto& z_phys_cc_arr = have_z_phys_cc && z_phys_cc != nullptr
             ? z_phys_cc->const_array(mfi)
             : cons.const_array(mfi);
@@ -220,26 +240,28 @@ fill_sampled_level_component (MultiFab& dst,
 
         ParallelFor(bx, [=] AMREX_GPU_DEVICE(int i, int j, int k) noexcept {
             if (coordinate == SampledCoordinate::ModelIndex) {
-                if (target_k < klo || target_k > khi) {
+                if (target_k < local_klo || target_k > local_khi) {
                     dst_arr(i, j, k, dst_comp) = missing_value;
                     return;
                 }
 
-                if (is_wind_field) {
+                if (is_immersed_field) {
+                    dst_arr(i, j, k, dst_comp) = immersed_arr(i, j, target_k);
+                } else if (is_wind_field) {
                     const SampledEarthWind wind = earth_wind_at_cell_center(
                         i, j, target_k, xvel_arr, yvel_arr, zvel_arr, cos_alpha_arr, sin_alpha_arr,
                         have_rotation);
                     dst_arr(i, j, k, dst_comp) = wind_field_from_earth_wind(field_id, wind, missing_value);
                 } else {
                     dst_arr(i, j, k, dst_comp) =
-                        sampled_field_value(field_id, cons_arr, z_phys_cc_arr, z_phys_nd_arr, p_hse_arr,
+                        sampled_field_value(field_id, cons_arr, z_phys_cc_arr, z_phys_nd_arr, z_sfc_nd_arr, p_hse_arr,
                                             have_z_phys_cc, use_hse_pressure, i, j, target_k, moisture_indices);
                 }
                 return;
             }
 
-            const auto bracket = find_sampled_bracket(coordinate, target, klo, khi, i, j,
-                                                      cons_arr, z_phys_cc_arr, z_phys_nd_arr, p_hse_arr,
+            const auto bracket = find_sampled_bracket(coordinate, target, local_klo, local_khi, i, j,
+                                                      cons_arr, z_phys_cc_arr, z_phys_nd_arr, z_sfc_nd_arr, p_hse_arr,
                                                       have_z_phys_cc, use_hse_pressure, moisture_indices);
             if (!bracket.found) {
                 dst_arr(i, j, k, dst_comp) = missing_value;
@@ -252,7 +274,7 @@ fill_sampled_level_component (MultiFab& dst,
                                         : (coordinate == SampledCoordinate::HeightAGL)
                                             ? SampledFieldID::HeightAGL
                                             : SampledFieldID::Pressure,
-                                    cons_arr, z_phys_cc_arr, z_phys_nd_arr, p_hse_arr,
+                                    cons_arr, z_phys_cc_arr, z_phys_nd_arr, z_sfc_nd_arr, p_hse_arr,
                                     have_z_phys_cc, use_hse_pressure, i, j, bracket.klo, moisture_indices);
             const Real coord_hi =
                 sampled_field_value((coordinate == SampledCoordinate::HeightMSL)
@@ -260,9 +282,18 @@ fill_sampled_level_component (MultiFab& dst,
                                         : (coordinate == SampledCoordinate::HeightAGL)
                                             ? SampledFieldID::HeightAGL
                                             : SampledFieldID::Pressure,
-                                    cons_arr, z_phys_cc_arr, z_phys_nd_arr, p_hse_arr,
+                                    cons_arr, z_phys_cc_arr, z_phys_nd_arr, z_sfc_nd_arr, p_hse_arr,
                                     have_z_phys_cc, use_hse_pressure, i, j, bracket.khi, moisture_indices);
-            if (is_wind_field) {
+            if (is_immersed_field) {
+                // These diagnostics describe individual cells, including
+                // discrete face counts. Do not blend a wall diagnostic with
+                // a neighboring free cell that has no active IBSEB state.
+                // A midpoint tie selects the lower model index.
+                const int nearest_k = (bracket.klo == bracket.khi ||
+                    amrex::Math::abs(target - coord_lo) <= amrex::Math::abs(target - coord_hi))
+                    ? bracket.klo : bracket.khi;
+                dst_arr(i, j, k, dst_comp) = immersed_arr(i, j, nearest_k);
+            } else if (is_wind_field) {
                 const SampledEarthWind wind_lo = earth_wind_at_cell_center(
                     i, j, bracket.klo, xvel_arr, yvel_arr, zvel_arr, cos_alpha_arr, sin_alpha_arr,
                     have_rotation);
@@ -281,7 +312,7 @@ fill_sampled_level_component (MultiFab& dst,
                 dst_arr(i, j, k, dst_comp) = wind_field_from_earth_wind(field_id, wind_interp, missing_value);
             } else {
                 const Real field_lo =
-                    sampled_field_value(field_id, cons_arr, z_phys_cc_arr, z_phys_nd_arr, p_hse_arr,
+                    sampled_field_value(field_id, cons_arr, z_phys_cc_arr, z_phys_nd_arr, z_sfc_nd_arr, p_hse_arr,
                                         have_z_phys_cc, use_hse_pressure, i, j, bracket.klo, moisture_indices);
                 if (bracket.klo == bracket.khi) {
                     dst_arr(i, j, k, dst_comp) = field_lo;
@@ -289,7 +320,7 @@ fill_sampled_level_component (MultiFab& dst,
                 }
 
                 const Real field_hi =
-                    sampled_field_value(field_id, cons_arr, z_phys_cc_arr, z_phys_nd_arr, p_hse_arr,
+                    sampled_field_value(field_id, cons_arr, z_phys_cc_arr, z_phys_nd_arr, z_sfc_nd_arr, p_hse_arr,
                                         have_z_phys_cc, use_hse_pressure, i, j, bracket.khi, moisture_indices);
                 dst_arr(i, j, k, dst_comp) =
                     linear_interpolate(field_lo, field_hi, coord_lo, coord_hi, target);

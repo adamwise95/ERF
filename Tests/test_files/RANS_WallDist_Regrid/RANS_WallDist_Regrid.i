@@ -6,7 +6,7 @@
 # (MakeNewLevelFromCoarse); at t = 2.5 s patch A ends and patch B, elsewhere, begins, so the
 # regrid after step 3 moves level 1 (RemakeLevel).  Each makes level 1 on new grids, which
 # resets walldist to bogus_large_value.  The CTest entry bounds walldist in the final
-# plotfile over both levels: half a cell (8 m on level 1) to the top cell centre of level 0;
+# plotfile over both levels: half a cell (8 m on level 1) to the top cell center of level 0;
 # RANS_WallDist_NewLevel.i stops after step 2 and checks the level added from level 0.
 
 erf.prob_name = "ABL"
@@ -63,6 +63,7 @@ erf.max_geom_lscale = 1000.0
 
 # TIME STEP CONTROL
 erf.fixed_dt           = 1.0
+erf.fixed_dt_cfl_limit = false  # keep the fixed dt the test was set up with (erf-model/ERF#5238)
 erf.fixed_mri_dt_ratio = 6
 
 # DIAGNOSTICS & VERBOSITY

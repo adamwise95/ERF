@@ -3,7 +3,7 @@
 ERF
 ---
 
-ERF solves the governing equations for atmopsheric dynamics in a fully compressible form or using the anelastic approximation.
+ERF solves the governing equations for atmospheric dynamics in a fully compressible form or using the anelastic or pseudo-incompressible approximation.
 
 ERF is built on `AMReX <https://github.com/AMReX-Codes/amrex>`_,
 an adaptive mesh refinement software framework, which provides the underlying software infrastructure
@@ -44,9 +44,8 @@ In addition to this documentation, there is API documentation for ERF generated 
    GettingStarted.rst
    buildingConfiguration.rst
    Inputs.rst
-   SLM.rst
    Initialization.rst
-   CloudChamber.rst
+   Tools.rst
    BestPractices.rst
    AgenticWorkFlow.rst
    ERFKnowledgeAssistant.rst
@@ -58,24 +57,29 @@ In addition to this documentation, there is API documentation for ERF generated 
    :maxdepth: 1
 
    theory/GoverningEquations.rst
+   theory/UnitsAndConstants.rst
    theory/BaseState.rst
    theory/Buoyancy.rst
    theory/Microphysics.rst
-   SpectralBinMicrophysics.rst
-   theory/DNSvsLES.rst
-   theory/RANS.rst
-   theory/PBLschemes.rst
+   theory/Turbulence.rst
    theory/Forcings.rst
+   theory/Radiation.rst
+   theory/LandSurface.rst
+   theory/Forest.rst
+
+.. toctree::
+   :caption: APPLICATIONS
+   :maxdepth: 1
+
+   CloudChamber.rst
+   HITAnelastic.rst
+   Hurricanes.rst
    theory/WindFarmModels.rst
    theory/FireCoupling.rst
-   theory/Radiation.rst
-   Particles.rst
-   SuperDroplets.rst
-   ProblemInputs.rst
-   theory/Forest.rst
-   theory/ImmersedBoundarySEB.rst
-   theory/HindCast.rst
-   theory/UnitsAndConstants.rst
+   theory/FloodCoupling.rst
+   theory/StructureCoupling.rst
+   theory/DustCoupling.rst
+   buildings/index.rst
 
 .. toctree::
    :caption: IMPLEMENTATION
@@ -89,6 +93,7 @@ In addition to this documentation, there is API documentation for ERF generated 
    Discretizations.rst
    LinearSolvers.rst
    MeshRefinement.rst
+   Particles.rst
    BoundaryConditions.rst
    InflowTurbulenceGeneration.rst
    SurfaceLayer.rst
@@ -102,9 +107,10 @@ In addition to this documentation, there is API documentation for ERF generated 
    :caption: EXTERNAL COUPLING
    :maxdepth: 1
 
-   CouplingToAMRWind.rst
-   CouplingToWW3.rst
    CouplingToNoahMP.rst
+
+.. CouplingToAMRWind.rst is left out of the docs for now (the file is kept); to restore
+   it, add it back to the EXTERNAL COUPLING toctree above.
 
 .. toctree::
    :caption: ERF vs WRF

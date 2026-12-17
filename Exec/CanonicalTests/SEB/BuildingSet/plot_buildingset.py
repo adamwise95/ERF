@@ -5,10 +5,10 @@
 
   tskin_buildings.png   mean skin temperature of each building against solar time
   shadow_buildings.png  shadow fraction of each building (mutual shading)
-  faces_map.png         the faces at the last dump coloured by skin temperature,
+  faces_map.png         the faces at the last dump colored by skin temperature,
                         seen from above (walls drawn at their positions)
   tskin_slice.png       yt slice of ibseb_tskin at 25 m from the plotfile (needs yt)
-  shading_maps.png      every face coloured by the incident direct beam at three solar
+  shading_maps.png      every face colored by the incident direct beam at three solar
                         times, seen from the south-east, with the sun position in the
                         titles (zero = cast shadow or facing away from the sun)
   shading_top.png       the same from above: roofs as squares, wall columns as the
@@ -66,7 +66,7 @@ def shading_maps(files, c, dt, out):
     for ax, (hour, fn), d in zip(axs, picks, data):
         roof = d["dir"] == 2
         sc = ax.scatter(d["x_m"][roof], d["y_m"][roof], c=d["SW_direct_in"][roof], cmap="inferno", vmin=0, vmax=vmax, s=60, marker="s", edgecolors="none")
-        # Wall columns: all faces of a column share (x, y); colour by the column-mean direct beam.
+        # Wall columns: all faces of a column share (x, y); color by the column-mean direct beam.
         cols = {}
         for x, y, dr, sw in zip(d["x_m"][~roof], d["y_m"][~roof], d["dir"][~roof], d["SW_direct_in"][~roof]):
             cols.setdefault((x, y, int(dr)), []).append(sw)

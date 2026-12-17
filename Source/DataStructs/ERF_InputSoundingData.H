@@ -1,6 +1,8 @@
 #ifndef ERF_INPUT_SOUNDING_DATA_H_
 #define ERF_INPUT_SOUNDING_DATA_H_
 
+#include <algorithm>
+#include <cmath>
 #include <limits>
 #include <string>
 #include <iostream>
@@ -30,6 +32,15 @@ public:
         amrex::ParmParse pp("erf");
         pp.queryAdd("tau_nudging", tau_nudging);
 
+        // Interpolate the sounding winds at the height above the local terrain
+        // instead of the physical height (terrain-fitted meshes)
+        pp.queryAdd("input_sounding_wind_above_ground", wind_above_ground);
+
+        // Interpolate the sounding theta at the height above the local terrain as
+        // well; rho*theta, and so the pressure, stays at the physical height, and
+        // each column is then rebalanced hydrostatically with that theta
+        pp.queryAdd("input_sounding_theta_above_ground", theta_above_ground);
+
         // Read in input_sounding filename
         n_sounding_files = pp.countval("input_sounding_file");
         if (n_sounding_files > 0) {
@@ -53,19 +64,32 @@ public:
             input_sounding_time[0] = zero;
         }
 
-        // If we have more files than times or times than files we just use the minimum
-        int n = std::min(n_sounding_times, n_sounding_files);
-        n_sounding_files = n;
-        n_sounding_times = n;
-        input_sounding_file.resize(n);
-        input_sounding_time.resize(n);
     }
 
     /**
-     * @brief Resize host and device sounding arrays for the configured sounding times.
+     * @brief Check the sounding files and times, and resize the host and device sounding arrays.
+     *
+     * The checks are made here rather than in the constructor, which runs whatever erf.init_type
+     * is: they then apply only to a run that reads the soundings.
      */
     void resize_arrays ()
     {
+        // One time per file, in increasing order: the nudging interpolates between consecutive
+        //    soundings in time
+        if (n_sounding_times != n_sounding_files) {
+            amrex::Abort("erf.input_sounding_file names " + std::to_string(n_sounding_files) +
+                         " file(s) but erf.input_sounding_time gives " + std::to_string(n_sounding_times) +
+                         " time(s); give one time for each file");
+        }
+        for (int n = 1; n < n_sounding_times; ++n) {
+            if (input_sounding_time[n] <= input_sounding_time[n-1]) {
+                amrex::Abort("erf.input_sounding_time must be strictly increasing, but time " +
+                             std::to_string(n) + " (" + std::to_string(input_sounding_time[n]) +
+                             ") is not later than time " + std::to_string(n-1) + " (" +
+                             std::to_string(input_sounding_time[n-1]) + ")");
+            }
+        }
+
         ntimes = n_sounding_files;
 
         z_inp_sound.resize(ntimes);
@@ -124,20 +148,44 @@ public:
             // Read surface quantities from the first line
             std::getline(input_sounding_reader, line);
             std::istringstream iss(line);
-            iss >> press_ref_inp_sound >> theta_ref_inp_sound >> qv_ref_inp_sound;
-            press_ref_inp_sound *= 100; // convert from hPa to Pa
-            qv_ref_inp_sound *= amrex::Real(0.001); // convert from g/kg to kg/kg
+            amrex::Real press_sfc, theta_sfc, qv_sfc;
+            iss >> press_sfc >> theta_sfc >> qv_sfc;
+            press_sfc *= 100; // convert from hPa to Pa
+            qv_sfc *= amrex::Real(0.001); // convert from g/kg to kg/kg
+
+            // Only the first sounding sets the base state, the initial state and the surface
+            //    layer, so only its surface values are kept in the members.  A later sounding's
+            //    surface theta and qv are the bottom point of its own profiles, which the nudging
+            //    reads; its surface pressure would be used by nothing, so it must be that of the
+            //    first sounding (the base state does not change in time)
+            if (itime == 0) {
+                press_ref_inp_sound = press_sfc;
+                theta_ref_inp_sound = theta_sfc;
+                qv_ref_inp_sound    = qv_sfc;
+                have_first_surface  = true;
+            } else {
+                AMREX_ALWAYS_ASSERT_WITH_MESSAGE(have_first_surface,
+                    "InputSoundingData::read_from_file: the first sounding must be read before the others");
+                if (std::abs(press_sfc - press_ref_inp_sound) > surface_pressure_rtol * press_ref_inp_sound) {
+                    amrex::Abort("The surface pressure of input sounding " + input_sounding_file[itime] +
+                                 " (" + std::to_string(press_sfc * amrex::Real(0.01)) + " hPa) differs from that of " +
+                                 input_sounding_file[0] + " (" + std::to_string(press_ref_inp_sound * amrex::Real(0.01)) +
+                                 " hPa); the base state is set once from the first sounding, so every "
+                                 "input sounding must have the same surface pressure");
+                }
+            }
 
             // Add surface
             z_inp_sound_tmp.push_back(zbot); // height above sea level [m]
-            theta_inp_sound_tmp.push_back(theta_ref_inp_sound);
-            qv_inp_sound_tmp.push_back(qv_ref_inp_sound);
+            theta_inp_sound_tmp.push_back(theta_sfc);
+            qv_inp_sound_tmp.push_back(qv_sfc);
             U_inp_sound_tmp.push_back(0);
             V_inp_sound_tmp.push_back(0);
 
             // *************************************************************************************************
             // Make sure that if we specify surface values for temp in the inputs file and in the input sounding file,
-            //      those values must match
+            //      those values must match.  The surface layer takes them from the first sounding, so
+            //      later soundings, whose surface values may change, are not checked
             // *************************************************************************************************
             amrex::ParmParse pp_erf("erf");
 
@@ -155,7 +203,8 @@ public:
             pp_erf.query("most.surf_temp", old_surf_temp);
             if (old_surf_temp > amrex::Real(0.0)) { surf_temp = old_surf_temp; }
             bool surf_temp_specified = (surf_temp > amrex::Real(0.0));
-            if ( surf_temp_specified && (surf_temp != theta_inp_sound_tmp[0]) ) {
+            if ( itime == 0 && surf_temp_specified &&
+                 !surface_values_match(surf_temp, theta_inp_sound_tmp[0]) ) {
                 amrex::Print() << "Input sounding temp does not match most.pot_surf_temp" << std::endl;
                 amrex::Print() << "Modify one or both to match." << std::endl;
                 amrex::Abort();
@@ -170,7 +219,8 @@ public:
             amrex::Real surf_moist = amrex::Real(-1.0);
             pp_erf.queryAdd("most.surf_moist", surf_moist);
             bool surf_moist_specified = (surf_moist >= amrex::Real(0.0));
-            if ( surf_moist_specified && (surf_moist != qv_inp_sound_tmp[0]) ) {
+            if ( itime == 0 && surf_moist_specified &&
+                 !surface_values_match(surf_moist, qv_inp_sound_tmp[0]) ) {
                 amrex::Print() << "Input sounding qv does not match most.surf_moist" << std::endl;
                 amrex::Print() << "Modify one or both to match." << std::endl;
                 amrex::Abort();
@@ -285,23 +335,6 @@ public:
             // Vertical grid spacing
             dz = z_inp_sound[itime][k] - z_inp_sound[itime][k-1];
 
-            // The Newton residual F below is a pressure, so the tolerance it is
-            // tested against has to be scaled to the pressure being solved for.
-            // The iterate cannot do better than settle into a one-ulp limit
-            // cycle about the true root, which puts a hard floor of roughly
-            // ulp(p) on |F| -- 3.6e-12 for a 1.6e4 Pa pressure in double, and
-            // ~1e-2 Pa at 1e5 Pa in single.  The fixed 1e-12 Pa tolerance used
-            // here previously sat below that floor, so the iteration burned all
-            // of its allowed passes and reported a spurious non-convergence
-            // warning for a column that had in fact converged to roundoff.
-#ifdef AMREX_USE_FLOAT
-            const amrex::Real tol = amrex::Real(4)
-                                  * std::numeric_limits<amrex::Real>::epsilon()
-                                  * pm_integ[k-1];
-#else
-            const amrex::Real tol = amrex::Real(1.0e-12);
-#endif
-
             // Establish known constant
             rho_tot_lo = rhod_integ[k-1] * (one + qv_inp_sound[itime][k-1]);
             C  = -pm_integ[k-1] + myhalf*rho_tot_lo*CONST_GRAV*dz;
@@ -316,14 +349,12 @@ public:
             rho_tot_hi = rhod_integ[k] * (one + qv_inp_sound[itime][k]);
             F = pm_integ[k] + myhalf*rho_tot_hi*CONST_GRAV*dz + C;
 
-            // Do iterations
-            if (std::abs(F)>tol) {
-                bool maintain_Th = true;
-                HSEutils::Newton_Raphson_hse(tol, RdoCp, dz,
-                                             CONST_GRAV, C, theta_inp_sound[itime][k], T_hi,
-                                             qv_inp_sound[itime][k], qv_inp_sound[itime][k],
-                                             pm_integ[k], rhod_integ[k], F, maintain_Th);
-            }
+            // Do iterations, to the tolerance of every HSE pressure solve (HSEutils::newton_p_tolerance)
+            bool maintain_Th = true;
+            HSEutils::Newton_Raphson_hse(RdoCp, dz,
+                                         CONST_GRAV, C, theta_inp_sound[itime][k], T_hi,
+                                         qv_inp_sound[itime][k], qv_inp_sound[itime][k],
+                                         pm_integ[k], rhod_integ[k], F, maintain_Th);
 
 #if 0       // Printing
             amrex::Print() << z_inp_sound[itime][k]
@@ -497,6 +528,8 @@ public:
     int ntimes;
 
     amrex::Real tau_nudging = amrex::Real(5.0); // time scale used for nudging
+    bool wind_above_ground{false}; // sounding winds by height above the local terrain
+    bool theta_above_ground{false}; // sounding theta by height above the local terrain
 
     amrex::Vector<std::string> input_sounding_file = {};
     amrex::Vector<amrex::Real> input_sounding_time = {};
@@ -505,8 +538,34 @@ public:
 
     bool assume_dry{false};
 
-    // - read from file
+    // - read from file: the surface line of the first sounding
     amrex::Real press_ref_inp_sound, theta_ref_inp_sound, qv_ref_inp_sound; // input
+    bool have_first_surface{false};
+
+    // Relative difference allowed between the surface pressure of a later sounding and that of
+    //    the first sounding
+    static constexpr amrex::Real surface_pressure_rtol = amrex::Real(1.e-6);
+
+    // Relative difference allowed between a surface value in the inputs file (most.pot_surf_temp,
+    //    most.surf_moist) and the same value in the first sounding.  An exact test fails in single
+    //    precision: the sounding's qv is in g/kg and is scaled by 0.001, so e.g. 9.5 g/kg and
+    //    most.surf_moist = 0.0095 differ in the last bit (erf-model/ERF#5597).  Parsing and the
+    //    scaling round by a few ulp, so the tolerance is a few ulp of amrex::Real: about 2e-6 in
+    //    single precision and 4e-15 in double
+    static constexpr amrex::Real surface_match_rtol =
+        amrex::Real(16.0) * std::numeric_limits<amrex::Real>::epsilon();
+
+    /**
+     * @brief Whether an inputs-file surface value matches the sounding's, to surface_match_rtol.
+     *
+     * @param[in] a Surface value from the inputs file.
+     * @param[in] b The same surface value from the first sounding.
+     * @return True if |a - b| <= surface_match_rtol * max(|a|, |b|).
+     */
+    static bool surface_values_match (amrex::Real a, amrex::Real b)
+    {
+        return std::abs(a - b) <= surface_match_rtol * std::max(std::abs(a), std::abs(b));
+    }
 
     // This is a vector (over time) of Vectors
     amrex::Vector<amrex::Vector<amrex::Real>> z_inp_sound, theta_inp_sound, qv_inp_sound, U_inp_sound, V_inp_sound;
@@ -543,6 +602,13 @@ public:
  * @brief Surface reference potential temperature read from the input sounding [K].
  * @var InputSoundingData::qv_ref_inp_sound
  * @brief Surface reference water vapor mixing ratio read from the input sounding [kg/kg].
+ * @var InputSoundingData::have_first_surface
+ * @brief Whether the surface line of the first sounding has been read into the members above.
+ * @var InputSoundingData::surface_pressure_rtol
+ * @brief Relative tolerance on the surface pressure of a later sounding against the first one.
+ * @var InputSoundingData::surface_match_rtol
+ * @brief Relative tolerance on most.pot_surf_temp and most.surf_moist against the first sounding
+ *        (16 machine epsilons of amrex::Real).
  * @var InputSoundingData::z_inp_sound
  * @brief Interpolated host sounding heights for each sounding time [m].
  * @var InputSoundingData::theta_inp_sound

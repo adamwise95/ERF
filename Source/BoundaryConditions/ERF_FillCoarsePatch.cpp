@@ -37,7 +37,6 @@ ERF::FillCoarsePatch (int lev, double time)
                            &vars_new[lev-1][Vars::yvel], &vars_new[lev-1][Vars::zvel]},
                           {&vars_new[lev-1][Vars::cons],
                            &rU_new[lev-1], &rV_new[lev-1], &rW_new[lev-1]},
-                           base_state[lev-1], base_state[lev-1],
                            false, cons_only);
     }
 
@@ -63,7 +62,7 @@ ERF::FillCoarsePatch (int lev, double time)
 
     // Fill ghost cells of coarse momentum before interpolation to fine level.
     // VelocityToMomentum above fills only valid cells (IntVect{0} grow).  On restart
-    // from a non-AMR checkpoint, init_stuff initialises rU/rV/rW_new[lev-1] with large
+    // from a non-AMR checkpoint, init_stuff initializes rU/rV/rW_new[lev-1] with large
     // sentinel values for ALL cells including ghost cells; the checkpoint read then
     // overwrites only valid cells.  InterpFromCoarseLevel (see comments below) ASSUMES
     // ghost cells at lev-1 are already filled and uses them in its stencil near periodic
@@ -78,7 +77,6 @@ ERF::FillCoarsePatch (int lev, double time)
     // Interpolate all cell-centered variables from coarse to fine level
     // *****************************************************************
     //
-    Interpolater* mapper_c = &cell_cons_interp;
     Interpolater* mapper_f = &face_cons_linear_interp;
 
     //
@@ -89,10 +87,16 @@ ERF::FillCoarsePatch (int lev, double time)
     IntVect ngvect_cons = vars_new[lev][Vars::cons].nGrowVect();
     int      ncomp_cons = vars_new[lev][Vars::cons].nComp();
 
-    InterpFromCoarseLevel(vars_new[lev  ][Vars::cons], ngvect_cons, IntVect(0,0,0),
-                          vars_new[lev-1][Vars::cons], 0, 0, ncomp_cons,
-                          geom[lev-1], geom[lev],
-                          refRatio(lev-1), mapper_c, domain_bcs_type, BCVars::cons_bc);
+    InterpFromCoarseLevelCons(lev, vars_new[lev][Vars::cons], ngvect_cons, vars_new[lev-1][Vars::cons]);
+
+    // Refill the valid cells so that they hold the coarse amounts (weighted by detJ, and the
+    //    scalars restored); detJ is not available in all the ghost cells
+    {
+        MultiFab mf_v(vars_new[lev][Vars::cons].boxArray(), vars_new[lev][Vars::cons].DistributionMap(),
+                      ncomp_cons, 0);
+        InterpFromCoarseLevelCons(lev, mf_v, IntVect(0), vars_new[lev-1][Vars::cons], true);
+        MultiFab::Copy(vars_new[lev][Vars::cons], mf_v, 0, 0, ncomp_cons, 0);
+    }
 
     // ***************************************************************************
     // Physical bc's for cell centered variables at domain boundary
@@ -138,23 +142,24 @@ ERF::FillCoarsePatch (int lev, double time)
     // After interpolation of momentum, convert back to velocity
     // *********************************************************
     //
-    for (int which_lev = lev-1; which_lev <= lev; which_lev++)
-    {
-        c_vfrac = nullptr;
-        if (solverChoice.terrain_type == TerrainType::EB) {
-            c_vfrac = &((get_eb(which_lev).get_const_factory())->getVolFrac());
-        }
-
-        MomentumToVelocity(vars_new[which_lev][Vars::xvel],
-                           vars_new[which_lev][Vars::yvel],
-                           vars_new[which_lev][Vars::zvel],
-                           vars_new[which_lev][Vars::cons],
-                             rU_new[which_lev],
-                             rV_new[which_lev],
-                             rW_new[which_lev],
-                           Geom(which_lev).Domain(),
-                           domain_bcs_type, c_vfrac);
+    // Only at the new fine level: the coarse velocities are already correct, and converting the
+    //    coarse momenta (made from them above) back does not reproduce them bitwise -- at the
+    //    domain-boundary faces in particular -- so it would change the coarse solution just
+    //    because a finer level was created, even with one-way coupling.
+    c_vfrac = nullptr;
+    if (solverChoice.terrain_type == TerrainType::EB) {
+        c_vfrac = &((get_eb(lev).get_const_factory())->getVolFrac());
     }
+
+    MomentumToVelocity(vars_new[lev][Vars::xvel],
+                       vars_new[lev][Vars::yvel],
+                       vars_new[lev][Vars::zvel],
+                       vars_new[lev][Vars::cons],
+                         rU_new[lev],
+                         rV_new[lev],
+                         rW_new[lev],
+                       Geom(lev).Domain(),
+                       domain_bcs_type, c_vfrac, cf_fine_side(lev, vars_new[lev][Vars::cons]));
 
     // ***************************************************************************
     // Physical bc's at domain boundary

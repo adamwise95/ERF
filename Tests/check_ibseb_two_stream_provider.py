@@ -22,6 +22,8 @@ building reports (ibseb_buildings.csv).
   two_level_*/  IBSEB_TwoStreamProviderTwoLevel.i: a cube on level 1, a taller tower outside
                 it, level 1 refined in z too (--two-level-ref-z times nz layers), the
                 columns' longwave on the faces; a transparent and an absorbing sky
+  shallow/      the same buildings on a level-1 patch of partial height, whose canopy
+                forcing and source time are interpolated from the level-0 sweep
 
 Each face reads its column at its own height: a roof at the bottom of its fluid cell
 (interface m = k), a wall at the mean of its cell's two interfaces (k and k + 1).
@@ -61,6 +63,9 @@ The checks, and the defect each one catches:
      a gray column rebuilt here from the faces' air temperatures (linear in height for the
      deck's neutral sounding). Catches the walls reading the ground's longwave at the
      ground instead of at their height (17 W/m2 on the higher walls here).
+ 11. A shallow level gets nonzero, finite shortwave and longwave on its faces. Its run also
+     enables ground_view_shadow, so the beam, solar cosine and direct-beam ground albedo are
+     interpolated together.
 Stdlib only.
 """
 import argparse
@@ -145,12 +150,16 @@ def sw_layer(tau, w0, mu0, g=0.0):
     return r_dif, t_dif, r_dir, t_dir
 
 
-def sw_column(nz, tau, w0, mu, toa, alb):
+def sw_column(nz, tau, w0, mu, toa, alb, alb_dif=None, ground_beam=1.0):
     """Beam, total down and up at interfaces 0 .. nz of a uniform column over a ground of
-    albedo alb, by the adding method (ERF_TwoStreamColumn.H)."""
+    albedo alb, by the adding method (ERF_TwoStreamColumn.H). alb_dif is the ground's
+    albedo for diffuse light where it differs from alb, its albedo for the beam;
+    ground_beam scales the beam the ground reflects (0: a ground the beam does not reach,
+    for check_ibseb_ground_view_shadow.py)."""
     fdir = [toa * mu * math.exp(-tau * (nz - m) / mu) for m in range(nz + 1)]
     r_dif, t_dif, r_dir, t_dir = sw_layer(tau, w0, mu)
-    a, src = [alb] + [0.0] * nz, [alb * fdir[0]] + [0.0] * nz
+    alb_dif = alb if alb_dif is None else alb_dif
+    a, src = [alb_dif] + [0.0] * nz, [ground_beam * alb * fdir[0]] + [0.0] * nz
     for m in range(nz):
         den = max(1 - r_dif * a[m], 1e-12)
         a[m + 1] = r_dif + t_dif * t_dif * a[m] / den
@@ -332,6 +341,16 @@ def main():
           f"{len(lbad)} of {len(ab)} faces off the rebuilt column (relative {lw_tol:g})"
           + (f" (first {lbad[0]}: {ab[lbad[0]]['LW_ext']} vs {lexp[lbad[0]]})" if lbad else "")
           + f"; reading the ground's longwave at the ground would add up to {at_ground:.1f} W/m2")
+
+    shallow = faces(f"{w}/shallow/faces/set.lev1.rank*.csv")
+    bad_shallow = [k for k, f in shallow.items()
+                   if not all(math.isfinite(v) for v in f.values())]
+    lit_shallow = [k for k, f in shallow.items() if f["SW_abs"] > 1.0]
+    warm_shallow = [k for k, f in shallow.items() if f["LW_ext"] > 1.0]
+    check("11. shallow level: interpolated canopy forcing reaches the faces",
+          shallow and lit_shallow and warm_shallow and not bad_shallow,
+          f"{len(shallow)} faces, {len(lit_shallow)} with shortwave, "
+          f"{len(warm_shallow)} with longwave, {len(bad_shallow)} non-finite")
 
     print("ALL PASS" if ok else "FAILED")
     return 0 if ok else 1

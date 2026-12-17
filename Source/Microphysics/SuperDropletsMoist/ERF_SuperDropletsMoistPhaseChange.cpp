@@ -6,7 +6,8 @@
 using namespace amrex;
 
 /*! \brief Compute saturation ratio */
-static void saturation_ratio (MultiFab& a_sr,
+namespace erf_detail_SuperDropletsMoistPhaseChange {
+void saturation_ratio (MultiFab& a_sr,
                               const MultiFab& a_qv,
                               const MultiFab& a_temperature,
                               const MultiFab& a_pressure,
@@ -23,6 +24,8 @@ static void saturation_ratio (MultiFab& a_sr,
     }
     a_sr.FillBoundary();
 }
+} // namespace erf_detail_SuperDropletsMoistPhaseChange
+using namespace erf_detail_SuperDropletsMoistPhaseChange;
 
 /*! Compute phase change for a timestep */
 void SuperDropletsMoist::phaseChange ( const Real& a_dt,
@@ -30,10 +33,12 @@ void SuperDropletsMoist::phaseChange ( const Real& a_dt,
                                        const int a_lev )
 {
     BL_PROFILE("SuperDropletsMoist::phaseChange()");
+    const bool use_base = uses_anelastic_reference_pressure(a_lev);
+    const Real rdOcp = m_rdOcp;
     auto dt_s = a_dt / static_cast<Real>(m_num_substeps_phase_change);
 
     // Mask of cells not covered by a finer level.  Built once and shared by
-    // every sub-phase-change call so that cell-centred q/T updates skip
+    // every sub-phase-change call so that cell-centered q/T updates skip
     // coarse cells whose values will be overwritten by averaging-down.
     iMultiFab fine_mask = buildFineMask(a_lev);
 
@@ -42,13 +47,13 @@ void SuperDropletsMoist::phaseChange ( const Real& a_dt,
         // freezing/melting (solid <--> liquid) -  water
         if (m_with_ice) { phaseChange_SL_w(dt_s, a_z, a_lev, fine_mask); }
 
-        // evaporation and condensation (vapour <--> liquid) - water
+        // evaporation and condensation (vapor <--> liquid) - water
         phaseChange_LV_w(dt_s, a_z, a_lev, fine_mask);
 
-        // deposition and sublimation (vapour <--> solid) - water (ice)
+        // deposition and sublimation (vapor <--> solid) - water (ice)
         if (m_with_ice) { phaseChange_SV_i(dt_s, a_z, a_lev, fine_mask); }
 
-        // evaporation and condensation (vapour <--> liquid) - other species
+        // evaporation and condensation (vapor <--> liquid) - other species
         for (int is = m_istart_sp; is < m_num_species; is++) {
             phaseChange_LV_s(is, dt_s, a_z, a_lev, fine_mask);
         }
@@ -69,11 +74,15 @@ void SuperDropletsMoist::phaseChange ( const Real& a_dt,
 
             ParallelFor(bx, [=] AMREX_GPU_DEVICE(int i, int j, int k) noexcept
             {
-                t_arr(i,j,k,0) = getTgivenRandRTh( rho_arr(i,j,k,0),
+                if (use_base) {
+                    t_arr(i,j,k,0) = getTgivenPandTh(p_arr(i,j,k,0), theta_arr(i,j,k,0), rdOcp);
+                } else {
+                    t_arr(i,j,k,0) = getTgivenRandRTh( rho_arr(i,j,k,0),
                                                    rho_arr(i,j,k,0)*theta_arr(i,j,k,0),
                                                    qv_arr(i,j,k,0) );
-                p_arr(i,j,k,0) = getPgivenRTh( rho_arr(i,j,k,0)*theta_arr(i,j,k,0),
+                    p_arr(i,j,k,0) = getPgivenRTh( rho_arr(i,j,k,0)*theta_arr(i,j,k,0),
                                                qv_arr(i,j,k,0) );
+                }
             });
         }
 
@@ -107,9 +116,9 @@ void SuperDropletsMoist::phaseChange ( const Real& a_dt,
     }
 }
 
-/*! Condensation/evaporation (liquid <--> vapour) for water: shrink/grow the
+/*! Condensation/evaporation (liquid <--> vapor) for water: shrink/grow the
  * super-droplet particles for a timestep, depending on the ambient flow conditions
- * (saturation ratio,  saturation pressure, and temperature). Update the Eulerian vapour
+ * (saturation ratio,  saturation pressure, and temperature). Update the Eulerian vapor
  * and condensate mixing ratios accordingly. */
 void SuperDropletsMoist::phaseChange_LV_w ( const Real& a_dt,
                                             const Vector<std::unique_ptr<MultiFab>>& a_z,
@@ -117,6 +126,8 @@ void SuperDropletsMoist::phaseChange_LV_w ( const Real& a_dt,
                                             const iMultiFab& fine_mask )
 {
     BL_PROFILE("SuperDropletsMoist::phaseChange_LV_w()");
+    const bool use_base = uses_anelastic_reference_pressure(a_lev);
+    const Real rdOcp = m_rdOcp;
 
     auto& species = m_species[m_idx_w];
     auto& species_mat = m_super_droplets->getSpeciesMaterial(species);
@@ -153,7 +164,7 @@ void SuperDropletsMoist::phaseChange_LV_w ( const Real& a_dt,
     // particle advection mismatch into qv as spurious supersaturation).
     computeQcQrWater(*a_z[a_lev]);
 
-    // Compute total liquid and vapour water content qt
+    // Compute total liquid and vapor water content qt
     for ( MFIter mfi(*qv_ptr); mfi.isValid(); ++mfi) {
 
         Box bx = mfi.tilebox();
@@ -182,7 +193,7 @@ void SuperDropletsMoist::phaseChange_LV_w ( const Real& a_dt,
     // Compute new condensate mixing ratio
     computeQcQrWater(*a_z[a_lev]);
 
-    // Update vapour mixing ratio
+    // Update vapor mixing ratio
     for ( MFIter mfi(*qv_ptr); mfi.isValid(); ++mfi) {
 
         Box bx = mfi.tilebox();
@@ -195,6 +206,7 @@ void SuperDropletsMoist::phaseChange_LV_w ( const Real& a_dt,
 
         auto theta_arr = m_mic_fab_vars[a_lev][MicVar_SD::theta]->array(mfi);
         auto T_arr = m_mic_fab_vars[a_lev][MicVar_SD::temperature]->const_array(mfi);
+        auto p_arr = m_mic_fab_vars[a_lev][MicVar_SD::pressure]->const_array(mfi);
         auto dqc_arr = m_mic_fab_vars[a_lev][MicVar_SD::dqcdt]->array(mfi);
 
         auto mask_arr = fine_mask.const_array(mfi);
@@ -224,16 +236,17 @@ void SuperDropletsMoist::phaseChange_LV_w ( const Real& a_dt,
 
             dqc_arr(i,j,k) = - (qv_arr(i,j,k) - old_qv) / a_dt;
 
-            auto theta_over_T = theta_arr(i,j,k)/T_arr(i,j,k);
+            auto theta_over_T = sdm_theta_per_temperature(
+                theta_arr(i,j,k), T_arr(i,j,k), p_arr(i,j,k), rdOcp, use_base);
             theta_arr(i,j,k) += theta_over_T * fac_cond * (old_qv-qv_arr(i,j,k));
         });
     }
 
 }
 
-/*! Condensation/evaporation (liquid <--> vapour) for other species: shrink/grow the
+/*! Condensation/evaporation (liquid <--> vapor) for other species: shrink/grow the
  * super-droplet particles for a timestep, depending on the ambient flow conditions
- * (saturation ratio,  saturation pressure, and temperature). Update the Eulerian vapour
+ * (saturation ratio,  saturation pressure, and temperature). Update the Eulerian vapor
  * and condensate mixing ratios accordingly. */
 void SuperDropletsMoist::phaseChange_LV_s ( const int a_idx,
                                             const Real& a_dt,
@@ -242,6 +255,8 @@ void SuperDropletsMoist::phaseChange_LV_s ( const int a_idx,
                                             const iMultiFab& fine_mask )
 {
     BL_PROFILE("SuperDropletsMoist::phaseChange_LV_s()");
+    const bool use_base = uses_anelastic_reference_pressure(a_lev);
+    const Real rdOcp = m_rdOcp;
 
     auto& species = m_species[a_idx];
     auto& species_mat = m_super_droplets->getSpeciesMaterial(species);
@@ -290,7 +305,7 @@ void SuperDropletsMoist::phaseChange_LV_s ( const int a_idx,
     // Compute new condensate mixing ratio
     computeQcSpecies(a_idx, *a_z[a_lev]);
 
-    // Update vapour mixing ratio
+    // Update vapor mixing ratio
     for ( MFIter mfi(*qv_ptr); mfi.isValid(); ++mfi) {
 
         Box bx = mfi.tilebox();
@@ -302,6 +317,7 @@ void SuperDropletsMoist::phaseChange_LV_s ( const int a_idx,
 
         auto theta_arr = m_mic_fab_vars[a_lev][MicVar_SD::theta]->array(mfi);
         auto T_arr = m_mic_fab_vars[a_lev][MicVar_SD::temperature]->const_array(mfi);
+        auto p_arr = m_mic_fab_vars[a_lev][MicVar_SD::pressure]->const_array(mfi);
         auto L_by_Cp = species_mat.m_lat_vap / m_Cp;
 
         auto mask_arr = fine_mask.const_array(mfi);
@@ -319,7 +335,8 @@ void SuperDropletsMoist::phaseChange_LV_s ( const int a_idx,
             AMREX_ALWAYS_ASSERT(qv_arr(i,j,k) >= 0.0);
             AMREX_ALWAYS_ASSERT(qc_arr(i,j,k) >= 0.0);
 
-            auto theta_over_T = theta_arr(i,j,k)/T_arr(i,j,k);
+            auto theta_over_T = sdm_theta_per_temperature(
+                theta_arr(i,j,k), T_arr(i,j,k), p_arr(i,j,k), rdOcp, use_base);
             theta_arr(i,j,k) += theta_over_T * L_by_Cp * (old_qv-qv_arr(i,j,k));
         });
 
@@ -336,6 +353,8 @@ void SuperDropletsMoist::phaseChange_SL_w ( const Real& a_dt,
                                             const iMultiFab& fine_mask )
 {
     BL_PROFILE("SuperDropletsMoist::phaseChange_SL_w()");
+    const bool use_base = uses_anelastic_reference_pressure(a_lev);
+    const Real rdOcp = m_rdOcp;
 
     auto& species = m_species[m_idx_w];
     auto& species_mat = m_super_droplets->getSpeciesMaterial(species);
@@ -428,6 +447,7 @@ void SuperDropletsMoist::phaseChange_SL_w ( const Real& a_dt,
 
         auto theta_arr = m_mic_fab_vars[a_lev][MicVar_SD::theta]->array(mfi);
         auto T_arr = m_mic_fab_vars[a_lev][MicVar_SD::temperature]->const_array(mfi);
+        auto p_arr = m_mic_fab_vars[a_lev][MicVar_SD::pressure]->const_array(mfi);
 
         auto mask_arr = fine_mask.const_array(mfi);
 
@@ -443,7 +463,8 @@ void SuperDropletsMoist::phaseChange_SL_w ( const Real& a_dt,
 
             auto dq_liquid = q_liquid_old - q_liquid;
 
-            auto theta_over_T = theta_arr(i,j,k)/T_arr(i,j,k);
+            auto theta_over_T = sdm_theta_per_temperature(
+                theta_arr(i,j,k), T_arr(i,j,k), p_arr(i,j,k), rdOcp, use_base);
             theta_arr(i,j,k) += theta_over_T * fac_cond * dq_liquid;
         });
     }
@@ -452,9 +473,9 @@ void SuperDropletsMoist::phaseChange_SL_w ( const Real& a_dt,
     computeQiQgQsWater(*a_z[a_lev]);
 }
 
-/*! Deposition/sublimation (solid <--> vapour) for water (ice): shrink/grow the
+/*! Deposition/sublimation (solid <--> vapor) for water (ice): shrink/grow the
  * super-droplet particles for a timestep, depending on the ambient flow conditions
- * (saturation ratio,  saturation pressure, and temperature). Update the Eulerian vapour
+ * (saturation ratio,  saturation pressure, and temperature). Update the Eulerian vapor
  * and ice/graupel mixing ratios accordingly. */
 void SuperDropletsMoist::phaseChange_SV_i ( const Real& a_dt,
                                             const Vector<std::unique_ptr<MultiFab>>& a_z,
@@ -462,6 +483,8 @@ void SuperDropletsMoist::phaseChange_SV_i ( const Real& a_dt,
                                             const iMultiFab& fine_mask )
 {
     BL_PROFILE("SuperDropletsMoist::phaseChange_SV_i()");
+    const bool use_base = uses_anelastic_reference_pressure(a_lev);
+    const Real rdOcp = m_rdOcp;
 
     auto& species = m_species[m_idx_i];
     auto& species_mat = m_super_droplets->getSpeciesMaterial(species);
@@ -534,7 +557,7 @@ void SuperDropletsMoist::phaseChange_SV_i ( const Real& a_dt,
     // values left in the micro fabs by Copy_State_to_Micro.
     computeQiQgQsWater(*a_z[a_lev]);
 
-    // Compute total liquid and vapour water content qt
+    // Compute total liquid and vapor water content qt
     for ( MFIter mfi(*qv_ptr); mfi.isValid(); ++mfi) {
 
         Box bx = mfi.tilebox();
@@ -565,7 +588,7 @@ void SuperDropletsMoist::phaseChange_SV_i ( const Real& a_dt,
     // Compute new ice/graupel/snow mixing ratios
     computeQiQgQsWater(*a_z[a_lev]);
 
-    // Update vapour mixing ratio
+    // Update vapor mixing ratio
     for ( MFIter mfi(*qv_ptr); mfi.isValid(); ++mfi) {
 
         Box bx = mfi.tilebox();
@@ -579,6 +602,7 @@ void SuperDropletsMoist::phaseChange_SV_i ( const Real& a_dt,
 
         auto theta_arr = m_mic_fab_vars[a_lev][MicVar_SD::theta]->array(mfi);
         auto T_arr = m_mic_fab_vars[a_lev][MicVar_SD::temperature]->const_array(mfi);
+        auto p_arr = m_mic_fab_vars[a_lev][MicVar_SD::pressure]->const_array(mfi);
 
         auto mask_arr = fine_mask.const_array(mfi);
 
@@ -611,7 +635,8 @@ void SuperDropletsMoist::phaseChange_SV_i ( const Real& a_dt,
             AMREX_ALWAYS_ASSERT(qg_arr(i,j,k) >= 0.0);
             AMREX_ALWAYS_ASSERT(qs_arr(i,j,k) >= 0.0);
 
-            auto theta_over_T = theta_arr(i,j,k)/T_arr(i,j,k);
+            auto theta_over_T = sdm_theta_per_temperature(
+                theta_arr(i,j,k), T_arr(i,j,k), p_arr(i,j,k), rdOcp, use_base);
             theta_arr(i,j,k) += theta_over_T * fac_cond * (old_qv-qv_arr(i,j,k));
         });
     }

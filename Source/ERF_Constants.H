@@ -27,6 +27,9 @@ constexpr amrex::Real bogus_large_value = amrex::Real(1.e150);
 // the surface-layer scheme rather than taking an undefined LSM flux.
 constexpr amrex::Real lsm_undefined = bogus_large_value;
 
+// Finite neutral Obukhov length [m] for immersed columns in MOST and IB-aware PBL schemes.
+constexpr amrex::Real immersed_neutral_obukhov_length = amrex::Real(1.0e10);
+
 // The one definition of "this LSM coupling value was computed": finite and below the
 // lsm_undefined sentinel. amrex::Math::isfinite rather than std::isfinite because the
 // latter is always false in SYCL device code. Consumers that must also reject other
@@ -55,11 +58,6 @@ constexpr amrex::Real RdoCp        = R_d / Cp_d;
 constexpr amrex::Real CpoRd        = Cp_d / R_d;
 constexpr amrex::Real RvoRd        = R_v / R_d;
 constexpr amrex::Real RdoRv        = R_d / R_v;
-
-// epsilo / omeps are the CAM spellings of RdoRv and its complement; they appear
-// in the saturation-vapor-pressure formulas in Utils/ERF_SatMethods.H.
-constexpr amrex::Real epsilo       = RdoRv;
-constexpr amrex::Real omeps        = one - epsilo;
 
 constexpr amrex::Real L_v          = amrex::Real(2.5e6);    // latent heat of vaporization (J / kg)
 

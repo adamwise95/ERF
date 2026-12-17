@@ -1,6 +1,8 @@
 #include <ERF_SimpleAD.H>
 #include <ERF_IndexDefines.H>
+#include <ERF_LengthScaleCellSize.H>
 #include <ERF_Interpolation_1D.H>
+#include <algorithm>
 
 using namespace amrex;
 
@@ -14,14 +16,22 @@ SimpleAD::advance (const Geometry& geom,
                    MultiFab& W_old,
                    const MultiFab& mf_Nturb,
                    const MultiFab& mf_SMark,
+                   const MultiFab* z_phys_nd,
+                   const MultiFab* z_phys_cc,
                    const double& time)
 {
     AMREX_ALWAYS_ASSERT(W_old.nComp() > 0);
     AMREX_ALWAYS_ASSERT(mf_Nturb.nComp() > 0);
+    // The simple actuator disk source does not depend on height
+    amrex::ignore_unused(z_phys_nd, z_phys_cc);
     compute_freestream_velocity(cons_in, U_old, V_old, mf_SMark);
     source_terms_cellcentered(geom, cons_in, mf_SMark, mf_vars_simpleAD);
     update(dt_advance, cons_in, U_old, V_old, mf_vars_simpleAD);
-    compute_power_output(time);
+    // With mesh refinement, advance is called for every level and substep. The power
+    // output is written only from level 0, i.e. once per coarse time step
+    if (m_write_power_output) {
+        compute_power_output(time);
+    }
 }
 
 void
@@ -41,10 +51,22 @@ SimpleAD::compute_power_output (const double& time)
             std::cerr << "Error opening file!" << std::endl;
             Abort("Could not open file to write power output in ERF_AdvanceSimpleAD.cpp");
         }
+        // Outside the range of the table, the extrapolated power is limited to
+        // [0, max power in the table], so that a turbine below cut-in does not
+        // produce negative power
+        const Real max_power = (n_spec_table > 0) ? *std::max_element(power.begin(), power.end()) : zero;
         Real total_power = zero;
         for(int it=0; it<static_cast<int>(xloc.size()); it++){
-            Real avg_vel = freestream_velocity[it]/(disk_cell_count[it] + Real(1e-10));
+            // A turbine whose sampling disk has no cells (for eg. the disk is outside
+            // the domain) has no freestream velocity, and does not contribute
+            if (n_spec_table == 0 || disk_cell_count[it] <= zero) {
+                continue;
+            }
+            Real avg_vel = freestream_velocity[it]/disk_cell_count[it];
             Real turb_power = interpolate_1d(wind_speed.data(), power.data(), avg_vel, n_spec_table);
+            if (avg_vel < wind_speed[0] || avg_vel > wind_speed[n_spec_table-1]) {
+                turb_power = std::max(zero, std::min(turb_power, max_power));
+            }
             total_power = total_power + turb_power;
             //printf("avg vel and power is %d %0.15g, %0.15g\n", it, avg_vel, turb_power);
         }
@@ -177,7 +199,8 @@ SimpleAD::source_terms_cellcentered (const Geometry& geom,
     Gpu::copy(Gpu::hostToDevice, xloc.begin(), xloc.end(), d_xloc.begin());
     Gpu::copy(Gpu::hostToDevice, yloc.begin(), yloc.end(), d_yloc.begin());
 
-      auto dx = geom.CellSizeArray();
+      // dx in place of a dy over one cell, and the reverse (only dz is used as a spacing)
+      auto dx = LengthScaleCellSize(geom);
 
   // Domain valid box
       const amrex::Box& domain = geom.Domain();

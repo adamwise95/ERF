@@ -33,6 +33,14 @@ struct SampledWindSources
     const amrex::MultiFab* sin_alpha = nullptr;
 };
 
+struct SampledImmersedSources
+{
+    const amrex::MultiFab* terrain_ib_mask = nullptr;
+    const amrex::MultiFab* ibseb_nfaces = nullptr;
+    const amrex::MultiFab* ibseb_tskin = nullptr;
+    const amrex::MultiFab* ibseb_H = nullptr;
+};
+
 AMREX_GPU_HOST_DEVICE AMREX_FORCE_INLINE
 bool sampled_target_is_bracketed (amrex::Real target,
                                   amrex::Real c0,
@@ -63,15 +71,17 @@ void fill_sampled_level_component (amrex::MultiFab& dst,
                                    const amrex::MultiFab& cons,
                                    const amrex::MultiFab* z_phys_cc,
                                    const amrex::MultiFab& z_phys_nd,
+                                   const amrex::MultiFab& z_sfc_nd,
                                    bool have_z_phys_cc,
                                    const MoistureComponentIndices& moisture_indices,
                                    int klo,
                                    int khi,
                                    const SampledWindSources& wind_sources = {},
                                    // Base state pressure -- pass this only for an anelastic
-                                   //    run, in which case it is used in place of the
+                                   //    or pseudo-incompressible run, in which case it is used in place of the
                                    //    compressible EOS for the pressure field
-                                   const amrex::MultiFab* p_hse = nullptr);
+                                   const amrex::MultiFab* p_hse = nullptr,
+                                   const SampledImmersedSources& immersed_sources = {});
 
 } // namespace plotfile2d
 

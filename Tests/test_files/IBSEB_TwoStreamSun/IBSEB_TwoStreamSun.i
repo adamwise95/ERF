@@ -17,6 +17,7 @@ geometry.is_periodic = 1 1 0
 zlo.type = "NoSlipWall"
 zhi.type = "SlipWall"
 erf.fixed_dt           = 0.5
+erf.fixed_dt_cfl_limit = false  # keep the fixed dt the test was set up with (erf-model/ERF#5238)
 erf.substepping_cfl    = 0.5
 erf.sum_interval   = -1
 erf.v              = 0
@@ -37,6 +38,10 @@ erf.buildings_type = ImmersedForcing
 erf.buildings_file_name = cube_40m_10m_32x32.txt
 erf.immersed_forcing_substep = true
 eb2.small_volfrac = 0.005
+# The roof (z = 40 m) lies on a plane of the grid refined by 2 that the face-centered
+# EB factories are built on; in single precision that gives one face with more than
+# two cuts (erf-model/ERF#5006). In double precision there are none, so this changes nothing.
+eb2.cover_multiple_cuts = 1
 erf.if_use_most = true
 erf.if_z0 = 0.01
 erf.use_coriolis = false

@@ -8,6 +8,7 @@
 #include "ERF_IBSEBSolar.H"
 #include "ERF_IBSEBSlab.H"
 #include "ERF_IBSEBBalance.H"
+#include "ERF_IBSEBWallFunction.H"
 #include <ERF_TwoStreamCanopyForcing.H>
 #include <ERF_EOS.H>
 #include <ERF_IndexDefines.H>
@@ -23,6 +24,7 @@
 #include <algorithm>
 #include <limits>
 #include <map>
+#include <memory>
 #include <numeric>
 #include <set>
 #include <AMReX_BoxList.H>
@@ -35,7 +37,7 @@ namespace {
 /**
  * Host-readable view of one fab of a MultiFab.
  *
- * The face detection is a host loop at initialisation. On CPU builds the fab
+ * The face detection is a host loop at initialization. On CPU builds the fab
  * is read in place; on GPU builds a pinned copy is made so the loop does not
  * touch device memory. The copy keeps the fab's own box, so the returned
  * Array4 is indexed with the same global (i, j, k) as the device fab.
@@ -74,7 +76,7 @@ void fill (Gpu::DeviceVector<T>& d, size_t n, T value)
 }
 
 /**
- * Water vapour mixing ratio of cell (i, j, k): rho qv over rho, at least zero
+ * Water vapor mixing ratio of cell (i, j, k): rho qv over rho, at least zero
  * (as the two-stream column reads it, get_qv_from_state()), or zero when the
  * run has no moisture model (``qv_comp`` negative, the state then has no such
  * component).
@@ -103,6 +105,20 @@ struct HostInts
     {
         AMREX_ALWAYS_ASSERT(fab.box() == box);
         Gpu::copy(Gpu::hostToDevice, v.begin(), v.end(), fab.dataPtr());
+        Gpu::streamSynchronize();
+    }
+};
+
+/** Host mirror for a small column fab with two physical heights per column. */
+struct HostHeights
+{
+    FArrayBox fab;
+    explicit HostHeights (const Box& box) : fab(box, 2, The_Pinned_Arena()) { fab.setVal<RunOn::Host>(0.0); }
+    Array4<Real> array () { return fab.array(); }
+    void upload (FArrayBox& dst) const
+    {
+        AMREX_ALWAYS_ASSERT(dst.box() == fab.box() && dst.nComp() == 2);
+        Gpu::copy(Gpu::hostToDevice, fab.dataPtr(), fab.dataPtr() + fab.size(), dst.dataPtr());
         Gpu::streamSynchronize();
     }
 };
@@ -156,15 +172,16 @@ BoxArray column_box_array (const BoxArray& ba, const Box& domain)
  *
  * The scan visits every valid cell of every local fab in MFIter order, once.
  * A fluid cell (blanking < 0.5) contributes one face for each of its six
- * neighbours that is solid (blanking >= 0.5); the neighbour may sit in a
+ * neighbors that is solid (blanking >= 0.5); the neighbor may sit in a
  * ghost cell, which is why the blanking must have its ghost cells filled.
- * Neighbours outside the domain in a non-periodic direction are skipped, so
+ * Neighbors outside the domain in a non-periodic direction are skipped, so
  * a building against a non-periodic boundary has no face there. Solid cells
  * contribute no face, only the column map (the highest solid cell of each
  * column of the level's own boxes) that the building ids and the ray cast
- * read. A solid neighbour outside the level's grids, of a fluid or a solid
- * cell, means a building crosses the edge of a refined level; the scan
- * counts them and stops the run once all ranks have reported.
+ * read. A solid neighbor outside the level's grids, of a fluid or a solid
+ * cell, means a building crosses the edge of a refined level. Only faces
+ * whose fluid and solid cells both belong to this level are retained; the
+ * omitted boundary contacts are counted for a warning.
  *
  * Faces are appended in scan order, which makes them contiguous per fab;
  * m_fab_start records where each fab's faces begin. The per-direction,
@@ -175,7 +192,7 @@ BoxArray column_box_array (const BoxArray& ba, const Box& domain)
  * the one gather is of the distinct labels, one per building.
  */
 void
-IBFaceSet::build (const MultiFab& blanking, const Geometry& geom)
+IBFaceSet::build (const MultiFab& blanking, const Geometry& geom, const MultiFab* z_phys_nd)
 {
     const Box& domain = geom.Domain();
     const int nx  = domain.length(0);
@@ -195,33 +212,33 @@ IBFaceSet::build (const MultiFab& blanking, const Geometry& geom)
     m_z_ground = plo[2];
 
     // The face list of a cell must not depend on the decomposition: every
-    // valid cell has to see its six neighbours, which needs a filled ghost
+    // valid cell has to see its six neighbors, which needs a filled ghost
     // layer on the blanking.
     AMREX_ALWAYS_ASSERT_WITH_MESSAGE(blanking.nGrowVect().min() >= 1,
                                      "erf.ibseb: the blanking needs at least one ghost cell");
-    // The labelling below gives every column its scan index plus one as a label, in an int.
+    // The labeling below gives every column its scan index plus one as a label, in an int.
     AMREX_ALWAYS_ASSERT_WITH_MESSAGE(Long(nx) * ny < Long(std::numeric_limits<int>::max()),
                                      "erf.ibseb: the level has more columns than an int can label");
 
     // The level's own column map: one cell per column of each of the level's
-    // boxes, with one ghost cell for the neighbours the faces and the
-    // labelling read across boxes and periodic seams.
+    // boxes, with one ghost cell for the neighbors the faces and the
+    // labeling read across boxes and periodic seams.
     const BoxArray col_ba = column_box_array(blanking.boxArray(), domain);
     m_col_valid.define(col_ba, blanking.DistributionMap(), 1, IntVect(AMREX_D_DECL(1, 1, 0)));
     m_col_valid.setVal(-1);
+    m_col_height.define(col_ba, blanking.DistributionMap(), 2, IntVect(AMREX_D_DECL(1, 1, 0)));
+    m_col_height.setVal(plo[2]);
 
     std::vector<int>  h_i, h_j, h_k, h_dir, h_side, h_nbi, h_nbj;
-    std::vector<Real> h_area, h_xf, h_yf, h_zf;
-    // Solid neighbours outside the level's grids, of a fluid cell (a wall
-    // against the edge) or of a solid one (a building running across the
-    // edge, which a low roof can do with no fluid cell in between): a
-    // building that crosses the edge of a refined level, whose columns there
-    // this level cannot see.
+    std::vector<Real> h_area, h_xf, h_yf, h_zf, h_delta, h_z_ground, h_nx, h_ny, h_nz;
+    // A face needs a valid fluid cell and a valid solid neighbor on this
+    // level. Ghost solid cells outside the grids can be read from blanking,
+    // but their columns have no level-local height or building id.
     const BoxArray& level_ba = blanking.boxArray();
     Long n_outside = 0;
     Long first_outside = std::numeric_limits<Long>::max();   // lowest such cell, as a linear domain index
     auto solid_outside = [&] (const Array4<const Real>& b, const Box& vbox, const Box& fbox, const IntVect& nb) {
-        // A neighbour in the same valid box is in the level (the common case,
+        // A neighbor in the same valid box is in the level (the common case,
         // and every case on level 0): no lookup.
         if (vbox.contains(nb) || !fbox.contains(nb) || b(nb) < 0.5) { return false; }
         IntVect nbw = nb;
@@ -244,6 +261,16 @@ IBFaceSet::build (const MultiFab& blanking, const Geometry& geom)
         const Box& bx = mfi.validbox();
         const HostFab hf(blanking[mfi]);
         auto const& b = hf.array();
+        std::unique_ptr<HostFab> hz;
+        if (z_phys_nd) { hz = std::make_unique<HostFab>((*z_phys_nd)[mfi]); }
+        const auto zn = hz ? hz->array() : Array4<const Real>{};
+        auto node_z = [&] (int i, int j, int k) -> Real {
+            return hz ? zn(i,j,k) : Real(plo[2] + (k-klo)*dx[2]);
+        };
+        auto plane_z = [&] (int i, int j, int k) -> Real {
+            return Real(0.25) * (node_z(i,j,k) + node_z(i+1,j,k)
+                               + node_z(i,j+1,k) + node_z(i+1,j+1,k));
+        };
         const Box& fbox = Box(b);
         // The column map of this box: the highest solid cell of each of its
         // columns, as a domain-relative k index, -1 where the column carries
@@ -252,13 +279,23 @@ IBFaceSet::build (const MultiFab& blanking, const Geometry& geom)
         IArrayBox& cfab = m_col_valid[mfi];
         HostInts top(cfab.box(), -1);
         auto const& t = top.array();
+        HostHeights heights(cfab.box());
+        auto const& h = heights.array();
         const auto lo = lbound(bx);
         const auto hi = ubound(bx);
+        AMREX_ALWAYS_ASSERT_WITH_MESSAGE(!hz || zn.begin[2] <= klo,
+            "erf.ibseb: physical node heights must include the ground of every building column");
+        for (int j = lo.y; j <= hi.y; ++j) {
+        for (int i = lo.x; i <= hi.x; ++i) {
+            h(i,j,klo,0) = plane_z(i,j,klo);
+            h(i,j,klo,1) = h(i,j,klo,0);
+        }}
         for (int k = lo.z; k <= hi.z; ++k) {
         for (int j = lo.y; j <= hi.y; ++j) {
         for (int i = lo.x; i <= hi.x; ++i) {
             if (b(i, j, k) >= 0.5) {
                 t(i, j, klo) = std::max(t(i, j, klo), k - klo);
+                h(i,j,klo,1) = plane_z(i,j,k+1);
                 for (int d = 0; d < 3; ++d) {
                     for (int s = -1; s <= 1; s += 2) {
                         IntVect nb(i, j, k);
@@ -276,31 +313,73 @@ IBFaceSet::build (const MultiFab& blanking, const Geometry& geom)
                     if (!fbox.contains(nb)) { continue; }
                     if (!geom.isPeriodic(d) && !domain.contains(nb)) { continue; }
                     if (b(nb) < 0.5) { continue; }
-                    solid_outside(b, bx, fbox, nb);
+                    if (solid_outside(b, bx, fbox, nb)) { continue; }
                     h_i.push_back(i); h_j.push_back(j); h_k.push_back(k);
                     h_dir.push_back(d); h_side.push_back(s);
-                    // Face centre: the fluid cell centre moved half a cell toward the solid
-                    // (plo is the position of the domain's low corner cell).
-                    Real c[3] = { Real(plo[0] + (i - ilo + 0.5) * dx[0]), Real(plo[1] + (j - jlo + 0.5) * dx[1]), Real(plo[2] + (k - klo + 0.5) * dx[2]) };
-                    c[d] += 0.5 * s * dx[d];
+                    Real c[3] = { Real(plo[0] + (i - ilo + 0.5) * dx[0]),
+                                  Real(plo[1] + (j - jlo + 0.5) * dx[1]), Real(0.0) };
+                    Real n[3] = {0.0, 0.0, 0.0};
+                    n[d] = -static_cast<Real>(s);
+                    if (d == 0) {
+                        const int fi = i + (s > 0);
+                        c[0] += Real(0.5) * s * dx[0];
+                        c[2] = Real(0.25) * (node_z(fi,j,k) + node_z(fi,j+1,k)
+                                           + node_z(fi,j,k+1) + node_z(fi,j+1,k+1));
+                        h_area.push_back(dx[1] * Real(0.5) *
+                            (node_z(fi,j,k+1) + node_z(fi,j+1,k+1)
+                           - node_z(fi,j,k) - node_z(fi,j+1,k)));
+                    } else if (d == 1) {
+                        const int fj = j + (s > 0);
+                        c[1] += Real(0.5) * s * dx[1];
+                        c[2] = Real(0.25) * (node_z(i,fj,k) + node_z(i+1,fj,k)
+                                           + node_z(i,fj,k+1) + node_z(i+1,fj,k+1));
+                        h_area.push_back(dx[0] * Real(0.5) *
+                            (node_z(i,fj,k+1) + node_z(i+1,fj,k+1)
+                           - node_z(i,fj,k) - node_z(i+1,fj,k)));
+                    } else {
+                        const int fk = k + (s > 0);
+                        c[2] = plane_z(i,j,fk);
+                        const Real gx = Real(0.5) * (node_z(i+1,j,fk) + node_z(i+1,j+1,fk)
+                                                     - node_z(i,j,fk) - node_z(i,j+1,fk)) / dx[0];
+                        const Real gy = Real(0.5) * (node_z(i,j+1,fk) + node_z(i+1,j+1,fk)
+                                                     - node_z(i,j,fk) - node_z(i+1,j,fk)) / dx[1];
+                        const Real norm = std::sqrt(Real(1.0) + gx*gx + gy*gy);
+                        n[0] = static_cast<Real>(s) * gx / norm;
+                        n[1] = static_cast<Real>(s) * gy / norm;
+                        n[2] = -static_cast<Real>(s) / norm;
+                        h_area.push_back(face_area[2] * norm);
+                    }
                     h_xf.push_back(c[0]); h_yf.push_back(c[1]); h_zf.push_back(c[2]);
-                    // Column of the solid neighbour, unwrapped: it lies in this
+                    h_nx.push_back(n[0]); h_ny.push_back(n[1]); h_nz.push_back(n[2]);
+                    h_delta.push_back(d == 2 ? Real(0.5) * (plane_z(i,j,k+1) - plane_z(i,j,k)) * std::abs(n[2])
+                                              : Real(0.5) * dx[d]);
+                    h_z_ground.push_back(plane_z(nb[0],nb[1],klo));
+                    // Column of the solid neighbor, unwrapped: it lies in this
                     // box or in its ghost cell, where the periodic image is.
                     h_nbi.push_back(nb[0]); h_nbj.push_back(nb[1]);
-                    h_area.push_back(face_area[d]);
                 }
             }
         }}}
         top.upload(cfab);
+        heights.upload(m_col_height[mfi]);
     }
     m_fab_start.push_back(static_cast<int>(h_i.size()));
     m_nface = static_cast<int>(h_i.size());
     m_col_valid.FillBoundary(geom.periodicity());
+    m_col_height.FillBoundary(geom.periodicity());
+    m_min_view_sz = ibseb::hemisphere_min_sz(m_params.view_n_az, m_params.view_n_el);
+    const Real umax = (m_params.view_n_el - Real(0.5)) / m_params.view_n_el;
+    const Real cmax = std::sqrt(Real(1.0) - umax), smax = std::sqrt(umax);
+    for (size_t n = 0; n < h_dir.size(); ++n) {
+        if (h_dir[n] != 2) { continue; }
+        const Real nz = std::abs(h_nz[n]);
+        const Real shallow = cmax*nz - smax*std::sqrt(h_nx[n]*h_nx[n] + h_ny[n]*h_ny[n]);
+        m_min_view_sz = std::min(m_min_view_sz, std::max(Real(0.0), shallow));
+    }
+    ParallelDescriptor::ReduceRealMin(m_min_view_sz);
 
-    // The column map, the building ids and the ray cast below see only the
-    // level's own cells, so a building must lie wholly inside the level.
-    // ERF::init_ibseb() checks that for the buildings of the level below; this
-    // catches one only the refined level resolves.
+    // The column map and building ids hold this level's valid cells. A cut
+    // building gets a partial face list, with its omitted contacts reported.
     {
         Long n_out_all = n_outside;
         Long first_all = first_outside;
@@ -316,11 +395,13 @@ IBFaceSet::build (const MultiFab& blanking, const Geometry& geom)
                << " cell faces against solid cells outside its grids (the first solid one at x = "
                << plo[0] + (fi + 0.5) * dx[0] << " m, y = " << plo[1] + (fj + 0.5) * dx[1]
                << " m, z = " << plo[2] + (fk + 0.5) * dx[2] << " m)";
-            os << ": a building crosses the edge of the refined level. To fix the refined box, run"
-                  " `python3 Exec/CanonicalTests/SEB/ibseb_refinement_box.py <inputs>`: it checks the deck's"
-                  " erf.<name>.in_box_lo / in_box_hi against the height map and prints a box that no building"
-                  " crosses (or `... <inputs> --all --fit tight|relaxed` for a box around every building).";
-            Abort(os.str());
+            Print() << "WARNING: " << os.str()
+                    << "; IBSEB models only faces inside this level's grids."
+                       " Shadows outside the grids use the coarser level's building map."
+                       " An omitted face supplies no sensible heat to the atmosphere on either level:"
+                       " the refined level has no face source, and averaging down replaces the coarse"
+                       " source beneath the refined grids. Per-building reports and face CSV files"
+                       " include only the modeled part of the building.\n";
         }
     }
 
@@ -334,20 +415,19 @@ IBFaceSet::build (const MultiFab& blanking, const Geometry& geom)
     }
     ParallelDescriptor::ReduceIntMax(m_top_sample);
 
-    // Tallest column of the level over all ranks: the height a rising ray
-    // stops at (one cell above the highest solid cell; the ground when the
-    // level holds no solid cell).
-    {
-        const int kmax = m_col_valid.max(0);
-        m_col_top_max = (kmax >= 0) ? Real(m_z_ground + (kmax + 1.0) * dx[2]) : Real(m_z_ground);
-    }
+    // The ray cast needs physical heights, while the integer column map remains
+    // the source of building labels and of the solid/ground distinction.
+    m_z_ground   = m_col_height.min(0);
+    m_col_top_max = m_col_height.max(1);
 
     // Host copies of the column map, ghost cells filled: the column of a
-    // face's solid neighbour is in its fab's box or its ghost ring.
+    // face's solid neighbor is in its fab's box or its ghost ring.
     std::vector<HostInts> tops;
+    std::vector<HostFab> column_heights;
     std::vector<Box> vboxes;
     for (MFIter mfi(m_col_valid); mfi.isValid(); ++mfi) {
         tops.emplace_back(m_col_valid[mfi]);
+        column_heights.emplace_back(m_col_height[mfi]);
         vboxes.push_back(mfi.validbox());
     }
     const int nfab = static_cast<int>(tops.size());
@@ -357,9 +437,11 @@ IBFaceSet::build (const MultiFab& blanking, const Geometry& geom)
         std::vector<Real> h_hb(h_i.size());
         for (int li = 0; li < nfab; ++li) {
             auto const& t = tops[li].array();
+            auto const& h = column_heights[li].array();
             for (int n = m_fab_start[li]; n < m_fab_start[li + 1]; ++n) {
                 const int kt = t(h_nbi[n], h_nbj[n], klo);
-                h_hb[n] = (kt >= 0) ? (kt + 1.0) * dx[2] : 0.0;
+                h_hb[n] = (kt >= 0) ? h(h_nbi[n], h_nbj[n], klo, 1)
+                                           - h(h_nbi[n], h_nbj[n], klo, 0) : 0.0;
             }
         }
         upload(d_hbld, h_hb);
@@ -369,7 +451,7 @@ IBFaceSet::build (const MultiFab& blanking, const Geometry& geom)
     // Each box splits its solid columns into connected pieces (a depth-first
     // flood fill); a piece's label starts as the lowest scan index plus one
     // of its columns, and the pieces then take the lowest label of their
-    // neighbours across the box edges, through one ghost cell of m_lab,
+    // neighbors across the box edges, through one ghost cell of m_lab,
     // until no label changes anywhere: the pieces of one building all end
     // with the scan index of its first column. The rounds are as many as a
     // building's pieces are deep, so the exchange never depends on the
@@ -450,7 +532,7 @@ IBFaceSet::build (const MultiFab& blanking, const Geometry& geom)
             const int lx = vb.length(0);
             for (int j = lo.y; j <= hi.y; ++j) {
                 for (int i = lo.x; i <= hi.x; ++i) {
-                    if (i != lo.x && i != hi.x && j != lo.y && j != hi.y) { continue; }   // an inner column has no neighbour outside the box
+                    if (i != lo.x && i != hi.x && j != lo.y && j != hi.y) { continue; }   // an inner column has no neighbor outside the box
                     const int p = piece_of[li][(j - lo.y) * lx + (i - lo.x)];
                     if (p < 0) { continue; }
                     const int ni[4] = {i - 1, i + 1, i, i};
@@ -488,7 +570,7 @@ IBFaceSet::build (const MultiFab& blanking, const Geometry& geom)
         }
     }
     write_labels(piece_id);
-    // The id of each face: that of the column of its solid neighbour, in the
+    // The id of each face: that of the column of its solid neighbor, in the
     // fab's box or its ghost ring.
     std::vector<int> h_bid(m_nface);
     {
@@ -498,7 +580,7 @@ IBFaceSet::build (const MultiFab& blanking, const Geometry& geom)
             auto const& a = L.array();
             for (int n = m_fab_start[li]; n < m_fab_start[li + 1]; ++n) {
                 h_bid[n] = a(h_nbi[n], h_nbj[n], klo);
-                AMREX_ALWAYS_ASSERT_WITH_MESSAGE(h_bid[n] >= 1, "erf.ibseb: a face's solid neighbour has no building id");
+                AMREX_ALWAYS_ASSERT_WITH_MESSAGE(h_bid[n] >= 1, "erf.ibseb: a face's solid neighbor has no building id");
             }
         }
     }
@@ -535,7 +617,7 @@ IBFaceSet::build (const MultiFab& blanking, const Geometry& geom)
     // level rebuilds it with the levels below (add_outside_occluders()).
     build_ray_map({});
     if (m_params.debug) {
-        Print() << "[IBSEB DEBUG] lev=" << m_lev << " buildings labelled in " << n_rounds << " exchange round(s)\n";
+        Print() << "[IBSEB DEBUG] lev=" << m_lev << " buildings labeled in " << n_rounds << " exchange round(s)\n";
     }
     if (m_lev == 0) { warn_fixed_sun_below_floor(); }
 
@@ -568,6 +650,8 @@ IBFaceSet::build (const MultiFab& blanking, const Geometry& geom)
     upload(d_dir, h_dir); upload(d_side, h_side); upload(d_bid, h_bid);
     upload(d_area, h_area);
     upload(d_xf, h_xf); upload(d_yf, h_yf); upload(d_zf, h_zf);
+    upload(d_delta, h_delta); upload(d_z_ground, h_z_ground);
+    upload(d_nx, h_nx); upload(d_ny, h_ny); upload(d_nz, h_nz);
     fill(d_mat,      nf, 0);
     fill(d_albedo,   nf, m_params.albedo);
     fill(d_emis,     nf, m_params.emissivity);
@@ -577,7 +661,7 @@ IBFaceSet::build (const MultiFab& blanking, const Geometry& geom)
     fill(d_T_skin,   nf, m_params.T_skin_init);
     fill(d_T_slab,   nf * static_cast<size_t>(n_layers()), m_params.T_skin_init);
     // View fractions: placeholders (a roof sees the whole sky, a wall half sky
-    // and half ground) that compute_view_fractions() replaces at initialisation.
+    // and half ground) that compute_view_fractions() replaces at initialization.
     {
         std::vector<Real> fs(nf), fg(nf), fb(nf, 0.0);
         for (size_t n = 0; n < nf; ++n) {
@@ -587,6 +671,16 @@ IBFaceSet::build (const MultiFab& blanking, const Geometry& geom)
         }
         upload(d_f_sky, fs); upload(d_f_ground, fg); upload(d_f_bldg, fb);
     }
+    fill(d_f_ground_lit,  nf, Real(0.0));
+    // No ground landings until build_ground_landings() has run.
+    fill(d_gnd_start,     nf + 1, 0);
+    fill(d_gnd_far,       nf, 0);
+    d_gnd_land.clear();
+    d_gnd_rays.clear();
+    d_roof_face.clear();
+    m_roof_fab_start.clear();
+    m_roof_faces_built = false;
+    m_landings_built = false;
     fill(d_shadow,        nf, Real(0.0));
     fill(d_SW_direct_in,  nf, Real(0.0));
     fill(d_SW_diffuse_in, nf, Real(0.0));
@@ -629,14 +723,15 @@ IBFaceSet::build_ray_map (const std::vector<const IBFaceSet*>& below)
     Real z_max = m_col_top_max;
     for (const IBFaceSet* c : below) {
         AMREX_ALWAYS_ASSERT_WITH_MESSAGE(c->m_col_valid.ok(), "erf.ibseb: a level below has not been built");
-        AMREX_ALWAYS_ASSERT_WITH_MESSAGE(c->m_geom.Domain().smallEnd(2) == domain.smallEnd(2) && c->m_z_ground == m_z_ground,
-                                         "erf.ibseb: the levels do not share the ground");
+        AMREX_ALWAYS_ASSERT_WITH_MESSAGE(c->m_geom.Domain().smallEnd(2) == domain.smallEnd(2),
+                                         "erf.ibseb: the levels do not share the ground index");
         z_max = std::max(z_max, c->m_col_top_max);
+        m_z_ground = std::min(m_z_ground, c->m_z_ground);
     }
     m_col_top_max = z_max;
     // The shallowest ray the map follows to its end: the hemisphere's and the
     // sun's floor; the halo is its horizontal reach over the tallest column.
-    const Real sz_view = ibseb::hemisphere_min_sz(m_params.view_n_az, m_params.view_n_el);
+    const Real sz_view = m_min_view_sz;
     const Real sz_sun  = std::sin(m_params.sun_min_elev_deg * PI / 180.0);
     const Real sz_min  = std::min(sz_view, sz_sun);
     const Real height  = z_max - m_z_ground;
@@ -644,6 +739,8 @@ IBFaceSet::build_ray_map (const std::vector<const IBFaceSet*>& below)
     // The columns a ray at the floor can cross in x plus in y: what a walk is
     // followed for, however the patch is cut or wrapped.
     m_max_steps = static_cast<int>(std::min(Long(std::numeric_limits<int>::max() / 2), Long(halo[0]) + Long(halo[1])));
+    m_reach[0] = halo[0];
+    m_reach[1] = halo[1];
 
     // This rank's patch: its boxes grown by the halo. A halo wider than the
     // domain adds nothing beyond one domain width: where the direction is
@@ -692,11 +789,16 @@ IBFaceSet::build_ray_map (const std::vector<const IBFaceSet*>& below)
         pmap.push_back(all[n + 6]);
     }
     m_ray_patch.clear();
+    m_gnd_patch.clear();
+    m_gnd_patch_built = false;
+    m_ray_height_patch.clear();
     if (bl.isEmpty()) { return; }
     const BoxArray patch_ba(std::move(bl));
     const DistributionMapping patch_dm(pmap);
     m_ray_patch.define(patch_ba, patch_dm, 1, 0);
     m_ray_patch.setVal(-1);
+    m_ray_height_patch.define(patch_ba, patch_dm, 2, 0);
+    m_ray_height_patch.setVal(m_z_ground);
 
     // The levels below: each column of the patch that a level covers takes
     // that level's top, on the ratio x ratio columns of this level beneath
@@ -709,26 +811,32 @@ IBFaceSet::build_ray_map (const std::vector<const IBFaceSet*>& below)
         iMultiFab crse(amrex::coarsen(patch_ba, ratio), patch_dm, 1, 0);
         crse.setVal(-2);                                   // -2: that level does not cover the column
         crse.ParallelCopy(c->m_col_valid, 0, 0, 1, IntVect(0), IntVect(0), c->m_geom.periodicity());
-        const Real dz_c = c->m_dx[2], dz_f = m_dx[2];
-        AMREX_ALWAYS_ASSERT_WITH_MESSAGE(std::abs(dz_c / dz_f - std::round(dz_c / dz_f)) < 1.0e-6,
-                                         "erf.ibseb: the vertical cell sizes of the levels are not a whole ratio");
+        MultiFab crse_height(amrex::coarsen(patch_ba, ratio), patch_dm, 2, 0);
+        constexpr Real missing = Real(-1.e30);
+        crse_height.setVal(missing);
+        crse_height.ParallelCopy(c->m_col_height, 0, 0, 2, IntVect(0), IntVect(0), c->m_geom.periodicity());
         const int rx = ratio[0], ry = ratio[1];
         for (MFIter mfi(m_ray_patch); mfi.isValid(); ++mfi) {
             const Box& pb = mfi.validbox();
             auto const& p  = m_ray_patch.array(mfi);
             auto const& cr = crse.const_array(mfi);
+            auto const& ph = m_ray_height_patch.array(mfi);
+            auto const& ch = crse_height.const_array(mfi);
             ParallelFor(pb, [=] AMREX_GPU_DEVICE (int i, int j, int k) noexcept {
-                const int kc = cr(amrex::coarsen(i, rx), amrex::coarsen(j, ry), k);
+                const int ic = amrex::coarsen(i, rx), jc = amrex::coarsen(j, ry);
+                const int kc = cr(ic, jc, k);
                 if (kc == -2) { return; }
-                // The same height here: the top is kc + 1 cells of that level
-                // up, a whole number of cells of this one (rounded to keep it
-                // so whatever the precision of the division).
-                p(i, j, k) = (kc < 0) ? -1 : static_cast<int>((kc + 1) * dz_c / dz_f + Real(0.5)) - 1;
+                p(i, j, k) = kc;
+                if (ch(ic, jc, k, 0) != missing) {
+                    ph(i,j,k,0) = ch(ic,jc,k,0);
+                    ph(i,j,k,1) = ch(ic,jc,k,1);
+                }
             });
         }
     }
     // This level's own columns, with their periodic images.
     m_ray_patch.ParallelCopy(m_col_valid, 0, 0, 1, IntVect(0), IntVect(0), m_geom.periodicity());
+    m_ray_height_patch.ParallelCopy(m_col_height, 0, 0, 2, IntVect(0), IntVect(0), m_geom.periodicity());
     Gpu::streamSynchronize();
 
     if (m_params.debug) {
@@ -760,7 +868,7 @@ IBFaceSet::warn_fixed_sun_below_floor () const
     os << "erf.ibseb: the fixed sun stands " << elev << " deg above the horizon, below erf.ibseb.sun_min_elev_deg = "
        << m_params.sun_min_elev_deg << ", and the ray map of level " << m_lev << " does not span the domain: a building"
        " farther than " << m_halo[0] * m_dx[0] << " m in x or " << m_halo[1] * m_dx[1] << " m in y from a face casts no shadow"
-       " on it. Lower erf.ibseb.sun_min_elev_deg to the sun's elevation for exact shadows.";
+       " on it, nor on the ground beneath the face's column (erf.ibseb.two_stream_buildings). Lower erf.ibseb.sun_min_elev_deg to the sun's elevation for exact shadows.";
     if (ParallelDescriptor::IOProcessor()) { Warning(os.str().c_str()); }
 }
 
@@ -771,6 +879,7 @@ IBFaceSet::ray_map () const
     if (m_patch_box.ok()) {
         AMREX_ALWAYS_ASSERT_WITH_MESSAGE(m_ray_patch.local_size() == 1, "erf.ibseb: the ray map holds no patch for this rank");
         m.top = m_ray_patch.const_array(m_ray_patch.IndexArray()[0]);
+        m.heights = m_ray_height_patch.const_array(m_ray_height_patch.IndexArray()[0]);
     }
     m.ilo = m_dom_lo[0]; m.jlo = m_dom_lo[1];
     m.nx = m_nx; m.ny = m_ny;
@@ -780,6 +889,8 @@ IBFaceSet::ray_map () const
     m.z_ground = m_z_ground;
     m.z_max = m_col_top_max;
     m.max_steps = m_max_steps;
+    m.reach_x = m_reach[0];
+    m.reach_y = m_reach[1];
     return m;
 }
 
@@ -799,12 +910,12 @@ IBFaceSet::add_outside_occluders (const std::vector<const IBFaceSet*>& below)
  * Map this level's buildings to level 0's numbering through the labels of
  * the level below (see the header). Every column of a building votes with
  * the level-0 id of the coarse column under it (through the level below's own
- * map), unlabelled coarse columns abstaining, and the most frequent id wins
+ * map), unlabeled coarse columns abstaining, and the most frequent id wins
  * (the lowest on a tie). No single column is trusted: the coarse blanking is
- * a volume average, so a column the coarse level leaves unlabelled (a spire
+ * a volume average, so a column the coarse level leaves unlabeled (a spire
  * alone in its coarse cell) cannot unmap a building the level below
  * resolves through its other columns. A building none of whose columns lies
- * under a labelled coarse column is one only this level resolves; it maps to
+ * under a labeled coarse column is one only this level resolves; it maps to
  * 0, and a warning names it when the level below has buildings at all.
  * The level below's ids are brought under this level's columns by a
  * parallel copy; the votes, a few per building, are gathered from every rank
@@ -862,7 +973,7 @@ IBFaceSet::map_buildings_to_level0 (const IBFaceSet& coarser, const IntVect& rat
     if (!unmapped.empty() && coarser.m_nbld > 0) {
         std::ostringstream os;
         os << "erf.ibseb: level " << m_lev << " has " << unmapped.size()
-           << " building(s) that no labelled column of the level below lies under (level " << m_lev << " number";
+           << " building(s) that no labeled column of the level below lies under (level " << m_lev << " number";
         for (int b : unmapped) { os << " " << b; }
         os << "); they take erf.ibseb.material_default and building_level0 = 0 in the report";
         // Every rank holds the same votes and reaches the same verdict.
@@ -888,6 +999,7 @@ IBFaceSet::compute_view_fractions ()
     const int n_az = m_params.view_n_az, n_el = m_params.view_n_el;
     const ibseb::RayMap rm = ray_map();
     const int*  pd = d_dir.data();  const int* ps = d_side.data();
+    const Real* pnx = d_nx.data(); const Real* pny = d_ny.data(); const Real* pnz = d_nz.data();
     const Real* pxf = d_xf.data();  const Real* pyf = d_yf.data();  const Real* pzf = d_zf.data();
     Real* pfs = d_f_sky.data(); Real* pfg = d_f_ground.data(); Real* pfb = d_f_bldg.data();
     ParallelFor(m_nface, [=] AMREX_GPU_DEVICE (int f) noexcept {
@@ -895,15 +1007,20 @@ IBFaceSet::compute_view_fractions ()
         for (int ie = 0; ie < n_el; ++ie) {
             for (int ia = 0; ia < n_az; ++ia) {
                 Real sx, sy, sz;
-                ibseb::hemisphere_direction(pd[f], -ps[f], ia, ie, n_az, n_el, sx, sy, sz);
+                if (pd[f] == 2 && (pnx[f] != 0.0 || pny[f] != 0.0)) {
+                    ibseb::hemisphere_direction(pnx[f], pny[f], pnz[f], ia, ie, n_az, n_el, sx, sy, sz);
+                } else {
+                    ibseb::hemisphere_direction(pd[f], -ps[f], ia, ie, n_az, n_el, sx, sy, sz);
+                }
                 const int hit = ibseb::ray_hit(pxf[f], pyf[f], pzf[f], sx, sy, sz, rm);
                 if (hit == ibseb::RAY_SKY) ++n_sky; else if (hit == ibseb::RAY_GROUND) ++n_gnd; else ++n_bld;
             }
         }
-        const Real inv = 1.0 / static_cast<Real>(n_az * n_el);
+        const Real inv = ibseb::hemisphere_ray_weight(n_az, n_el);
         pfs[f] = n_sky * inv; pfg[f] = n_gnd * inv; pfb[f] = n_bld * inv;
     });
     Gpu::streamSynchronize();
+    if (m_params.ground_view_shadow || m_params.ground_sky_view) { build_ground_landings(); }
 
     if (m_params.debug) {
         std::vector<Real> fs(m_nface), fg(m_nface), fb(m_nface);
@@ -923,10 +1040,85 @@ IBFaceSet::compute_view_fractions ()
 }
 
 /**
+ * Where every face's ground rays land (see the header). One pass over the rays of the
+ * view fractions writes one word per ray (ibseb::ray_landing_word()); on the host each
+ * face's words are sorted and the equal ones counted, which gives the distinct landing
+ * columns, the rays in each, and the rays to the far field. The faces go through in
+ * batches so the words of the pass never take more than about 16 MB.
+ */
+void
+IBFaceSet::build_ground_landings ()
+{
+    const int n_az = m_params.view_n_az, n_el = m_params.view_n_el;
+    const int n_rays = n_az * n_el;
+    const ibseb::RayMap rm = ray_map();
+    const int*  pd = d_dir.data();  const int* ps = d_side.data();
+    const int*  pi = d_i.data();    const int* pj = d_j.data();
+    const Real* pxf = d_xf.data();  const Real* pyf = d_yf.data();  const Real* pzf = d_zf.data();
+    std::vector<int> start(static_cast<size_t>(m_nface) + 1, 0), far_rays(m_nface, 0), rays;
+    std::vector<unsigned int> land;
+    const int batch = amrex::max(1, (1 << 22) / n_rays);
+    Gpu::DeviceVector<unsigned int> d_word;
+    std::vector<unsigned int> word;
+    Long n_kept = 0;
+    for (int f0 = 0; f0 < m_nface; f0 += batch) {
+        const int nb = amrex::min(batch, m_nface - f0);
+        d_word.resize(static_cast<size_t>(nb) * n_rays);
+        unsigned int* pword = d_word.data();
+        ParallelFor(nb, [=] AMREX_GPU_DEVICE (int m) noexcept {
+            const int f = f0 + m;
+            unsigned int* w = pword + static_cast<Long>(m) * n_rays;
+            for (int ie = 0; ie < n_el; ++ie) {
+                for (int ia = 0; ia < n_az; ++ia) {
+                    Real sx, sy, sz;
+                    ibseb::hemisphere_direction(pd[f], -ps[f], ia, ie, n_az, n_el, sx, sy, sz);
+                    w[ie * n_az + ia] = ibseb::ray_landing_word(pxf[f], pyf[f], pzf[f], sx, sy, sz, rm, pi[f], pj[f]);
+                }
+            }
+        });
+        Gpu::streamSynchronize();
+        word.resize(d_word.size());
+        Gpu::copy(Gpu::deviceToHost, d_word.begin(), d_word.end(), word.begin());
+        Gpu::streamSynchronize();
+        for (int m = 0; m < nb; ++m) {
+            const int f = f0 + m;
+            unsigned int* w = word.data() + static_cast<size_t>(m) * n_rays;
+            std::sort(w, w + n_rays);
+            for (int n = 0; n < n_rays; ++n) {
+                if (w[n] == ibseb::landing_none) { continue; }
+                if (w[n] == ibseb::landing_far) { ++far_rays[f]; continue; }
+                ++n_kept;
+                if (n > 0 && w[n] == w[n - 1]) { ++rays.back(); }
+                else { land.push_back(w[n]); rays.push_back(1); }
+            }
+            AMREX_ALWAYS_ASSERT_WITH_MESSAGE(land.size() < static_cast<size_t>(std::numeric_limits<int>::max()),
+                "erf.ibseb.ground_view_shadow: more ground landings on one rank than an int counts;"
+                " lower erf.ibseb.view_n_az / view_n_el or use more ranks");
+            start[f + 1] = static_cast<int>(land.size());
+        }
+    }
+    upload(d_gnd_start, start);
+    upload(d_gnd_far, far_rays);
+    upload(d_gnd_land, land);
+    upload(d_gnd_rays, rays);
+    Gpu::streamSynchronize();
+    m_landings_built = true;
+
+    if (m_params.debug) {
+        Long sums[3] = {static_cast<Long>(land.size()), n_kept, 0};
+        for (int n = 0; n < m_nface; ++n) { sums[2] += far_rays[n]; }
+        ParallelDescriptor::ReduceLongSum(sums, 3);
+        Print() << "[IBSEB DEBUG] lev=" << m_lev << " ground view shadow: " << sums[1] << " ground rays land in "
+                << sums[0] << " columns kept (" << sums[0] * Long(sizeof(unsigned int) + sizeof(int)) << " bytes), "
+                << sums[2] << " ground rays to the far field\n";
+    }
+}
+
+/**
  * Longwave of the current step. One kernel per fab over that fab's faces,
  * reading the air temperature of the fluid cell from the conserved state
  * (dry density, potential temperature and, with a moisture model, water
- * vapour through the equation of state; cell_qv()). With
+ * vapor through the equation of state; cell_qv()). With
  * lw_mode = two_stream the sky and ground terms come from the canopy forcing
  * of the face's column, read from the 2D fab of the same local index (the
  * level's grids flattened, on the same distribution).
@@ -1063,6 +1255,27 @@ IBFaceSet::check_canopy_layout (const MultiFab& cons, const TwoStreamCanopyView&
     AMREX_ALWAYS_ASSERT_WITH_MESSAGE(ok,
         "erf.ibseb.radiation = two_stream: level " + std::to_string(m_lev) +
         "'s two-stream beam, cosine of the zenith or interface fluxes are not laid out on the level's grids");
+    // The ground's direct-beam albedo, read at index 0 in z of the face's column.
+    if (m_params.ground_view_shadow) {
+        AMREX_ALWAYS_ASSERT_WITH_MESSAGE(canopy.ground_albedo_dir != nullptr,
+            "erf.ibseb.ground_view_shadow with erf.ibseb.radiation = two_stream: level " + std::to_string(m_lev) +
+            "'s two-stream view holds no direct-beam albedo of the ground");
+        const auto& alb = *canopy.ground_albedo_dir;
+        AMREX_ALWAYS_ASSERT_WITH_MESSAGE(alb.nComp() >= 2,
+            "erf.ibseb.ground_view_shadow with erf.ibseb.radiation = two_stream: level " + std::to_string(m_lev) +
+            "'s field of the columns' direct-beam albedo holds no second component (the interface each column starts on)");
+        bool ok_alb = alb.boxArray().size() == ba.size() && alb.DistributionMap() == dm;
+        for (int n = 0; ok_alb && n < static_cast<int>(ba.size()); ++n) {
+            const Box& a = alb.boxArray()[n];
+            for (int d = 0; d < 2; ++d) {
+                ok_alb = ok_alb && a.smallEnd(d) == ba[n].smallEnd(d) && a.bigEnd(d) == ba[n].bigEnd(d);
+            }
+            ok_alb = ok_alb && a.smallEnd(2) == 0;
+        }
+        AMREX_ALWAYS_ASSERT_WITH_MESSAGE(ok_alb,
+            "erf.ibseb.ground_view_shadow with erf.ibseb.radiation = two_stream: level " + std::to_string(m_lev) +
+            "'s direct-beam albedo of the ground is not laid out on the level's columns");
+    }
 }
 
 /**
@@ -1215,7 +1428,7 @@ IBFaceSet::solve_balance (Real dt)
 
 /**
  * Wall function on every face. One kernel per fab over that fab's faces:
- * the cell-centred velocity of the fluid cell from its face values, its
+ * the cell-centered velocity of the fluid cell from its face values, its
  * tangential part with respect to the wall, the neutral log law for u*
  * and theta*, and on request two additions: a convective
  * velocity scale in the wind (Beljaars' gustiness form with Deardorff's
@@ -1237,17 +1450,18 @@ IBFaceSet::compute_sensible (const MultiFab& cons, const MultiFab& xvel,
 {
     const Real z0   = m_params.z0_wall, z0h = m_params.z0h_wall;
     const bool stab = m_params.stability_correction;
+    const bool louis = stab && (m_params.stability_scheme == "louis");
     const bool conv = (m_params.convective_velocity == "deardorff");
-    const bool seed = stab && (olen_ground != nullptr) && (m_params.obukhov_seed == "ground");
+    const bool seed = stab && !louis && (olen_ground != nullptr) && (m_params.obukhov_seed == "ground");
     const bool use_pblh = conv && (pblh_ground != nullptr) && (m_params.z_i_mode == "pblh");
     const Real beta = m_params.beta_conv;
     const Real relax = m_params.obukhov_relax;
     const Real zi_fallback = (z_i_bulk > 0.0) ? z_i_bulk : m_params.z_i;
-    const Real dxa[3] = {m_dx[0], m_dx[1], m_dx[2]};
-    const Real z_lo = m_z_ground;
     const int*  pi = d_i.data();  const int* pj = d_j.data();  const int* pk = d_k.data();
     const int*  pd = d_dir.data();
     const Real* pT = d_T_skin.data(); const Real* phb = d_hbld.data(); const Real* pzf = d_zf.data();
+    const Real* pdelta = d_delta.data(); const Real* pground = d_z_ground.data();
+    const Real* pnx = d_nx.data(); const Real* pny = d_ny.data(); const Real* pnz = d_nz.data();
     Real* pth = d_theta_air.data(); Real* prho = d_rho.data(); Real* pU = d_U_tan.data();
     Real* pus = d_ustar.data();     Real* pH = d_H.data();     Real* pTa = d_T_air.data();
     Real* pHc = d_H_coeff.data();   Real* pws = d_w_star.data(); Real* pol = d_olen.data(); Real* pzi = d_z_i.data();
@@ -1271,11 +1485,12 @@ IBFaceSet::compute_sensible (const MultiFab& cons, const MultiFab& xvel,
             const Real th  = rth / rho;
             const Real Ta  = getTgivenRandRTh(rho, rth, cell_qv(c, i, j, k, qv_comp));
             const Real th_skin = pT[f] * th / Ta;            // skin temperature as a potential temperature
-            // Cell-centred velocity and its tangential part with respect to the wall.
+            // Cell-centered velocity and its tangential part with respect to the wall.
             Real U[3] = { Real(0.5) * (u(i, j, k) + u(i + 1, j, k)),
                           Real(0.5) * (v(i, j, k) + v(i, j + 1, k)),
                           Real(0.5) * (w(i, j, k) + w(i, j, k + 1)) };
-            U[d] = 0.0;
+            const Real Un = U[0]*pnx[f] + U[1]*pny[f] + U[2]*pnz[f];
+            U[0] -= Un*pnx[f]; U[1] -= Un*pny[f]; U[2] -= Un*pnz[f];
             const Real Ut = amrex::max(std::sqrt(U[0] * U[0] + U[1] * U[1] + U[2] * U[2]), Real(1.0e-3));
             // Convective velocity scale from the previous step's flux out of the face.
             Real wstar = 0.0, depth = 0.0;
@@ -1283,20 +1498,34 @@ IBFaceSet::compute_sensible (const MultiFab& cons, const MultiFab& xvel,
                 if (d == 2) {
                     Real zi = use_pblh ? pb(i, j, 0) : zi_fallback;
                     if (!(zi > 0.0 && zi < 1.0e5)) { zi = zi_fallback; }
-                    depth = amrex::max(zi - (pzf[f] - z_lo), phb[f]);
+                    depth = amrex::max(zi - (pzf[f] - pground[f]), phb[f]);
                 } else {
                     depth = phb[f];
                 }
                 wstar = std::cbrt(CONST_GRAV / th * pH[f] / (rho * c_p) * depth);
             }
             const Real Ut_eff = std::sqrt(Ut * Ut + beta * beta * wstar * wstar);
-            const Real delta = 0.5 * dxa[d];
+            const Real delta = pdelta[f];
             const Real lnm = std::log(delta / z0), lnh = std::log(delta / z0h);
             Real ustar = KAPPA * Ut_eff / lnm;
             Real thstar = KAPPA * (th - th_skin) / lnh;
             Real lnh_eff = lnh;
             Real olen = 1.0e30;
-            if (stab && d == 2) {
+            if (louis && d == 2) {
+                // Roofs, Louis (1979): explicit factors on the bulk Richardson
+                // number between the skin and the cell center, no iteration.
+                // u*^2 = (kappa U / ln(delta/z0))^2 F_m and u* theta* =
+                // kappa^2 U dtheta F_h / (ln(delta/z0) ln(delta/z0h)), so the
+                // neutral limit is the two log laws above; the heat law's
+                // effective logarithm carries both factors.
+                const Real Rib = CONST_GRAV / th * delta * (th - th_skin) / (Ut_eff * Ut_eff);
+                Real Fm = 1.0, Fh = 1.0;
+                ibseb::louis_factors(Rib, delta / z0, KAPPA * KAPPA / (lnm * lnm), Fm, Fh);
+                ustar   = KAPPA * Ut_eff * std::sqrt(Fm) / lnm;
+                lnh_eff = amrex::max(lnh * std::sqrt(Fm) / Fh, Real(0.1));
+                thstar  = KAPPA * (th - th_skin) / lnh_eff;
+                olen    = ustar * ustar * th / (KAPPA * CONST_GRAV * thstar + 1.0e-20);
+            } else if (stab && d == 2) {
                 // Roofs: the surface layer's similarity functions on the
                 // face's own Obukhov length, a few fixed-point passes, seeded
                 // from the ground's field at this column when available.
@@ -1355,7 +1584,8 @@ IBFaceSet::compute_sensible (const MultiFab& cons, const MultiFab& xvel,
  */
 void
 IBFaceSet::add_heat_flux_to_source (MultiFab& source, const MultiFab& cons,
-                                    const Geometry& geom, Real c_p, Real rdOcp) const
+                                    const Geometry& geom, Real c_p, Real rdOcp,
+                                    const MultiFab* detJ) const
 {
     const auto dx = geom.CellSizeArray();
     const Real vol = dx[0] * dx[1] * dx[2];
@@ -1367,11 +1597,13 @@ IBFaceSet::add_heat_flux_to_source (MultiFab& source, const MultiFab& cons,
         const int f1 = m_fab_start[mfi.LocalIndex() + 1];
         auto const& src = source.array(mfi);
         auto const& c   = cons.const_array(mfi);
+        const auto jac = detJ ? detJ->const_array(mfi) : Array4<const Real>{};
         ParallelFor(f1 - f0, [=] AMREX_GPU_DEVICE (int m) noexcept {
             const int f = f0 + m;
             const int i = pi[f], j = pj[f], k = pk[f];
             const Real exner = getExnergivenRTh(c(i, j, k, RhoTheta_comp), rdOcp, cell_qv(c, i, j, k, qv_comp));
-            const Real tend  = pH[f] * pA[f] / (c_p * vol * exner);
+            const Real cell_vol = vol * (jac ? jac(i,j,k) : Real(1.0));
+            const Real tend  = pH[f] * pA[f] / (c_p * cell_vol * exner);
             Gpu::Atomic::AddNoRet(&src(i, j, k, RhoTheta_comp), tend);
         });
     }
@@ -1379,29 +1611,15 @@ IBFaceSet::add_heat_flux_to_source (MultiFab& source, const MultiFab& cons,
 }
 
 /**
- * Shortwave of the current step. The sun and the irradiances are scalars
- * computed on the host from the provider inputs; the per-face work is one
- * kernel: incidence cosine, ray cast against the column tops, direct and
- * diffuse incident, absorbed.
- *
- * With sun_mode = fixed the direct-normal irradiance and the horizontal
- * diffuse are the inputs as given. With sun_mode = solar the sun follows the
- * site and time and the clear-sky formulas give both irradiances; with
- * sun_mode = two_stream the position and the top-of-atmosphere irradiance are
- * the two-stream radiation's (set_two_stream_sun()) and the same clear-sky
- * formulas give the irradiances. The sun below the horizon gives zero
- * everywhere.
- *
- * Diffuse on a face: ``f_sky * diffuse_h + f_ground * albedo_ground *
- * (direct_h + diffuse_h)``, the second term being the ground-reflected part,
- * with the direct on a horizontal surface ``direct_h = dni * cos z``. The
- * view fractions are the placeholders of build() until
- * compute_view_fractions() has run.
+ * The sun at @p time by erf.ibseb.sun_mode: its position and unit vector, and the
+ * clear-sky irradiances of the faces' own radiation. It changes nothing in the set, so
+ * the shortwave (compute_shortwave()) and the roofs' shadow (fill_roofs()) each ask for
+ * the sun of their own time. With sun_mode = two_stream the two-stream sun of that time
+ * must have been given (set_two_stream_sun()).
  */
-void
-IBFaceSet::compute_shortwave (Real time, const TwoStreamCanopyView& canopy)
+IBFaceSet::SunState
+IBFaceSet::sun_at (Real time) const
 {
-    // ---- Sun and irradiances (host scalars) ----
     SunState s;
     if (m_params.sun_mode == "fixed") {
         s.zenith  = m_params.sun_zenith_deg  * PI / 180.0;
@@ -1411,9 +1629,7 @@ IBFaceSet::compute_shortwave (Real time, const TwoStreamCanopyView& canopy)
         s.diffuse_h = (cz > 0.0) ? m_params.sw_diffuse : 0.0;
     } else if (m_params.sun_mode == "two_stream") {
         AMREX_ALWAYS_ASSERT_WITH_MESSAGE(m_ts_sun.set,
-            "erf.ibseb.sun_mode = two_stream: the two-stream sun was not given before the shortwave");
-        // Used once: the next shortwave needs the sun of its own time.
-        m_ts_sun.set = false;
+            "erf.ibseb.sun_mode = two_stream: the two-stream sun was not given before the shortwave or the roofs' shadow");
         const Real decl = m_ts_sun.decl;
         const Real ha   = m_ts_sun.hour_angle;
         s.zenith  = ibseb::solar_zenith(m_ts_sun.lat_deg, decl, ha);
@@ -1439,10 +1655,49 @@ IBFaceSet::compute_shortwave (Real time, const TwoStreamCanopyView& canopy)
                                                  e0, m_params.sw_diffuse_coeff);
     }
     ibseb::sun_vector(s.zenith, s.azimuth, s.sx, s.sy, s.sz);
+    return s;
+}
+
+/**
+ * Shortwave of the current step. The sun and the irradiances are scalars
+ * computed on the host from the provider inputs; the per-face work is one
+ * kernel: incidence cosine, ray cast against the column tops, direct and
+ * diffuse incident, absorbed.
+ *
+ * With sun_mode = fixed the direct-normal irradiance and the horizontal
+ * diffuse are the inputs as given. With sun_mode = solar the sun follows the
+ * site and time and the clear-sky formulas give both irradiances; with
+ * sun_mode = two_stream the position and the top-of-atmosphere irradiance are
+ * the two-stream radiation's (set_two_stream_sun()) and the same clear-sky
+ * formulas give the irradiances. The sun below the horizon gives zero
+ * everywhere.
+ *
+ * Diffuse on a face: ``f_sky * diffuse_h + f_ground * albedo_ground *
+ * (direct_h + diffuse_h)``, the second term being the ground-reflected part,
+ * with the direct on a horizontal surface ``direct_h = dni * cos z``. With
+ * erf.ibseb.ground_view_shadow the ground reflects the beam through the sunlit
+ * part of the face's ground view only (ibseb::ground_view_lit(), kept in
+ * ``d_f_ground_lit``): ``f_sky * diffuse_h + albedo_ground * (f_ground *
+ * diffuse_h + f_ground_lit * direct_h)``, formed as the line above less
+ * ``(f_ground - f_ground_lit) * albedo_ground * direct_h``. The
+ * view fractions are the placeholders of build() until
+ * compute_view_fractions() has run.
+ */
+void
+IBFaceSet::compute_shortwave (Real time, const TwoStreamCanopyView& canopy,
+                              const MultiFab* latitude, const MultiFab* longitude)
+{
+    // ---- Sun and irradiances (host scalars) ----
+    SunState s = sun_at(time);
+    // The two-stream sun is used once: the next shortwave needs the sun of its own time.
+    if (m_params.sun_mode == "two_stream") { m_ts_sun.set = false; }
     m_sun = s;
+    AMREX_ALWAYS_ASSERT_WITH_MESSAGE(!m_params.ground_view_shadow || m_landings_built,
+        "erf.ibseb.ground_view_shadow: the shortwave needs the faces' ground landings; call"
+        " IBFaceSet::compute_view_fractions() first");
 
     if (m_params.radiation == "two_stream") {
-        compute_shortwave_two_stream(canopy);
+        compute_shortwave_two_stream(canopy, latitude, longitude);
         return;
     }
 
@@ -1453,22 +1708,40 @@ IBFaceSet::compute_shortwave (Real time, const TwoStreamCanopyView& canopy)
     const Real alb_g = m_params.albedo_ground;
     const Real* palb = d_albedo.data();
     const ibseb::RayMap rm = ray_map();
-    const int*  pd  = d_dir.data();  const int* ps = d_side.data();
+    const Real* pnx = d_nx.data(); const Real* pny = d_ny.data(); const Real* pnz = d_nz.data();
     const Real* pxf = d_xf.data();   const Real* pyf = d_yf.data();  const Real* pzf = d_zf.data();
     const Real* pfs = d_f_sky.data(); const Real* pfg = d_f_ground.data();
     Real* psh = d_shadow.data();  Real* pdir = d_SW_direct_in.data();
     Real* pdif = d_SW_diffuse_in.data();  Real* pabs = d_SW_abs.data();
+    // The sunlit part of each face's ground view (erf.ibseb.ground_view_shadow).
+    const bool lit_ground = m_params.ground_view_shadow;
+    const Real ray_weight = ibseb::hemisphere_ray_weight(m_params.view_n_az, m_params.view_n_el);
+    const int* pi = d_i.data();  const int* pj = d_j.data();
+    const int* pgs = d_gnd_start.data();  const int* pgf = d_gnd_far.data();
+    const unsigned int* pgl = d_gnd_land.data();  const int* pgr = d_gnd_rays.data();
+    Real* pfgl = d_f_ground_lit.data();
     ParallelFor(m_nface, [=] AMREX_GPU_DEVICE (int f) noexcept {
-        // Outward normal: opposite to the side the solid is on.
-        Real n[3] = {0.0, 0.0, 0.0};
-        n[pd[f]] = -static_cast<Real>(ps[f]);
-        const Real cosi = n[0] * sx + n[1] * sy + n[2] * sz;
+        const Real cosi = pnx[f] * sx + pny[f] * sy + pnz[f] * sz;
         Real shadow = 0.0, direct = 0.0;
         if (sz > 0.0 && cosi > 0.0 && dni > 0.0) {
             shadow = ibseb::ray_blocked(pxf[f], pyf[f], pzf[f], sx, sy, sz, rm) ? 1.0 : 0.0;
             direct = dni * cosi * (1.0 - shadow);
         }
-        const Real diffuse = pfs[f] * dif_h + pfg[f] * alb_g * (dir_h + dif_h);
+        Real diffuse;
+        if (lit_ground) {
+            // One ray toward the sun from each column the face's ground rays land in,
+            // when there is a beam for the ground to reflect.
+            const Real fgl = (dir_h > 0.0)
+                           ? ibseb::ground_view_lit(pi[f], pj[f], pgf[f], pgl + pgs[f], pgr + pgs[f],
+                                                    pgs[f + 1] - pgs[f], ray_weight, sx, sy, sz, rm)
+                           : Real(0.0);
+            pfgl[f] = fgl;
+            // The uniform ground's light less the beam the shaded part does not reflect:
+            // a face that sees no shaded ground gets the former to the last bit.
+            diffuse = pfs[f] * dif_h + pfg[f] * alb_g * (dir_h + dif_h) - (pfg[f] - fgl) * alb_g * dir_h;
+        } else {
+            diffuse = pfs[f] * dif_h + pfg[f] * alb_g * (dir_h + dif_h);
+        }
         psh[f]  = shadow;
         pdir[f] = direct;
         pdif[f] = diffuse;
@@ -1490,7 +1763,10 @@ IBFaceSet::compute_shortwave (Real time, const TwoStreamCanopyView& canopy)
  * interface, a wall's mean of its cell's two), the beam over the column's own
  * cosine of the zenith, on the face (shadowed by the same ray cast), the
  * diffuse light of the sky there through f_sky, and the ground's reflection,
- * the column's shortwave up at the face's height, through f_ground. One kernel per
+ * the column's shortwave up at the face's height, through f_ground. With
+ * erf.ibseb.ground_view_shadow the part of that shortwave up which is the ground's
+ * reflection of the beam (two_stream_ground_beam_share()) counts through the sunlit
+ * part of the face's ground view only (ibseb::ground_view_lit()). One kernel per
  * fab, reading the view's fields of the same local index.
  *
  * The faces' sun (sun_mode) and the sweep's are required to be one sun
@@ -1505,22 +1781,34 @@ IBFaceSet::compute_shortwave (Real time, const TwoStreamCanopyView& canopy)
  * are the means over the level's faces of their columns'.
  */
 void
-IBFaceSet::compute_shortwave_two_stream (const TwoStreamCanopyView& canopy)
+IBFaceSet::compute_shortwave_two_stream (const TwoStreamCanopyView& canopy,
+                                        const MultiFab* latitude, const MultiFab* longitude)
 {
     const Real sx = m_sun.sx, sy = m_sun.sy, sz = m_sun.sz;
+    const bool per_column_sun = m_params.sun_mode == "two_stream" && latitude && longitude;
+    const Real decl = m_ts_sun.decl;
+    const Real utc_hour_angle = ibseb::orbital_hour_angle(m_ts_sun.calday, Real(0.0));
     const Real* palb = d_albedo.data();
     const ibseb::RayMap rm = ray_map();
     const int*  pi = d_i.data();  const int* pj = d_j.data();  const int* pk = d_k.data();
     const int   k0 = m_dom_lo[2];
     const int*  pd  = d_dir.data();  const int* ps = d_side.data();
+    const Real* pnx = d_nx.data(); const Real* pny = d_ny.data(); const Real* pnz = d_nz.data();
     const Real* pxf = d_xf.data();   const Real* pyf = d_yf.data();  const Real* pzf = d_zf.data();
     const Real* pfs = d_f_sky.data(); const Real* pfg = d_f_ground.data();
     Real* psh = d_shadow.data();  Real* pdir = d_SW_direct_in.data();
     Real* pdif = d_SW_diffuse_in.data();  Real* pabs = d_SW_abs.data();
 
+    // The sunlit part of each face's ground view (erf.ibseb.ground_view_shadow).
+    const bool lit_ground = m_params.ground_view_shadow;
+    const Real ray_weight = ibseb::hemisphere_ray_weight(m_params.view_n_az, m_params.view_n_el);
+    const int* pgs = d_gnd_start.data();  const int* pgf = d_gnd_far.data();
+    const unsigned int* pgl = d_gnd_land.data();  const int* pgr = d_gnd_rays.data();
+    Real* pfgl = d_f_ground_lit.data();
+
     if (!canopy.valid()) {
         ParallelFor(m_nface, [=] AMREX_GPU_DEVICE (int f) noexcept {
-            psh[f] = 0.0; pdir[f] = 0.0; pdif[f] = 0.0; pabs[f] = 0.0;
+            psh[f] = 0.0; pdir[f] = 0.0; pdif[f] = 0.0; pabs[f] = 0.0; pfgl[f] = 0.0;
         });
         Gpu::streamSynchronize();
         m_sun.dni = 0.0;
@@ -1530,58 +1818,121 @@ IBFaceSet::compute_shortwave_two_stream (const TwoStreamCanopyView& canopy)
 
     // Sums of the columns' direct-normal and diffuse irradiance over the faces,
     // for the report, and the largest disagreement of the two suns.
-    ReduceOps<ReduceOpSum, ReduceOpSum, ReduceOpMax> reduce_op;
-    ReduceData<Real, Real, Real> reduce_data(reduce_op);
+    ReduceOps<ReduceOpSum, ReduceOpSum, ReduceOpMax,
+              ReduceOpSum, ReduceOpSum, ReduceOpSum> reduce_op;
+    ReduceData<Real, Real, Real, Real, Real, Real> reduce_data(reduce_op);
     using ReduceTuple = typename decltype(reduce_data)::Type;
-    const Real sz_up = amrex::max(Real(0.0), sz);
     const int nfab = static_cast<int>(m_fab_start.size()) - 1;
     AMREX_ALWAYS_ASSERT_WITH_MESSAGE(canopy.beam->local_size() == nfab,
         "erf.ibseb.radiation = two_stream: the two-stream beam holds another number of boxes than the faces' level");
+    if (per_column_sun) {
+        const auto& beam_ba = canopy.beam->boxArray();
+        bool layout_ok = latitude->boxArray().size() == beam_ba.size() &&
+                         longitude->boxArray().size() == beam_ba.size() &&
+                         latitude->DistributionMap() == canopy.beam->DistributionMap() &&
+                         longitude->DistributionMap() == canopy.beam->DistributionMap();
+        for (int n = 0; layout_ok && n < static_cast<int>(beam_ba.size()); ++n) {
+            const Box& b = beam_ba[n];
+            const Box& a = latitude->boxArray()[n];
+            const Box& o = longitude->boxArray()[n];
+            for (int d = 0; d < 2; ++d) {
+                layout_ok = layout_ok && a.smallEnd(d) == b.smallEnd(d) && a.bigEnd(d) == b.bigEnd(d) &&
+                            o.smallEnd(d) == b.smallEnd(d) && o.bigEnd(d) == b.bigEnd(d);
+            }
+        }
+        AMREX_ALWAYS_ASSERT_WITH_MESSAGE(layout_ok,
+            "erf.ibseb: the WRF latitude and longitude fields do not cover the face columns");
+    }
     for (MFIter mfi(*canopy.beam); mfi.isValid(); ++mfi) {
         const int f0 = m_fab_start[mfi.LocalIndex()];
         const int f1 = m_fab_start[mfi.LocalIndex() + 1];
         const auto beam = canopy.beam->const_array(mfi);
         const auto cosz = canopy.cos_zenith->const_array(mfi);
         const auto flux = canopy.fluxes->const_array(mfi);
+        const auto alb_g = lit_ground ? canopy.ground_albedo_dir->const_array(mfi) : Array4<const Real>{};
+        const auto lat = per_column_sun ? latitude->const_array(mfi) : Array4<const Real>{};
+        const auto lon = per_column_sun ? longitude->const_array(mfi) : Array4<const Real>{};
         reduce_op.eval(f1 - f0, reduce_data, [=] AMREX_GPU_DEVICE (int m) noexcept -> ReduceTuple {
             const int f = f0 + m;
             const Real cz = cosz(pi[f], pj[f], 0);
             const TwoStreamFaceSky sky = two_stream_face_sky(pi[f], pj[f], pk[f], k0, pd[f], ps[f], beam, cosz, flux);
             const Real dni = sky.dni, dif_h = sky.diffuse, refl = sky.sw_up;
-            // Outward normal: opposite to the side the solid is on.
-            Real n[3] = {0.0, 0.0, 0.0};
-            n[pd[f]] = -static_cast<Real>(ps[f]);
-            const Real cosi = n[0] * sx + n[1] * sy + n[2] * sz;
+            Real face_sx = sx, face_sy = sy, face_sz = sz;
+            if (per_column_sun) {
+                ibseb::orbital_sun_vector(lat(pi[f], pj[f], 0), lon(pi[f], pj[f], 0),
+                                          decl, utc_hour_angle, face_sx, face_sy, face_sz);
+            }
+            const Real cosi = pnx[f] * face_sx + pny[f] * face_sy + pnz[f] * face_sz;
             Real shadow = 0.0, direct = 0.0;
-            if (sz > 0.0 && cosi > 0.0 && dni > 0.0) {
-                shadow = ibseb::ray_blocked(pxf[f], pyf[f], pzf[f], sx, sy, sz, rm) ? 1.0 : 0.0;
+            if (face_sz > 0.0 && cosi > 0.0 && dni > 0.0) {
+                shadow = ibseb::ray_blocked(pxf[f], pyf[f], pzf[f], face_sx, face_sy, face_sz, rm) ? 1.0 : 0.0;
                 direct = dni * cosi * (1.0 - shadow);
             }
-            const Real diffuse = pfs[f] * dif_h + pfg[f] * refl;
+            Real diffuse;
+            if (lit_ground) {
+                // One ray toward the sun from each column the face's ground rays land in,
+                // when the column brings a beam to its ground and the faces' sun, which
+                // casts the shadows, is above the horizon. The two suns may differ by the
+                // tolerance below, so at sunrise and sunset the column can have a beam
+                // while the faces' sun has none: no shadow is cast then and the ground
+                // view takes the whole reflection, as without the input.
+                // (The beam at the column's lower boundary: the ground, or the roof it starts on.)
+                const bool beam_up = ibseb::ground_view_beam_up(
+                    face_sz, beam(pi[f], pj[f], two_stream_column_base(pi[f], pj[f], alb_g)));
+                const Real fgl = beam_up
+                               ? ibseb::ground_view_lit(pi[f], pj[f], pgf[f], pgl + pgs[f], pgr + pgs[f],
+                                                        pgs[f + 1] - pgs[f], ray_weight,
+                                                        face_sx, face_sy, face_sz, rm)
+                               : Real(0.0);
+                pfgl[f] = fgl;
+                // The shaded part of the ground view loses the beam's share of the reflection.
+                const Real share = beam_up ? two_stream_ground_beam_share(pi[f], pj[f], k0, beam, flux, alb_g)
+                                           : Real(0.0);
+                diffuse = pfs[f] * dif_h + (pfg[f] - (pfg[f] - fgl) * share) * refl;
+            } else {
+                diffuse = pfs[f] * dif_h + pfg[f] * refl;
+            }
             psh[f]  = shadow;
             pdir[f] = direct;
             pdif[f] = diffuse;
             pabs[f] = (1.0 - palb[f]) * (direct + diffuse);
-            return {dni, dif_h, std::abs(cz - sz_up)};
+            return {dni, dif_h, std::abs(cz - amrex::max(Real(0.0), face_sz)),
+                    face_sx, face_sy, face_sz};
         });
     }
     Gpu::streamSynchronize();
     const auto rv = reduce_data.value(reduce_op);
     Real sums[2] = {amrex::get<0>(rv), amrex::get<1>(rv)};
     Real sun_gap = amrex::get<2>(rv);
+    Real sun_sums[3] = {amrex::get<3>(rv), amrex::get<4>(rv), amrex::get<5>(rv)};
     ParallelDescriptor::ReduceRealSum(sums, 2);
     ParallelDescriptor::ReduceRealMax(sun_gap);
+    if (per_column_sun) { ParallelDescriptor::ReduceRealSum(sun_sums, 3); }
     const Real nf_all = static_cast<Real>(m_nface_dir[0] + m_nface_dir[1] + m_nface_dir[2]);
     m_sun.dni       = (nf_all > 0.0) ? sums[0] / nf_all : Real(0.0);
     m_sun.diffuse_h = (nf_all > 0.0) ? sums[1] / nf_all : Real(0.0);
-    // The two suns are one formula evaluated twice; a float calendar day resolves
-    // about a second of the hour angle, hence the looser single-precision bound.
+    if (per_column_sun && nf_all > 0.0) {
+        m_sun.sx = sun_sums[0] / nf_all;
+        m_sun.sy = sun_sums[1] / nf_all;
+        m_sun.sz = sun_sums[2] / nf_all;
+        const Real norm = std::sqrt(m_sun.sx*m_sun.sx + m_sun.sy*m_sun.sy + m_sun.sz*m_sun.sz);
+        if (norm > Real(0.0)) {
+            m_sun.sx /= norm;
+            m_sun.sy /= norm;
+            m_sun.sz /= norm;
+        }
+        m_sun.zenith = std::acos(amrex::max(Real(-1.0), amrex::min(Real(1.0), m_sun.sz)));
+        m_sun.azimuth = std::atan2(m_sun.sx, m_sun.sy);
+        if (m_sun.azimuth < 0.0) { m_sun.azimuth += 2.0 * PI; }
+    }
+    // The two suns share the source sweep's time. A fine level's interpolated
+    // cosine can differ slightly from the cosine evaluated at its face column.
     const Real sun_tol = (sizeof(Real) == 8) ? Real(1.e-4) : Real(1.e-3);
     if (sun_gap > sun_tol) {
         Abort("erf.ibseb.radiation = two_stream: on level " + std::to_string(m_lev) + " the faces' sun (zenith "
               + std::to_string(m_sun.zenith * 180.0 / PI) + " deg) and the two-stream sweep's differ by up to "
               + std::to_string(sun_gap) + " in the cosine of the zenith angle (more than " + std::to_string(sun_tol)
-              + "); the faces must take the sweep's sun"
+              + "); check the canopy source time and per-column coordinates"
                 " (erf.ibseb.sun_mode = two_stream, or fixed at erf.fixed_solar_zenith_angle)");
     }
     if (m_params.debug) {
@@ -1591,6 +1942,236 @@ IBFaceSet::compute_shortwave_two_stream (const TwoStreamCanopyView& canopy)
                 << " W/m2 mean diffuse_h=" << m_sun.diffuse_h << " W/m2 over the faces, largest sun gap "
                 << sun_gap << " in cos z\n";
     }
+}
+
+void
+IBFaceSet::compute_ground_shadow (MultiFab& shadow, const MultiFab* latitude,
+                                  const MultiFab* longitude) const
+{
+    const Real sx = m_sun.sx, sy = m_sun.sy, sz = m_sun.sz;
+    const bool per_column_sun = m_params.sun_mode == "two_stream" && latitude && longitude;
+    const Real decl = m_ts_sun.decl;
+    const Real utc_hour_angle = ibseb::orbital_hour_angle(m_ts_sun.calday, Real(0.0));
+    if (per_column_sun) {
+        const auto& shadow_ba = shadow.boxArray();
+        bool layout_ok = latitude->boxArray().size() == shadow_ba.size() &&
+                         longitude->boxArray().size() == shadow_ba.size() &&
+                         latitude->DistributionMap() == shadow.DistributionMap() &&
+                         longitude->DistributionMap() == shadow.DistributionMap();
+        for (int n = 0; layout_ok && n < static_cast<int>(shadow_ba.size()); ++n) {
+            const Box& b = shadow_ba[n];
+            const Box& a = latitude->boxArray()[n];
+            const Box& o = longitude->boxArray()[n];
+            for (int d = 0; d < 2; ++d) {
+                layout_ok = layout_ok && a.smallEnd(d) == b.smallEnd(d) && a.bigEnd(d) == b.bigEnd(d) &&
+                            o.smallEnd(d) == b.smallEnd(d) && o.bigEnd(d) == b.bigEnd(d);
+            }
+        }
+        AMREX_ALWAYS_ASSERT_WITH_MESSAGE(layout_ok,
+            "erf.ibseb: the WRF latitude and longitude fields do not cover the ground-shadow columns");
+    }
+    // The rank's ray map holds every column of its boxes and the halo a ray from
+    // them can cross (build_ray_map()), so the walk from a ground center needs no
+    // communication: the shadow field is on this level's boxes.
+    const ibseb::RayMap rm = ray_map();
+    // Each ground column's walk writes that column only: the tiles partition the boxes.
+#ifdef _OPENMP
+#pragma omp parallel if (Gpu::notInLaunchRegion())
+#endif
+    for (MFIter mfi(shadow, TilingIfNotGPU()); mfi.isValid(); ++mfi) {
+        const auto out = shadow.array(mfi);
+        const auto lat = per_column_sun ? latitude->const_array(mfi) : Array4<const Real>{};
+        const auto lon = per_column_sun ? longitude->const_array(mfi) : Array4<const Real>{};
+        ParallelFor(makeSlab(mfi.tilebox(), 2, 0), [=] AMREX_GPU_DEVICE (int i, int j, int) noexcept {
+            Real column_sx = sx, column_sy = sy, column_sz = sz;
+            if (per_column_sun) {
+                ibseb::orbital_sun_vector(lat(i, j, 0), lon(i, j, 0), decl, utc_hour_angle,
+                                          column_sx, column_sy, column_sz);
+            }
+            // The start of ibseb::ray_blocked_near(), so the faces' sunlit ground view and
+            // this shadow are one walk from one point.
+            out(i, j, 0) = ibseb::ray_blocked(rm.center_x(i), rm.center_y(j), rm.ground(i, j),
+                                              column_sx, column_sy, column_sz, rm)
+                         ? Real(1.0) : Real(0.0);
+        });
+    }
+    Gpu::streamSynchronize();
+}
+
+/**
+ * The roof face of each column under a building (see the header). The roof faces are
+ * found once, on the host: the upward faces whose cell is the cell on their column's
+ * roof, listed fab by fab. Each call then runs one kernel per fab over that fab's roof
+ * faces only; a column has at most one upward face on a given cell, so no two faces
+ * write the same column.
+ */
+void
+IBFaceSet::fill_roofs (MultiFab& out, const iMultiFab& roof_cell, bool with_fixed, Real time)
+{
+    AMREX_ALWAYS_ASSERT_WITH_MESSAGE(out.nComp() >= 5,
+        "erf.ibseb.two_stream_roofs: the field of the roofs holds fewer than five components");
+    const int nfab = static_cast<int>(m_fab_start.size()) - 1;
+    AMREX_ALWAYS_ASSERT_WITH_MESSAGE(out.local_size() == nfab && roof_cell.local_size() == nfab,
+        "erf.ibseb.two_stream_roofs: the field of the roofs holds another number of boxes than the faces' level");
+    if (!m_roof_faces_built) {
+        std::vector<int> hi(m_nface), hj(m_nface), hk(m_nface), hd(m_nface), hs(m_nface), list;
+        Gpu::copy(Gpu::deviceToHost, d_i.begin(), d_i.end(), hi.begin());
+        Gpu::copy(Gpu::deviceToHost, d_j.begin(), d_j.end(), hj.begin());
+        Gpu::copy(Gpu::deviceToHost, d_k.begin(), d_k.end(), hk.begin());
+        Gpu::copy(Gpu::deviceToHost, d_dir.begin(), d_dir.end(), hd.begin());
+        Gpu::copy(Gpu::deviceToHost, d_side.begin(), d_side.end(), hs.begin());
+        Gpu::streamSynchronize();
+        m_roof_fab_start.assign(static_cast<size_t>(nfab) + 1, 0);
+        for (MFIter mfi(roof_cell); mfi.isValid(); ++mfi) {
+            const int li = mfi.LocalIndex();
+            IArrayBox cell(mfi.validbox(), 1, The_Pinned_Arena());
+            Gpu::dtoh_memcpy(cell.dataPtr(), roof_cell[mfi].dataPtr(), cell.nBytes());
+            const auto rk = cell.const_array();
+            m_roof_fab_start[li] = static_cast<int>(list.size());
+            for (int f = m_fab_start[li]; f < m_fab_start[li + 1]; ++f) {
+                // An upward face (the solid below it) on the cell the column's roof carries.
+                if (hd[f] == 2 && hs[f] < 0 && hk[f] == rk(hi[f], hj[f], 0)) { list.push_back(f); }
+            }
+            m_roof_fab_start[li + 1] = static_cast<int>(list.size());
+        }
+        upload(d_roof_face, list);
+        Gpu::streamSynchronize();
+        m_roof_faces_built = true;
+    }
+    // The first fill of a field: zeros everywhere, then what does not change (that a roof
+    // stands there, its albedo, its emissivity). Every fill: what does change.
+    if (with_fixed) { out.setVal(0.0, 0, 5, 0); }
+    const int* prf = d_roof_face.data();
+    const int* pi = d_i.data();  const int* pj = d_j.data();
+    const Real* palb = d_albedo.data();  const Real* peps = d_emis.data();
+    const Real* pT = d_T_skin.data();
+    // The roof's shadow under the sun of the sweep's own time, not the sun the faces hold
+    // from their last shortwave (m_sun): that one is the previous step's with the two-stream
+    // columns and the start-up sun after a restart, and it is not in the checkpoint, so a
+    // moving sun would give a restarted run another shadow in its first step.
+    const ibseb::RayMap rm = ray_map();
+    const SunState sun_now = sun_at(time);
+    // The two-stream sun is used once here too: the faces' next shortwave is given its own.
+    if (m_params.sun_mode == "two_stream") { m_ts_sun.set = false; }
+    const Real sx = sun_now.sx, sy = sun_now.sy, sz = sun_now.sz;
+    const Real* pxf = d_xf.data();  const Real* pyf = d_yf.data();  const Real* pzf = d_zf.data();
+    for (MFIter mfi(out); mfi.isValid(); ++mfi) {
+        const int r0 = m_roof_fab_start[mfi.LocalIndex()];
+        const int r1 = m_roof_fab_start[mfi.LocalIndex() + 1];
+        if (r1 == r0) { continue; }
+        const auto o = out.array(mfi);
+        ParallelFor(r1 - r0, [=] AMREX_GPU_DEVICE (int m) noexcept {
+            const int f = prf[r0 + m];
+            if (with_fixed) {
+                o(pi[f], pj[f], 0, 0) = Real(1.0);
+                o(pi[f], pj[f], 0, 1) = palb[f];
+                o(pi[f], pj[f], 0, 2) = peps[f];
+            }
+            o(pi[f], pj[f], 0, 3) = pT[f];
+            // The share of the beam that reaches the roof: none where a taller building
+            // shades it. With the sun down there is no beam and the share plays no part.
+            const bool shaded = sz > Real(0.0) && ibseb::ray_blocked(pxf[f], pyf[f], pzf[f], sx, sy, sz, rm);
+            o(pi[f], pj[f], 0, 4) = shaded ? Real(0.0) : Real(1.0);
+        });
+    }
+    Gpu::streamSynchronize();
+}
+
+/**
+ * What the walls send to the ground of each column (see the header). One kernel over
+ * the faces adds each face's share to the columns its ground rays land in, on this
+ * rank's box of those columns (atomic adds: several faces land in one column); the
+ * boxes are then summed onto the level's columns.
+ */
+void
+IBFaceSet::compute_ground_walls (MultiFab& out, bool with_view)
+{
+    AMREX_ALWAYS_ASSERT_WITH_MESSAGE(m_landings_built,
+        "erf.ibseb.ground_sky_view: the walls' share of the ground's view needs the faces' ground landings; call"
+        " IBFaceSet::compute_view_fractions() first");
+    AMREX_ALWAYS_ASSERT_WITH_MESSAGE(out.nComp() >= GW_NCOMP,
+        "erf.ibseb.ground_sky_view: the field of the walls' share holds fewer than three components");
+    // The share of the view is the geometry's: formed once per field.
+    const int c0 = with_view ? GW_VIEW : GW_SW;
+    const int nc = GW_NCOMP - c0;
+    out.setVal(0.0, c0, nc, 0);
+    const ibseb::RayMap rm = ray_map();
+    if (!m_gnd_patch_built) {
+        // The columns this rank's landings reach, as one box inside its patch of the ray
+        // map (a landing is a column of the patch, wrapped where the patch spans the
+        // domain): found on the host, once. Every rank's box, one each for the ranks that
+        // have landings, makes the layout the sums are sent from.
+        std::vector<int> mine;
+        if (m_nface > 0 && m_patch_box.ok()) {
+            std::vector<int> hi(m_nface), hj(m_nface), start(static_cast<size_t>(m_nface) + 1);
+            std::vector<unsigned int> land(d_gnd_land.size());
+            Gpu::copy(Gpu::deviceToHost, d_i.begin(), d_i.end(), hi.begin());
+            Gpu::copy(Gpu::deviceToHost, d_j.begin(), d_j.end(), hj.begin());
+            Gpu::copy(Gpu::deviceToHost, d_gnd_start.begin(), d_gnd_start.end(), start.begin());
+            Gpu::copy(Gpu::deviceToHost, d_gnd_land.begin(), d_gnd_land.end(), land.begin());
+            Gpu::streamSynchronize();
+            Box reached;
+            for (int f = 0; f < m_nface; ++f) {
+                for (int n = start[f]; n < start[f + 1]; ++n) {
+                    int di = 0, dj = 0;
+                    ibseb::unpack_landing(land[n], di, dj);
+                    int ci = hi[f] + di, cj = hj[f] + dj;
+                    if (!rm.locate(ci, cj)) { continue; }
+                    const Box col(IntVect(ci, cj, 0), IntVect(ci, cj, 0));
+                    if (reached.ok()) { reached.minBox(col); } else { reached = col; }
+                }
+            }
+            if (reached.ok()) {
+                mine = { reached.smallEnd(0), reached.smallEnd(1), reached.bigEnd(0), reached.bigEnd(1),
+                         ParallelDescriptor::MyProc() };
+            }
+        }
+        const std::vector<int> all = all_gather(mine);
+        BoxList bl;
+        Vector<int> pmap;
+        for (size_t n = 0; n + 5 <= all.size(); n += 5) {
+            bl.push_back(Box(IntVect(all[n], all[n + 1], 0), IntVect(all[n + 2], all[n + 3], 0)));
+            pmap.push_back(all[n + 4]);
+        }
+        m_gnd_patch.clear();
+        if (!bl.isEmpty()) { m_gnd_patch.define(BoxArray(std::move(bl)), DistributionMapping(pmap), GW_NCOMP, 0); }
+        m_gnd_patch_built = true;
+    }
+    // No rank's faces send anything to the ground: the field stays at zero.
+    if (m_gnd_patch.boxArray().empty()) { return; }
+    m_gnd_patch.setVal(0.0);
+    if (m_gnd_patch.local_size() > 0) {
+        const auto p = m_gnd_patch.array(m_gnd_patch.IndexArray()[0]);
+        const Real inv_ray = ibseb::hemisphere_ray_weight(m_params.view_n_az, m_params.view_n_el);
+        const Real inv_col = Real(1.0) / (m_dx[0] * m_dx[1]);
+        const Real sigma = ibseb::SIGMA_SB;
+        const int* pi = d_i.data();  const int* pj = d_j.data();
+        const int* pgs = d_gnd_start.data();  const int* pgr = d_gnd_rays.data();
+        const unsigned int* pgl = d_gnd_land.data();
+        const Real* parea = d_area.data();  const Real* palb = d_albedo.data();  const Real* peps = d_emis.data();
+        const Real* pdir = d_SW_direct_in.data();  const Real* pdif = d_SW_diffuse_in.data();
+        const Real* pT = d_T_skin.data();  const Real* plw = d_LW_down_in.data();
+        ParallelFor(m_nface, [=] AMREX_GPU_DEVICE (int f) noexcept {
+            if (pgs[f + 1] == pgs[f]) { return; }
+            // The face's radiosity: the shortwave it reflects and the longwave it emits and reflects.
+            const Real j_sw = palb[f] * (pdir[f] + pdif[f]);
+            const Real j_lw = peps[f] * sigma * pT[f] * pT[f] * pT[f] * pT[f] + (Real(1.0) - peps[f]) * plw[f];
+            const Real per_ray = parea[f] * inv_ray * inv_col;
+            for (int n = pgs[f]; n < pgs[f + 1]; ++n) {
+                int di = 0, dj = 0;
+                ibseb::unpack_landing(pgl[n], di, dj);
+                int ci = pi[f] + di, cj = pj[f] + dj;
+                // A kept landing is a column of the map (wrapped where the patch spans the domain).
+                if (!rm.locate(ci, cj)) { continue; }
+                const Real w = per_ray * static_cast<Real>(pgr[n]);
+                if (with_view) { HostDevice::Atomic::Add(&p(ci, cj, 0, GW_VIEW), w); }
+                HostDevice::Atomic::Add(&p(ci, cj, 0, GW_SW), w * j_sw);
+                HostDevice::Atomic::Add(&p(ci, cj, 0, GW_LW), w * j_lw);
+            }
+        });
+        Gpu::streamSynchronize();
+    }
+    out.ParallelAdd(m_gnd_patch, c0, c0, nc, IntVect(0), IntVect(0), m_geom.periodicity());
 }
 
 /**
@@ -1643,6 +2224,9 @@ IBFaceSet::dump_faces (const std::string& prefix) const
     const auto i = hosti(d_i), j = hosti(d_j), k = hosti(d_k), dir = hosti(d_dir), side = hosti(d_side), bid = hosti(d_bid);
     const auto xf = host(d_xf), yf = host(d_yf), zf = host(d_zf), area = host(d_area);
     const auto fs = host(d_f_sky), fg = host(d_f_ground), fb = host(d_f_bldg);
+    // The sunlit part of the ground view, a column only with erf.ibseb.ground_view_shadow.
+    const bool lit_ground = m_params.ground_view_shadow;
+    const auto fgl = lit_ground ? host(d_f_ground_lit) : std::vector<Real>{};
     const auto sh = host(d_shadow), sdir = host(d_SW_direct_in), sdif = host(d_SW_diffuse_in), sabs = host(d_SW_abs);
     const auto T = host(d_T_skin), Ta = host(d_T_air), lwin = host(d_LW_down_in), lwn = host(d_LW_net);
     const auto th = host(d_theta_air), rho = host(d_rho), Ut = host(d_U_tan), us = host(d_ustar), H = host(d_H);
@@ -1656,7 +2240,8 @@ IBFaceSet::dump_faces (const std::string& prefix) const
     Gpu::copy(Gpu::deviceToHost, d_T_slab.begin(), d_T_slab.end(), slab.begin());
     Gpu::streamSynchronize();
     std::ofstream f(prefix + ".rank" + std::to_string(ParallelDescriptor::MyProc()) + ".csv");
-    f << "i,j,k,dir,side,bid,x_m,y_m,z_m,area_m2,f_sky,f_ground,f_bldg,shadow,SW_direct_in,SW_diffuse_in,SW_abs,T_skin,T_air,LW_in,LW_net,"
+    f << "i,j,k,dir,side,bid,x_m,y_m,z_m,area_m2,f_sky,f_ground,f_bldg," << (lit_ground ? "f_ground_lit," : "")
+      << "shadow,SW_direct_in,SW_diffuse_in,SW_abs,T_skin,T_air,LW_in,LW_net,"
          "theta_air,rho,U_tan,ustar,H,mat,albedo,emissivity,k_therm,rho_cp,thickness,G,T_slab_top,T_slab_bottom,"
          "H_coeff,Q_ext,LE,LW_ext,resid,n_iter,w_star,Olen,z_i,h_bld";
     for (int l = 0; l < nl; ++l) { f << ",T_slab_" << l; }
@@ -1665,7 +2250,9 @@ IBFaceSet::dump_faces (const std::string& prefix) const
     for (int n = 0; n < nf; ++n) {
         f << i[n] << "," << j[n] << "," << k[n] << "," << dir[n] << "," << side[n] << "," << bid[n] << ","
           << xf[n] << "," << yf[n] << "," << zf[n] << "," << area[n] << ","
-          << fs[n] << "," << fg[n] << "," << fb[n] << "," << sh[n] << ","
+          << fs[n] << "," << fg[n] << "," << fb[n] << ",";
+        if (lit_ground) { f << fgl[n] << ","; }
+        f << sh[n] << ","
           << sdir[n] << "," << sdif[n] << "," << sabs[n] << "," << T[n] << ","
           << Ta[n] << "," << lwin[n] << "," << lwn[n] << ","
           << th[n] << "," << rho[n] << "," << Ut[n] << "," << us[n] << "," << H[n] << ","
@@ -1721,7 +2308,7 @@ IBFaceSet::print_debug_summary () const
 }
 
 /**
- * Scatter the face count and the mean skin temperature into cell-centred
+ * Scatter the face count and the mean skin temperature into cell-centered
  * fields. One kernel per fab over that fab's faces (contiguous, see
  * fab_start()), with atomic adds since a corner cell collects several faces,
  * then a kernel over the box divides the temperature sum by the count.
@@ -2054,6 +2641,151 @@ IBFaceSet::read_state (const std::string& file)
         Print() << "[IBSEB DEBUG] lev=" << m_lev << " face state loaded: " << ntot << " records from " << file
                 << ", T_skin in [" << tmin << ", " << tmax << "] K\n";
     }
+}
+
+/** Keep the checkpoint's compact, face-keyed state in memory across regridding. */
+IBFaceSet::RegridState
+IBFaceSet::capture_regrid_state () const
+{
+    RegridState state;
+    state.n_layers = n_layers();
+    state.nx = m_nx; state.ny = m_ny; state.nz = m_nz;
+    state.face_count = m_nface_dir[0] + m_nface_dir[1] + m_nface_dir[2];
+    if (state.face_count == 0) { return state; }
+    const int nf = m_nface;
+    const int nrec = 2 + state.n_layers;
+    const bool io = ParallelDescriptor::IOProcessor();
+    const int root = ParallelDescriptor::IOProcessorNumber();
+
+    std::vector<int> hi(nf), hj(nf), hk(nf), hd(nf), hs(nf);
+    std::vector<Real> ht(nf), hh(nf), slab(static_cast<size_t>(nf) * state.n_layers);
+    Gpu::copy(Gpu::deviceToHost, d_i.begin(), d_i.end(), hi.begin());
+    Gpu::copy(Gpu::deviceToHost, d_j.begin(), d_j.end(), hj.begin());
+    Gpu::copy(Gpu::deviceToHost, d_k.begin(), d_k.end(), hk.begin());
+    Gpu::copy(Gpu::deviceToHost, d_dir.begin(), d_dir.end(), hd.begin());
+    Gpu::copy(Gpu::deviceToHost, d_side.begin(), d_side.end(), hs.begin());
+    Gpu::copy(Gpu::deviceToHost, d_T_skin.begin(), d_T_skin.end(), ht.begin());
+    Gpu::copy(Gpu::deviceToHost, d_H.begin(), d_H.end(), hh.begin());
+    Gpu::copy(Gpu::deviceToHost, d_T_slab.begin(), d_T_slab.end(), slab.begin());
+    Gpu::streamSynchronize();
+
+    std::vector<Long> key(nf);
+    std::vector<double> val(static_cast<size_t>(nf) * nrec);
+    for (int n = 0; n < nf; ++n) {
+        key[n] = face_key(hi[n] - m_dom_lo[0], hj[n] - m_dom_lo[1], hk[n] - m_dom_lo[2],
+                          hd[n], hs[n], m_ny, m_nz);
+        double* r = &val[static_cast<size_t>(n) * nrec];
+        r[0] = ht[n]; r[1] = hh[n];
+        for (int l = 0; l < state.n_layers; ++l) { r[2+l] = slab[static_cast<size_t>(n) * state.n_layers + l]; }
+    }
+    std::vector<int> counts, disp, vcounts, vdisp;
+    gather_counts(nf, counts, disp);
+    scale_counts(counts, disp, nrec, vcounts, vdisp);
+    Long total = 0;
+    for (int c : counts) { total += c; }
+    AMREX_ALWAYS_ASSERT_WITH_MESSAGE(total * nrec < std::numeric_limits<int>::max(),
+                                     "erf.ibseb: too many face records to transfer on regrid");
+    std::vector<Long> all_key(io ? total : 0);
+    std::vector<double> all_val(io ? static_cast<size_t>(total) * nrec : 0);
+    ParallelDescriptor::Gatherv(key.data(), nf, all_key.data(), counts, disp, root);
+    ParallelDescriptor::Gatherv(val.data(), nf * nrec, all_val.data(), vcounts, vdisp, root);
+    if (io) {
+        std::vector<Long> order(total);
+        std::iota(order.begin(), order.end(), 0);
+        std::sort(order.begin(), order.end(), [&] (Long a, Long b) { return all_key[a] < all_key[b]; });
+        state.keys.resize(total);
+        state.values.resize(static_cast<size_t>(total) * nrec);
+        for (Long m = 0; m < total; ++m) {
+            if (m > 0) {
+                AMREX_ALWAYS_ASSERT_WITH_MESSAGE(all_key[order[m]] != all_key[order[m-1]],
+                                                 "erf.ibseb: duplicate face key before regrid");
+            }
+            state.keys[m] = all_key[order[m]];
+            std::copy_n(&all_val[static_cast<size_t>(order[m]) * nrec], nrec,
+                        &state.values[static_cast<size_t>(m) * nrec]);
+        }
+    }
+    return state;
+}
+
+/** Match the new face list to the old list, independent of box ownership. */
+void
+IBFaceSet::restore_regrid_state (const RegridState& state)
+{
+    const int nl = n_layers();
+    const int nrec = 2 + nl;
+    AMREX_ALWAYS_ASSERT_WITH_MESSAGE(state.n_layers == nl && state.nx == m_nx &&
+                                     state.ny == m_ny && state.nz == m_nz,
+                                     "erf.ibseb: slab layers or level domain changed during regrid");
+    const Long new_count = m_nface_dir[0] + m_nface_dir[1] + m_nface_dir[2];
+    if (state.face_count == 0 || new_count == 0) {
+        Print() << "[IBSEB] Level " << m_lev << " regrid: restored 0 of " << new_count
+                << " faces; " << new_count << " new faces start at T_skin_init.\n";
+        return;
+    }
+    const int nf = m_nface;
+    const bool io = ParallelDescriptor::IOProcessor();
+    const int root = ParallelDescriptor::IOProcessorNumber();
+    std::vector<int> hi(nf), hj(nf), hk(nf), hd(nf), hs(nf);
+    Gpu::copy(Gpu::deviceToHost, d_i.begin(), d_i.end(), hi.begin());
+    Gpu::copy(Gpu::deviceToHost, d_j.begin(), d_j.end(), hj.begin());
+    Gpu::copy(Gpu::deviceToHost, d_k.begin(), d_k.end(), hk.begin());
+    Gpu::copy(Gpu::deviceToHost, d_dir.begin(), d_dir.end(), hd.begin());
+    Gpu::copy(Gpu::deviceToHost, d_side.begin(), d_side.end(), hs.begin());
+    Gpu::streamSynchronize();
+    std::vector<Long> key(nf);
+    for (int n = 0; n < nf; ++n) {
+        key[n] = face_key(hi[n] - m_dom_lo[0], hj[n] - m_dom_lo[1], hk[n] - m_dom_lo[2],
+                          hd[n], hs[n], m_ny, m_nz);
+    }
+    std::vector<int> counts, disp, vcounts, vdisp;
+    gather_counts(nf, counts, disp);
+    scale_counts(counts, disp, nrec, vcounts, vdisp);
+    Long total = 0;
+    for (int c : counts) { total += c; }
+    AMREX_ALWAYS_ASSERT_WITH_MESSAGE(total * nrec < std::numeric_limits<int>::max(),
+                                     "erf.ibseb: too many face records to transfer on regrid");
+    std::vector<Long> all_key(io ? total : 0);
+    ParallelDescriptor::Gatherv(key.data(), nf, all_key.data(), counts, disp, root);
+    std::vector<double> all_val(io ? static_cast<size_t>(total) * nrec : 0);
+    Long restored = 0;
+    if (io) {
+        AMREX_ALWAYS_ASSERT_WITH_MESSAGE(state.keys.size() == static_cast<size_t>(state.face_count) &&
+                                         state.values.size() == static_cast<size_t>(state.face_count) * nrec,
+                                         "erf.ibseb: incomplete face state captured before regrid");
+        for (Long m = 0; m < total; ++m) {
+            double* r = &all_val[static_cast<size_t>(m) * nrec];
+            const auto it = std::lower_bound(state.keys.begin(), state.keys.end(), all_key[m]);
+            if (it != state.keys.end() && *it == all_key[m]) {
+                const size_t old = static_cast<size_t>(it - state.keys.begin());
+                std::copy_n(&state.values[old * nrec], nrec, r);
+                ++restored;
+            } else {
+                r[0] = m_params.T_skin_init;
+                r[1] = 0.0;
+                for (int l = 0; l < nl; ++l) { r[2+l] = m_params.T_skin_init; }
+            }
+        }
+        Print() << "[IBSEB] Level " << m_lev << " regrid: restored " << restored << " of " << total
+                << " faces; " << total - restored << " new faces start at T_skin_init.\n";
+    }
+    std::vector<double> val(static_cast<size_t>(nf) * nrec);
+#ifdef AMREX_USE_MPI
+    BL_MPI_REQUIRE(MPI_Scatterv(all_val.data(), vcounts.data(), vdisp.data(), MPI_DOUBLE,
+                                val.data(), nf * nrec, MPI_DOUBLE, root, ParallelDescriptor::Communicator()));
+#else
+    val = all_val;
+#endif
+    std::vector<Real> ht(nf), hh(nf), slab(static_cast<size_t>(nf) * nl);
+    for (int n = 0; n < nf; ++n) {
+        const double* r = &val[static_cast<size_t>(n) * nrec];
+        ht[n] = r[0]; hh[n] = r[1];
+        for (int l = 0; l < nl; ++l) { slab[static_cast<size_t>(n) * nl + l] = r[2+l]; }
+    }
+    Gpu::copy(Gpu::hostToDevice, ht.begin(), ht.end(), d_T_skin.begin());
+    Gpu::copy(Gpu::hostToDevice, hh.begin(), hh.end(), d_H.begin());
+    Gpu::copy(Gpu::hostToDevice, slab.begin(), slab.end(), d_T_slab.begin());
+    Gpu::streamSynchronize();
 }
 
 /**

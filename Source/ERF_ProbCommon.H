@@ -59,7 +59,8 @@ public:
                            std::unique_ptr<amrex::MultiFab>& /*z_phys_cc*/,
                            amrex::Geometry const& /*geom*/,
                            const amrex::Vector<amrex::Real>& /*stretched_dz_h*/,
-                           bool /*is_constant_dz*/, bool /*is_stretched_dz*/)
+                           bool /*is_constant_dz*/, bool /*is_stretched_dz*/,
+                           amrex::Real /*gravity*/)
     {
         amrex::Print() << "Hydrostatically balanced density was NOT set"
             << " -- an appropriate init_type should probably have been specified"
@@ -95,7 +96,8 @@ public:
     erf_init_dens_hse_moist (amrex::MultiFab& /*rho_hse*/,
                              std::unique_ptr<amrex::MultiFab>& /*z_phys_nd*/,
                              amrex::Geometry const& /*geom*/,
-                             const amrex::Vector<amrex::Real>& /*zlevels_stag*/)
+                             const amrex::Vector<amrex::Real>& /*zlevels_stag*/,
+                             amrex::Real /*gravity*/)
     {
 
     }
@@ -237,6 +239,27 @@ public:
         }
     }
 
+    virtual void
+    add_custom_scalar_sources (int /*level*/,
+                               const double& /*time*/,
+                               const amrex::MultiFab& /*cons_state*/,
+                               amrex::MultiFab& /*cc_src*/,
+                               const amrex::Geometry& /*geom*/)
+    {}
+
+    virtual void
+    add_custom_momentum_sources (int /*level*/,
+                                 const double& /*time*/,
+                                 const amrex::MultiFab& /*cons_state*/,
+                                 const amrex::MultiFab& /*xvel*/,
+                                 const amrex::MultiFab& /*yvel*/,
+                                 const amrex::MultiFab& /*zvel*/,
+                                 amrex::MultiFab& /*xmom_src*/,
+                                 amrex::MultiFab& /*ymom_src*/,
+                                 amrex::MultiFab& /*zmom_src*/,
+                                 const amrex::Geometry& /*geom*/)
+    {}
+
     /**
      * Function to update the vertical velocity profile, used to add subsidence
      * source terms for x-mom, y-mom, rho*theta, rho*Q1, and rho*Q2.
@@ -327,7 +350,8 @@ public:
     void
     init_buildings_surface (const amrex::Geometry& geom,
                           amrex::FArrayBox& buildings_fab,
-                          const double& time)
+                          const double& time,
+                          bool synchronize_periodic_nodes = true)
     {
         // Check if a valid text file exists for the buildings
         std::string fname;
@@ -335,12 +359,17 @@ public:
         auto valid_fname = pp.queryAdd("buildings_file_name",fname);
 
         if (valid_fname) {
-            read_custom_terrain(fname,false,geom,buildings_fab,time);
+            // Buildings may occupy only a local patch of the physical domain.
+            read_custom_terrain(fname,false,geom,buildings_fab,time,
+                                /*require_domain_coverage=*/false,
+                                /*zero_outside_table=*/true);
         } else {
             init_my_custom_terrain(geom, buildings_fab, time);
         }
 
-        make_terrain_surface_periodic(geom, buildings_fab);
+        if (synchronize_periodic_nodes) {
+            make_terrain_surface_periodic(geom, buildings_fab);
+        }
     }
 
 
@@ -618,19 +647,19 @@ public:
                 const int map_proj = require_int_attribute("MAP_PROJ");
                 // Projection 6 (latitude/longitude) is deliberately excluded.
                 // WPS writes DX/DY in degrees for that projection, whereas
-                // everything below consumes them as metres -- both the
+                // everything below consumes them as meters -- both the
                 // geometry-consistency check and the m_xterrain/m_yterrain
                 // axes built from ProbLo + (i+0.5)*DX.  Accepting it would
                 // either abort with a misleading "grid does not match"
                 // message, or, if prob_hi were specified in degrees to get
-                // past that check, silently place metre-valued terrain
+                // past that check, silently place meter-valued terrain
                 // heights on a degree-spaced horizontal grid and corrupt the
                 // terrain-fitted metrics with no warning.
                 if (map_proj != 1 && map_proj != 2 && map_proj != 3) {
                     std::string reason =
                         (map_proj == 6)
                         ? "; latitude/longitude WPS grids are not supported because their "
-                          "DX/DY are in degrees rather than metres"
+                          "DX/DY are in degrees rather than meters"
                         : "; supported projections are 1 (Lambert), 2 (polar), "
                           "and 3 (Mercator)";
                     amrex::Abort("WPS terrain file '" + fname + "' uses unsupported MAP_PROJ=" +
@@ -932,12 +961,23 @@ public:
                          const bool is_usgs,
                          const amrex::Geometry& geom,
                          amrex::FArrayBox& terrain_fab,
-                         const double& /*time*/)
+                         const double& /*time*/,
+                         bool require_domain_coverage = true,
+                         bool zero_outside_table = false)
     {
         // Read, checked and broadcast once per file; other levels, regrids, the EB build and
         // the station slabs reuse the table
+        // A table that covers the domain gets the same heights on the two faces of a periodic
+        // direction; a local building patch is left as it is
+        const amrex::Array<bool,2> periodic{require_domain_coverage && geom.isPeriodic(0),
+                                            require_domain_coverage && geom.isPeriodic(1)};
+        // The table lives in ReadHeightTable's cache. Named arguments, not temporaries, keep
+        // GCC 13's -Wdangling-reference from taking the reference for one into them.
+        const auto prob_lo_arr = geom.ProbLoArray();
+        const auto prob_hi_arr = geom.ProbHiArray();
         const auto& table = erf_terrain_file::ReadHeightTable(fname, is_usgs,
-                                                              geom.ProbLoArray(), geom.ProbHiArray());
+                                                              prob_lo_arr, prob_hi_arr,
+                                                              require_domain_coverage, periodic);
         const int nx = table.nx;
         const int ny = table.ny;
         const amrex::Vector<amrex::Real>& m_xterrain = table.x;
@@ -969,15 +1009,38 @@ public:
         amrex::Box zbx = terrain_fab.box();
         amrex::Array4<amrex::Real> const& z_arr = terrain_fab.array();
 
+        const bool per_x = periodic[0];
+        const bool per_y = periodic[1];
+
         amrex::ParallelFor(zbx, [=] AMREX_GPU_DEVICE (int i, int j, int /*k*/)
         {
-            // Clip indices for ghost cells
-            int ii = amrex::min(amrex::max(i,ilo),ihi);
-            int jj = amrex::min(amrex::max(j,jlo),jhi);
+            // In a periodic direction a node outside [lo, hi) takes the height of its periodic
+            // image, so the node on the high face is the node on the low face; otherwise clip
+            // the indices of ghost nodes
+            auto wrap = [] (int m, int mlo, int mhi) {
+                const int n = mhi - mlo;
+                return mlo + ((m - mlo) % n + n) % n;
+            };
+            int ii = per_x ? wrap(i,ilo,ihi) : amrex::min(amrex::max(i,ilo),ihi);
+            int jj = per_y ? wrap(j,jlo,jhi) : amrex::min(amrex::max(j,jlo),jhi);
 
             // Location of nodes
-            amrex::Real x = ProbLoArr[0] + ii * dx[0] + amrex::Real(1e-3);
-            amrex::Real y = ProbLoArr[1] + jj * dx[1] + amrex::Real(1e-3);
+            amrex::Real x_node = ProbLoArr[0] + ii * dx[0];
+            amrex::Real y_node = ProbLoArr[1] + jj * dx[1];
+            amrex::Real x = x_node + amrex::Real(1e-3);
+            amrex::Real y = y_node + amrex::Real(1e-3);
+
+            // A local building table describes no buildings beyond its footprint.
+            // Use the unshifted node position so a node on the last table point
+            // remains inside, despite the interpolation offset above.
+            if (zero_outside_table) {
+                const bool out_x = nx > 1 && (x_node < d_xt[0] || x_node > d_xt[nx-1]);
+                const bool out_y = ny > 1 && (y_node < d_yt[0] || y_node > d_yt[ny-1]);
+                if (out_x || out_y) {
+                    z_arr(i,j,klo) = amrex::Real(0.0);
+                    return;
+                }
+            }
 
             int ind11, ind12, ind21, ind22;
             amrex::Real x1, x2, y1, y2;

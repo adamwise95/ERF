@@ -1,12 +1,21 @@
 #include <ERF_SLM.H>
+#include <algorithm>
 #include "ERF_SLM_DefaultParams.H"
 #include "ERF_EOS.H"
 #include "ERF_TileNoZ.H"
-#include "ERF_MicrophysicsUtils.H"
+#include "ERF_Constants.H"
+#include "ERF_PlanarBoundary.H"
+#include "ERF_SaturationUtils.H"
+#include "ERF_TypedInterp.H"
 #include <AMReX_PlotFileUtil.H>
 #include "ERF.H"
 
+#include <array>
+#include <iomanip>
+#include <limits>
 #include <optional>
+#include <set>
+#include <sstream>
 #include <AMReX_Math.H>
 
 #ifdef ERF_USE_NETCDF
@@ -62,12 +71,72 @@ soil_dz_string (const std::vector<Real>& dz)
     return str;
 }
 
+/**
+ * Whether a WRF vegetation category is one of WRF's urban local climate zones, LCZ_1 ..
+ * LCZ_11 at 51-61 (use_wudapt_lcz, or the W2W tool; Noah-MP's URBTYPE_beg = 50).
+ */
+AMREX_GPU_HOST_DEVICE AMREX_FORCE_INLINE constexpr
+bool slm_is_wrf_lcz (const int v) noexcept { return v >= 51 && v <= 61; }
+
+/**
+ * The SLM class of a WRF vegetation category: a local climate zone is urban and built-up
+ * (MODIS 13), as without an urban canopy model in Noah-MP; any other category is kept.
+ */
+AMREX_GPU_HOST_DEVICE AMREX_FORCE_INLINE constexpr
+int slm_class_from_wrf (const int v) noexcept { return slm_is_wrf_lcz(v) ? 13 : v; }
+
+/**
+ * Stops the run if a WRF vegetation category is not one SLM takes: the MODIS classes 1-20,
+ * the lake 21, 0 for no land, or one of WRF's urban local climate zones 51-61, which SLM
+ * takes as urban (erf-model/ERF#5557). Only the top soil layer khi is checked: the wrfinput
+ * reader writes the 2D field there, SLM takes the category from there, and the layers below
+ * hold no category. Returns the number of cells with a zone.
+ */
+Long
+check_vegetation_categories (const MultiFab& vegtype, const int khi, const int lev)
+{
+    auto const& vt_ma = vegtype.const_arrays();
+    const auto r = ParReduce(TypeList<ReduceOpSum, ReduceOpSum, ReduceOpMin, ReduceOpMax>{},
+                             TypeList<Long, Long, int, int>{}, vegtype, IntVect(0),
+        [=] AMREX_GPU_DEVICE (int box_no, int i, int j, int k) noexcept
+            -> GpuTuple<Long, Long, int, int>
+        {
+            constexpr int no_min = std::numeric_limits<int>::max();
+            constexpr int no_max = std::numeric_limits<int>::lowest();
+            if (k != khi) { return {0, 0, no_min, no_max}; }
+            const Real vr = vt_ma[box_no](i, j, k);
+            // A category that is not finite cannot be converted to int: it is a bad one
+            if (!amrex::Math::isfinite(vr)) { return {1, 0, no_min, no_max}; }
+            const int v = static_cast<int>(vr);
+            const bool lcz = slm_is_wrf_lcz(v);
+            const bool bad = !((v >= 0 && v <= 21) || lcz);
+            return {bad ? 1 : 0, lcz ? 1 : 0, bad ? v : no_min, bad ? v : no_max};
+        });
+    Long n_bad = amrex::get<0>(r);
+    Long n_lcz = amrex::get<1>(r);
+    int bad_min = amrex::get<2>(r);
+    int bad_max = amrex::get<3>(r);
+    ParallelDescriptor::ReduceLongSum({n_bad, n_lcz});
+    ParallelDescriptor::ReduceIntMin(bad_min);
+    ParallelDescriptor::ReduceIntMax(bad_max);
+    if (n_bad > 0) {
+        const std::string range = (bad_min <= bad_max)
+            ? "from " + std::to_string(bad_min) + " to " + std::to_string(bad_max)
+            : "none of them finite";
+        amrex::Abort("SLM: WRF vegetation categories must be in [0, 21], where 0 denotes "
+                     "water/non-land, or a WRF urban local climate zone 51-61; " +
+                     std::to_string(n_bad) + " cells of level " + std::to_string(lev) +
+                     " hold others, " + range);
+    }
+    return n_lcz;
+}
+
 } // namespace
 
 
 /* Initialize lsm data structures */
 void
-SLM::Init (const int& /*lev*/,
+SLM::Init (const int& lev,
            const MultiFab& cons_in,
            const MultiFab& /*u_in*/,
            const MultiFab& /*v_in*/,
@@ -79,6 +148,7 @@ SLM::Init (const int& /*lev*/,
            std::unique_ptr<amrex::MultiFab>& z_phys_nd_in,
            Vector<Vector<std::string>>& nc_init_file)
 {
+    m_lev = lev;
     m_dt = dt;
     m_geom = geom;
     m_geom0 = geom0;
@@ -86,6 +156,14 @@ SLM::Init (const int& /*lev*/,
     z_phys_nd = z_phys_nd_in.get();
 
     ParmParse pp("slm");
+
+    // Checked first so this basic configuration error is reported before any soil-layer mismatch
+    pp.query("use_parameter_file", use_param_file);
+    if (use_wrfinput && !use_param_file) {
+        amrex::Abort("SLM: initializing from WRFInput or Metgrid requires slm.use_parameter_file = true "
+                     "so that land categories above 16 get their parameters from the Noah-MP table");
+    }
+
     const bool have_nsoil = pp.contains("nsoil");
     const bool have_dz    = pp.contains("soil_dz");
     pp.query("nsoil", m_nz_lsm);
@@ -263,11 +341,29 @@ SLM::Init (const int& /*lev*/,
         lsm_fab_vars[ivar]->setVal(zero);
     }
 
+    // WRFInput may overwrite these layer thicknesses immediately after SLM is
+    // allocated.  Establish a valid value first so a delayed level that lacks
+    // DZS over part of its footprint cannot depend on allocator contents.
+    amrex::Gpu::DeviceVector<Real> d_dz_lsm_vec(m_dz_lsm.size());
+    amrex::Gpu::copy(Gpu::hostToDevice, m_dz_lsm.begin(), m_dz_lsm.end(),
+                     d_dz_lsm_vec.begin());
+    const Real* d_dz_lsm = d_dz_lsm_vec.data();
+    const int d_khi_lsm = khi_lsm;
+    auto& s_depth = *lsm_fab_vars[LsmVar_SLM::s_depth];
+    for (MFIter mfi(s_depth); mfi.isValid(); ++mfi) {
+        const Box box = mfi.validbox();
+        const auto s_depth_arr = s_depth.array(mfi);
+        ParallelFor(box, [=] AMREX_GPU_DEVICE (int i, int j, int k) noexcept
+        {
+            s_depth_arr(i, j, k) = d_dz_lsm[d_khi_lsm - k];
+        });
+    }
+
     // Create the fluxes
     for (auto ivar = 0; ivar < LsmFlux_SLM::NumVars; ++ivar) {
         // NOTE: Fluxes are CC with ghost cells for averaging
         lsm_fab_flux[ivar] = std::make_shared<MultiFab>(ba_lsm_2d, dm, 1, IntVect(1,1,0));
-        lsm_fab_flux[ivar]->setVal(zero);
+        lsm_fab_flux[ivar]->setVal(lsm_undefined);
     }
 
     // build list for checkpointing extra variables not mapped to ERF in lsm_fab_vars
@@ -343,7 +439,6 @@ SLM::Init (const int& /*lev*/,
     precip_extinc.define(ba_lsm_2d, dm, 1, ng_2d);
     mw_mx.define(ba_lsm_2d, dm, 1, ng_2d);
     mws_mx.define(ba_lsm_2d, dm, 1, ng_2d);
-    BAI.define(ba_lsm_2d, dm, 1, ng_2d);
     IMPERV.define(ba_lsm_2d, dm, 1, ng_2d);
 
     cp_vege.setVal(zero);
@@ -361,7 +456,6 @@ SLM::Init (const int& /*lev*/,
     precip_extinc.setVal(zero);
     mw_mx.setVal(zero);
     mws_mx.setVal(zero);
-    BAI.setVal(zero);
     IMPERV.setVal(zero);
 
     mw_inc.define(ba_lsm_2d, dm, 1, ng_2d);
@@ -378,14 +472,6 @@ SLM::Init (const int& /*lev*/,
     evp_soil.define(ba_lsm_2d, dm, 1, ng_2d);
     evp_air.define(ba_lsm_2d, dm, 1, ng_2d);
 
-    albedovis_v.define(ba_lsm_2d, dm, 1, ng_2d);
-    albedonir_v.define(ba_lsm_2d, dm, 1, ng_2d);
-    albedovis_s.define(ba_lsm_2d, dm, 1, ng_2d);
-    albedonir_s.define(ba_lsm_2d, dm, 1, ng_2d);
-    albedovis_v.setVal(zero);
-    albedovis_s.setVal(zero);
-    albedonir_v.setVal(zero);
-    albedonir_s.setVal(zero);
     IR_emis_vege.setVal(zero);
     IR_emis_soil.setVal(0.98);
     IR_emis_grnd.setVal(zero);
@@ -475,14 +561,18 @@ SLM::Init (const int& /*lev*/,
     // Following Noah-MP, zref is modified to become ztop (canopy top height) + dz0 (height above the ground of the center of the atmosphere's lowest cell)
     if (!use_wrfinput) {
         Real dz       = m_geom.CellSize(2);
+        // The ground nodes under every box, including those that start above the ground; its
+        //    plane k = 0 is also the ground heights Compute_Zrel_AtCellCenter wants
+        const auto z_ground = (use_terrain) ? copy_ground_plane(*z_phys_nd, m_geom.Domain().smallEnd(2))
+                                            : std::unique_ptr<MultiFab>{};
         for ( MFIter mfi(cons_in,TileNoZ()); mfi.isValid(); ++mfi) {
             const Box& xybx      = mfi.growntilebox(0);
-            const Array4<const Real>& z_nd_arr = (use_terrain) ? z_phys_nd->const_array(mfi) : Array4<Real>{};
+            const Array4<const Real>& z_nd_arr = (use_terrain) ? z_ground->const_array(mfi) : Array4<Real>{};
             auto ztop_arr = ztop.array(mfi);
             auto zrefxy_arr = zrefxy.array(mfi);
 
             ParallelFor(xybx, [=] AMREX_GPU_DEVICE(int i, int j, int) noexcept {
-                amrex::Real znd = (z_nd_arr) ? Compute_Zrel_AtCellCenter(i, j, 0, z_nd_arr) : myhalf*dz;
+                amrex::Real znd = (z_nd_arr) ? Compute_Zrel_AtCellCenter(i, j, 0, z_nd_arr, z_nd_arr) : myhalf*dz;
                 zrefxy_arr(i,j,0) = ztop_arr(i,j,0) + znd;
             });
         }
@@ -490,7 +580,6 @@ SLM::Init (const int& /*lev*/,
         zrefxy.setVal(zref);  // set zrefxy with the value read from inputs file
     }
 
-    //slm_to_rad_vars = {Lsm_Data_Ptr(LsmVar_SLM::tsurf), &albedovis_s, &albedovis_v, &albedonir_s, &albedonir_v, &IR_emis_vege, &net_rad};
     slm_to_rad_vars = {Lsm_Data_Ptr(LsmVar_SLM::tsurf),
                        Lsm_Data_Ptr(Lsm_DataIndex("emis_sfc")),
                        Lsm_Data_Ptr(Lsm_DataIndex("alb_vis_sfc")),
@@ -596,6 +685,15 @@ void SLM::init_from_inputs ()
     pp.query("veg_dataset", veg_dataset);
     pp.query("soil_dataset", soil_dataset);
     pp.query("use_param_tbl", use_wrf_lai);
+
+    if (use_wrfinput && amrex::toLower(veg_dataset) == "usgs") {
+        amrex::Abort("SLM: slm.veg_dataset = usgs is not supported when initializing from WRFInput or Metgrid; "
+                     "land-category handling assumes MODIS numbering (water = 17, lake = 21)");
+    }
+    if (interpolate_lai && amrex::toLower(veg_dataset) == "usgs") {
+        amrex::Abort("SLM: slm.interpolate_lai requires slm.veg_dataset = modis; "
+                     "seasonal LAI/SAI handling assumes MODIS land-category numbering");
+    }
 
     if (use_param_file) {
         AMREX_ALWAYS_ASSERT_WITH_MESSAGE(use_wrf_lai != use_param_file, "Cannot use parameter file and parameter table, must choose one method");
@@ -725,8 +823,44 @@ void SLM::init_from_inputs ()
     }
 
     if (interpolate_lai) {
-        pp.gettable("lai", lai_table);
-        pp.gettable("sai", sai_table);
+        const bool have_input_lai = pp.contains("lai");
+        const bool have_input_sai = pp.contains("sai");
+        AMREX_ALWAYS_ASSERT_WITH_MESSAGE(have_input_lai == have_input_sai,
+            "SLM: slm.lai and slm.sai must be supplied together");
+
+        if (have_input_lai) {
+            // Explicit input tables take precedence over the parameter-file climatology.
+            pp.gettable("lai", lai_table);
+            pp.gettable("sai", sai_table);
+        } else if (use_param_file) {
+            const auto& veg_params = full_params.at("noahmp_modis_parameters");
+            const std::array<const char*, 12> month_names = {
+                "jan", "feb", "mar", "apr", "may", "jun",
+                "jul", "aug", "sep", "oct", "nov", "dec"};
+
+            auto load_monthly_table = [&veg_params, &month_names] (
+                const char* prefix, std::vector<std::vector<Real>>& table)
+            {
+                table.clear();
+                for (const char* month : month_names) {
+                    const std::string name = std::string(prefix) + "_" + month;
+                    const auto parameter = std::find_if(
+                        veg_params.begin(), veg_params.end(),
+                        [&name] (const auto& entry) { return entry.first == name; });
+                    AMREX_ALWAYS_ASSERT_WITH_MESSAGE(parameter != veg_params.end(),
+                        "SLM: parameter file is missing '" + name + "' required for "
+                        "slm.interpolate_lai");
+                    table.emplace_back(parameter->second.begin(), parameter->second.end());
+                }
+            };
+
+            load_monthly_table("lai", lai_table);
+            load_monthly_table("sai", sai_table);
+            amrex::Print() << " SLM: monthly LAI/SAI loaded from " << parameter_file << std::endl;
+        } else {
+            pp.gettable("lai", lai_table);
+            pp.gettable("sai", sai_table);
+        }
 
         // validate LAI and SAI tables
         AMREX_ALWAYS_ASSERT_WITH_MESSAGE(static_cast<int>(lai_table.size()) == 12, "Invalid LAI table size, expected values for all 12 months");
@@ -740,16 +874,27 @@ void SLM::init_from_inputs ()
             AMREX_ALWAYS_ASSERT_WITH_MESSAGE(static_cast<int>(sai_table[i].size()) == num_landtypes, "Invalid SAI table - inconsistent number of landtype entries between months");
         }
 
-        d_lai_curr.resize(num_landtypes);
-        d_lai_next.resize(num_landtypes);
-        d_sai_curr.resize(num_landtypes);
-        d_sai_next.resize(num_landtypes);
+        Vector<Real> lai_table_host(12 * num_landtypes);
+        Vector<Real> sai_table_host(12 * num_landtypes);
+        for (int month = 0; month < 12; ++month) {
+            std::copy(lai_table[month].begin(), lai_table[month].end(),
+                      lai_table_host.begin() + month * num_landtypes);
+            std::copy(sai_table[month].begin(), sai_table[month].end(),
+                      sai_table_host.begin() + month * num_landtypes);
+        }
+        d_lai_table.resize(lai_table_host.size());
+        d_sai_table.resize(sai_table_host.size());
+        Gpu::copyAsync(Gpu::hostToDevice, lai_table_host.begin(), lai_table_host.end(),
+                       d_lai_table.begin());
+        Gpu::copyAsync(Gpu::hostToDevice, sai_table_host.begin(), sai_table_host.end(),
+                       d_sai_table.begin());
+        Gpu::streamSynchronize();
     }
 
     if (use_wrf_lai) {
         pp.gettable("vegparam", param_table);
-        if (static_cast<int>(param_table.size()) < 16) {
-            amrex::Abort("SLM: vegparam must contain at least 16 landtype rows");
+        if (static_cast<int>(param_table.size()) < 20) {
+            amrex::Abort("SLM: vegparam must contain at least 20 landtype rows");
         }
         if (static_cast<int>(param_table[0].size()) < 10) {
             amrex::Abort("SLM: vegparam must contain at least 10 columns");
@@ -937,9 +1082,9 @@ void SLM::slm_init ()
     // validate the landtype flag
     const int landtype_min = landtype.min(0);
     const int landtype_max = landtype.max(0);
-    if (landtype_min < 0 || landtype_max > 16)
+    if (landtype_min < 0 || landtype_max > 20)
     {
-        amrex::Abort("SLM: landtype values are outside of valid 0-16 range! min = " +
+        amrex::Abort("SLM: landtype values are outside of valid 0-20 range! min = " +
                      std::to_string(landtype_min) + ", max = " + std::to_string(landtype_max));
     }
 
@@ -964,16 +1109,48 @@ void SLM::slm_init ()
                      " is outside the LAI/SAI table range [1, " +
                      std::to_string(num_landtypes) + "]");
     }
-    if (use_param_file) {
-        const auto& soiltype = *lsm_fab_vars[LsmVar_SLM::soiltype];
-        const int soiltype_min = static_cast<int>(soiltype.min(0));
-        const int soiltype_max = static_cast<int>(soiltype.max(0));
-        if (soiltype_min < 0 || soiltype_max > num_soil_params)
-        {
-            amrex::Abort("SLM: soil categories are outside the selected parameter table range [1, " +
-                         std::to_string(num_soil_params) + "]! min = " +
-                         std::to_string(soiltype_min) + ", max = " +
-                         std::to_string(soiltype_max));
+    // validate the soil categories on land cells only: water cells often carry ISLTYP 14 or 0
+    {
+        const int d_khi_lsm_soil = khi_lsm;
+        ReduceOps<ReduceOpMin, ReduceOpMax, ReduceOpSum> reduce_op;
+        ReduceData<int, int, int> reduce_data(reduce_op);
+        using ReduceTuple = typename decltype(reduce_data)::Type;
+
+        for (MFIter mfi(landtype, TileNoZ()); mfi.isValid(); ++mfi) {
+            const Box& bx = mfi.tilebox();
+            auto landmask_arr = landmask.const_array(mfi);
+            auto soiltype_arr = lsm_fab_vars[LsmVar_SLM::soiltype]->const_array(mfi);
+            reduce_op.eval(bx, reduce_data,
+            [=] AMREX_GPU_DEVICE (int i, int j, int) -> ReduceTuple
+            {
+                if (landmask_arr(i, j, 0) == 1) {
+                    const int stype = static_cast<int>(soiltype_arr(i, j, d_khi_lsm_soil));
+                    return {stype, stype, 1};
+                }
+                return {std::numeric_limits<int>::max(), std::numeric_limits<int>::lowest(), 0};
+            });
+        }
+
+        auto reduced = reduce_data.value(reduce_op);
+        int soiltype_min = amrex::get<0>(reduced);
+        int soiltype_max = amrex::get<1>(reduced);
+        int num_land = amrex::get<2>(reduced);
+        ParallelDescriptor::ReduceIntMin(soiltype_min);
+        ParallelDescriptor::ReduceIntMax(soiltype_max);
+        ParallelDescriptor::ReduceIntSum(num_land);
+
+        if (num_land > 0) {
+            if (soiltype_min < 1 || soiltype_max > 19) {
+                amrex::Abort("SLM: soil categories on land cells must be in the supported range [1, 19]! min = " +
+                             std::to_string(soiltype_min) + ", max = " +
+                             std::to_string(soiltype_max));
+            }
+            if (use_param_file && soiltype_max > num_soil_params) {
+                amrex::Abort("SLM: soil categories on land cells are outside the selected parameter table range [1, " +
+                             std::to_string(num_soil_params) + "]! min = " +
+                             std::to_string(soiltype_min) + ", max = " +
+                             std::to_string(soiltype_max));
+            }
         }
     }
 
@@ -983,6 +1160,7 @@ void SLM::slm_init ()
     // TODO: VEGYES and set minimum LAI
     vege_YES.setVal(one);
 
+    const int d_khi_lsm = khi_lsm;
     for ( MFIter mfi(landtype, TileNoZ()); mfi.isValid(); ++mfi) {
         const auto& box = mfi.tilebox();
 
@@ -999,9 +1177,8 @@ void SLM::slm_init ()
         auto precip_extinc_arr = precip_extinc.array(mfi);
         auto mw_mx_arr = mw_mx.array(mfi);
         auto LAI_arr = LAI.array(mfi);
-        auto BAI_arr = BAI.const_array(mfi);
+        auto SAI_arr = SAI.const_array(mfi);
         auto IMPERV_arr = IMPERV.const_array(mfi);
-        auto ztop_arr = ztop.const_array(mfi);
         auto Khai_L_arr = Khai_L.array(mfi);
         auto landmask_arr = landmask.const_array(mfi);
 
@@ -1013,6 +1190,7 @@ void SLM::slm_init ()
                 if (vegetype_arr(i, j, 0) == 0) {
                     vege_YES_arr(i, j, 0) = zero;
                     veg_frac_arr(i, j, 0) = zero;
+                    veg_frac_arr(i, j, d_khi_lsm) = zero;
                     nroot_arr(i, j, 0) = 0;
                 } else {
                     // set minimum LAI for vegetated land
@@ -1023,9 +1201,7 @@ void SLM::slm_init ()
                 phi_2_arr(i, j, 0) = 0.877 * (one - two * phi_1_arr(i, j, 0));
                 IR_emis_vege_arr(i, j, 0) = 0.97 * (one - std::exp(-(phi_1_arr(i, j, 0) + phi_2_arr(i, j, 0)) * LAI_arr(i, j, 0)));
                 precip_extinc_arr(i, j, 0) = phi_1_arr(i, j, 0) + phi_2_arr(i, j, 0);
-                //mw_mx_arr(i, j, 0) = 0.1 * LAI_arr(i, j, 0);
-                //add the basal area to mw_mx. circumference of trunks per unit area = sqrt(4*PI*basal area), which then is converted from sq.feet/sq acre to m2/m2 by diving by 43560
-                mw_mx_arr(i, j, 0) = 0.1 * LAI_arr(i, j, 0) + ztop_arr(i, j, 0) * std::pow(four * PI * BAI_arr(i, j, 0) / amrex::Real(43560.0), myhalf);
+                mw_mx_arr(i, j, 0) = 0.1 * (LAI_arr(i, j, 0) + SAI_arr(i, j, 0));
 
                 if(landtype_arr(i, j, 0) == 13)
                 {
@@ -1038,6 +1214,7 @@ void SLM::slm_init ()
             } else {
                 vege_YES_arr(i, j, 0) = zero;
                 veg_frac_arr(i, j, 0) = zero;
+                veg_frac_arr(i, j, d_khi_lsm) = zero;
             }
         });
     }
@@ -1063,19 +1240,15 @@ void SLM::init_wrfinput_vars ()
     // TODO: fix - WRFinput sets 3D MFs in lsm_data - these need to be copied into SLM local 2D MFs
     const int d_khi_lsm = khi_lsm;
 
-    const int isnature = 14; // nature cell type to use for urban cells
-    const int isurban  = 13; // urban cell type
     const int islake   = 21; // lake cell
-    amrex::ignore_unused(isurban);
 
-    const auto& input_vegtype = *lsm_fab_vars[LsmVar_SLM::vegtype];
-    const int input_vegtype_min = static_cast<int>(input_vegtype.min(0));
-    const int input_vegtype_max = static_cast<int>(input_vegtype.max(0));
-    if (input_vegtype_min < 0 || input_vegtype_max > 21) {
-        amrex::Abort("SLM: WRF vegetation categories must be in the supported range [0, 21], "
-                     "where 0 denotes water/non-land! min = " +
-                     std::to_string(input_vegtype_min) + ", max = " +
-                     std::to_string(input_vegtype_max));
+    // WRF's urban local climate zones are urban, so SLM takes them as class 13 below
+    const Long n_lcz = check_vegetation_categories(*lsm_fab_vars[LsmVar_SLM::vegtype],
+                                                   d_khi_lsm, m_lev);
+    if (n_lcz > 0) {
+        amrex::Print() << "NOTE: SLM: " << n_lcz << " cells of level " << m_lev
+                       << " hold a WRF urban local climate zone (51-61); SLM takes them as"
+                          " urban and built-up (class 13)\n";
     }
 
     for (MFIter mfi(landtype, TileNoZ()); mfi.isValid(); ++mfi) {
@@ -1104,12 +1277,9 @@ void SLM::init_wrfinput_vars ()
         auto vegetype_arr = vegetype.array(mfi);
         auto vege_YES_arr = vege_YES.array(mfi);
 
-        const bool d_use_wrf_lai = use_wrf_lai;
-        const Real d_urban_veg_frac = d_use_wrf_lai ? param_table[isnature - 1][1] : 0.0;
-
         ParallelFor(bx2d, [=] AMREX_GPU_DEVICE(int i, int j, int) noexcept
         {
-            landtype_arr(i, j, 0) = static_cast<int>(vegtype_arr(i, j, d_khi_lsm));
+            landtype_arr(i, j, 0) = slm_class_from_wrf(static_cast<int>(vegtype_arr(i, j, d_khi_lsm)));
             lai_arr(i, j, 0) = in_lai_arr(i, j, d_khi_lsm);
 
             const amrex::Real tsk = in_tsk_arr(i, j, d_khi_lsm);
@@ -1147,15 +1317,6 @@ void SLM::init_wrfinput_vars ()
                 alb_vis_sfc_dif_arr(i, j, d_khi_lsm) = alb_vis_sfc_dif_arr(i, j, 0);
                 alb_nir_sfc_dif_arr(i, j, d_khi_lsm) = alb_nir_sfc_dif_arr(i, j, 0);
 
-            } else if (landtype_arr(i, j, 0) > 16) {
-                // amrex::Print() << "     -- urban cell (i = " << i << " j = " << j << ") - setting landtype=" << isnature << " (orig landtype = " << landtype_arr(i, j, 0) << ")" << std::endl;
-                // for urban cells, set as a nature landtype for the non-building part
-                landtype_arr(i, j, 0) = isnature;
-                if (d_use_wrf_lai) {
-                    // set the vegetation frac
-                    in_vegfrac_arr(i, j, 0) = d_urban_veg_frac;
-                }
-                //landtype_arr(i, j, 0) = isurban;
             }
 
             // Keep the WRF vegetation class synchronized with the normalized SLM class.
@@ -1167,6 +1328,84 @@ void SLM::init_wrfinput_vars ()
     // If using WRFInput, SLM init needs to be delayed here to use correct values set from WRFInput
     slm_init();
 
+    // The soil moisture SMOIS and temperature TSLB of the land cells (erf-model/ERF#5555).
+    // real.exe can leave SMOIS slightly negative, by round-off: those values are raised to zero
+    // and counted, since their wetness would make the soil state NaN (a negative number to a
+    // fractional power in soil_water). Anything else that is not a volumetric water content in
+    // [0, 1] (a fill value, a broken field), and a TSLB that is not a soil temperature, stops
+    // the run here, before the first step, with the field named.
+    {
+        constexpr Real smois_round_off = 0.01;            // m3/m3
+        constexpr Real tslb_lo = 150.0, tslb_hi = 350.0;  // K
+        constexpr Real no_min = std::numeric_limits<Real>::max();
+        constexpr Real no_max = std::numeric_limits<Real>::lowest();
+        const MultiFab& smois = *lsm_fab_vars[LsmVar_SLM::soilw];
+        auto const& smois_ma = smois.const_arrays();
+        auto const& tslb_ma = lsm_fab_vars[LsmVar_SLM::soilt]->const_arrays();
+        auto const& landmask_ma = landmask.const_arrays();
+        // Per field: cells to stop on, their smallest and largest finite value; for SMOIS also
+        // the cells raised to zero and the smallest of them
+        const auto r = ParReduce(TypeList<ReduceOpSum, ReduceOpMin, ReduceOpMax,
+                                          ReduceOpSum, ReduceOpMin,
+                                          ReduceOpSum, ReduceOpMin, ReduceOpMax>{},
+                                 TypeList<Long, Real, Real, Long, Real, Long, Real, Real>{},
+                                 smois, IntVect(0),
+            [=] AMREX_GPU_DEVICE (int box_no, int i, int j, int k) noexcept
+                -> GpuTuple<Long, Real, Real, Long, Real, Long, Real, Real>
+            {
+                if (landmask_ma[box_no](i, j, 0) != 1) {
+                    return {0, no_min, no_max, 0, no_min, 0, no_min, no_max};
+                }
+                const Real w = smois_ma[box_no](i, j, k);
+                const Real t = tslb_ma[box_no](i, j, k);
+                const bool w_valid = is_valid_lsm_value(w);
+                const bool w_bad = !w_valid || w < -smois_round_off || w > one;
+                const bool w_small = !w_bad && w < zero;
+                const bool t_valid = is_valid_lsm_value(t);
+                const bool t_bad = !t_valid || t < tslb_lo || t > tslb_hi;
+                return {w_bad ? 1 : 0, (w_bad && w_valid) ? w : no_min, (w_bad && w_valid) ? w : no_max,
+                        w_small ? 1 : 0, w_small ? w : no_min,
+                        t_bad ? 1 : 0, (t_bad && t_valid) ? t : no_min, (t_bad && t_valid) ? t : no_max};
+            });
+        Long n_smois_bad = amrex::get<0>(r);
+        Real smois_bad_min = amrex::get<1>(r);
+        Real smois_bad_max = amrex::get<2>(r);
+        Long n_smois_small = amrex::get<3>(r);
+        Real smois_small_min = amrex::get<4>(r);
+        Long n_tslb_bad = amrex::get<5>(r);
+        Real tslb_bad_min = amrex::get<6>(r);
+        Real tslb_bad_max = amrex::get<7>(r);
+        ParallelDescriptor::ReduceLongSum({n_smois_bad, n_smois_small, n_tslb_bad});
+        ParallelDescriptor::ReduceRealMin({smois_bad_min, smois_small_min, tslb_bad_min});
+        ParallelDescriptor::ReduceRealMax({smois_bad_max, tslb_bad_max});
+        // The range of the finite values among the cells, or a note that none is finite
+        auto range = [] (Real lo, Real hi, const char* unit) {
+            std::ostringstream os;
+            os << std::setprecision(8);
+            if (lo <= hi) { os << "from " << lo << " to " << hi << " " << unit; }
+            else          { os << "none of them finite or below the land-model fill value"; }
+            return os.str();
+        };
+        if (n_smois_bad > 0) {
+            amrex::Abort("SLM: SMOIS of the initial file is not a soil moisture in "
+                         + std::to_string(n_smois_bad) + " land soil cells of level "
+                         + std::to_string(m_lev) + " (" + range(smois_bad_min, smois_bad_max, "m3/m3")
+                         + "). It must lie in [0, 1] m3/m3; values down to -0.01 are taken as 0.");
+        }
+        if (n_tslb_bad > 0) {
+            amrex::Abort("SLM: TSLB of the initial file is not a soil temperature in "
+                         + std::to_string(n_tslb_bad) + " land soil cells of level "
+                         + std::to_string(m_lev) + " (" + range(tslb_bad_min, tslb_bad_max, "K")
+                         + "). It must lie in [150, 350] K.");
+        }
+        if (n_smois_small > 0) {
+            amrex::Print() << "NOTE: SLM: SMOIS of the initial file is slightly negative in "
+                           << n_smois_small << " land soil cells of level " << m_lev
+                           << " (smallest " << smois_small_min << " m3/m3); those values are"
+                              " taken as 0\n";
+        }
+    }
+
     // Convert soil moisture from wrfinput to soil wetness for SLM
     for (MFIter mfi(*lsm_fab_vars[LsmVar_SLM::soilw], TileNoZ()); mfi.isValid(); ++mfi) {
         const Box box = mfi.tilebox();
@@ -1177,7 +1416,8 @@ void SLM::init_wrfinput_vars ()
         ParallelFor(box, [=] AMREX_GPU_DEVICE (int i, int j, int k) noexcept
         {
             if (landmask_arr(i, j, 0) == 1) {
-                wsoil_arr(i, j, k) /= poro_soil_arr(i, j, k);
+                wsoil_arr(i, j, k) = std::max(amrex::Real(zero), wsoil_arr(i, j, k))
+                                   / poro_soil_arr(i, j, k);
             }
         });
     }
@@ -1222,6 +1462,12 @@ SLM::Lsm_Regrid_Level (const int& lev,
         saved_unmapped[ivar] = std::make_unique<MultiFab>(
             lsm_fab_vars[unmapped_fields[ivar]]->deepCopy());
     }
+    // The 2D surface state (canopy and puddle water, ...), which Init sets again (issue 5177)
+    const int nsurface = static_cast<int>(surface_state_fields().size());
+    Vector<std::unique_ptr<MultiFab>> saved_surface(nsurface);
+    for (int n = 0; n < nsurface; ++n) {
+        saved_surface[n] = std::make_unique<MultiFab>(surface_state_fields()[n]->deepCopy());
+    }
 
     Init(lev, cons_in, u_in, v_in, geom, geom0, domain_bcs_type,
          refRatio, dt, z_phys_nd_in, nc_init_file);
@@ -1233,8 +1479,11 @@ SLM::Lsm_Regrid_Level (const int& lev,
         for (int ivar = 0; ivar < m_lsm_data_size; ++ivar) {
             lsm_fab_vars[LsmDataMap[ivar]]->ParallelCopy(*saved_data[ivar], 0, 0, 1);
         }
+        // The surface-layer stress reads the flux one column beyond each grid, so the ghost
+        // cells at the edges between the new grids must hold their neighbors' values too
         for (int ivar = 0; ivar < m_lsm_flux_size; ++ivar) {
             lsm_fab_flux[LsmFluxMap[ivar]]->ParallelCopy(*saved_flux[ivar], 0, 0, 1);
+            lsm_fab_flux[LsmFluxMap[ivar]]->FillBoundary(m_geom.periodicity());
         }
     } else {
         source_data.resize(m_lsm_data_size, nullptr);
@@ -1249,6 +1498,10 @@ SLM::Lsm_Regrid_Level (const int& lev,
         for (int ivar = 0; ivar < static_cast<int>(unmapped_fields.size()); ++ivar) {
             source_unmapped[ivar] = saved_unmapped[ivar].get();
         }
+        source_surface_state.resize(nsurface, nullptr);
+        for (int n = 0; n < nsurface; ++n) {
+            source_surface_state[n] = saved_surface[n].get();
+        }
         source_has_atmos_state = has_atmos_state;
 
         Lsm_Interpolate_From_Source(old_geom, old_lsm_geom,
@@ -1261,13 +1514,61 @@ SLM::Lsm_Regrid_Level (const int& lev,
     for (int ivar = 0; ivar < static_cast<int>(unmapped_fields.size()); ++ivar) {
         lsm_fab_vars[unmapped_fields[ivar]]->ParallelCopy(*saved_unmapped[ivar], 0, 0, 1);
     }
+    // The same for the surface state: the old level's where its grids were, and elsewhere what
+    // the transfer gave.  initialize_processed_state sets most of it again, so put it back after.
+    Vector<MultiFab> surface_now;
+    for (int n = 0; n < nsurface; ++n) {
+        surface_state_fields()[n]->ParallelCopy(*saved_surface[n], 0, 0, 1);
+        surface_now.push_back(surface_state_fields()[n]->deepCopy());
+    }
     initialize_processed_state(true);
     initialize_zrefxy();
+    for (int n = 0; n < nsurface; ++n) {
+        MultiFab::Copy(*surface_state_fields()[n], surface_now[n], 0, 0, 1,
+                       surface_now[n].nGrowVect());
+    }
 
     source_data.clear();
     source_flux.clear();
     source_unmapped.clear();
+    source_surface_state.clear();
 }
+
+namespace {
+/**
+ * The cell types SLM interpolates by (interp_by_type_packed): land or water, and for a flux
+ * also whether it holds lsm_undefined. Only their being distinct matters.
+ */
+namespace SlmInterpType {
+    constexpr Real land            = 0.0;
+    constexpr Real water           = 1.0;
+    constexpr Real land_undefined  = 2.0;
+    constexpr Real water_undefined = 3.0;
+}
+
+/**
+ * Surface type of an SLM vegetation type: water for type <= 0, 17 or the lake type 21, as in
+ * initialize_processed_state, land otherwise.
+ */
+AMREX_GPU_HOST_DEVICE AMREX_FORCE_INLINE
+Real slm_surface_type (Real vegtype) noexcept
+{
+    const int t = static_cast<int>(vegtype);
+    return (t <= 0 || t == 17 || t == 21) ? SlmInterpType::water : SlmInterpType::land;
+}
+
+/**
+ * Type of a flux cell of the given surface type: the surface type if the flux is valid, its
+ * undefined counterpart if the flux holds lsm_undefined. No type (NaN) stays no type.
+ */
+AMREX_GPU_HOST_DEVICE AMREX_FORCE_INLINE
+Real slm_flux_type (Real surface_type, Real flux) noexcept
+{
+    if (surface_type != surface_type || is_valid_lsm_value(flux)) { return surface_type; }
+    return (surface_type == SlmInterpType::water) ? SlmInterpType::water_undefined
+                                                  : SlmInterpType::land_undefined;
+}
+} // namespace
 
 /**
  * Transfers SLM fields from a source AMR level.
@@ -1284,60 +1585,190 @@ SLM::Lsm_Interpolate_From_Source (const Geometry& source_geom,
 
     const IntVect rr2d(ref_ratio[0], ref_ratio[1], 1);
 
-    // This InterpFromCoarseLevel reads the coarse ghost cells as they are, and SLM
-    // never fills its fields' ghost cells, so they still hold the zeros of Init.
-    // Interpolate from a copy whose ghost cells between boxes (and across periodic
-    // boundaries) are filled; otherwise the fine cells next to a coarse box
-    // boundary get zeros (vegtype = 0, i.e. water). The copy leaves the source
-    // level's own ghost cells, which SLM writes to its checkpoints, as they were.
-    auto with_filled_ghosts = [] (const MultiFab& src, const Geometry& geom)
+    // The interpolation reads the coarse ghost cells, and SLM never fills its fields' ghost
+    // cells, so they still hold the values of Init: zero for the state and lsm_undefined for
+    // the fluxes.  Each group of fields below is packed into one MultiFab whose ghost cells
+    // between boxes (and across periodic boundaries) are filled; otherwise the fine cells next
+    // to a coarse box boundary get those values (vegtype = 0, i.e. water). The packs leave the
+    // source level's own ghost cells, which SLM writes to its checkpoints, as they were, and
+    // move each group coarse to fine in one exchange rather than one per field.
+    struct Transfer { MultiFab* dst; const MultiFab* src; };
+
+    // A pack of ncomp components whose first t.size() hold the sources, ghost cells filled
+    auto pack_src = [] (const Vector<Transfer>& t, int ncomp, const Geometry& geom)
     {
-        MultiFab tmp(src.boxArray(), src.DistributionMap(), src.nComp(), src.nGrowVect());
-        MultiFab::Copy(tmp, src, 0, 0, src.nComp(), src.nGrowVect());
-        tmp.FillBoundary(geom.periodicity());
-        return tmp;
+        const MultiFab& s0 = *t[0].src;
+        MultiFab p(s0.boxArray(), s0.DistributionMap(), ncomp, s0.nGrowVect());
+        for (int n = 0; n < static_cast<int>(t.size()); ++n) {
+            AMREX_ALWAYS_ASSERT(t[n].src->boxArray() == s0.boxArray() &&
+                                t[n].src->DistributionMap() == s0.DistributionMap() &&
+                                t[n].src->nGrowVect() == s0.nGrowVect());
+            MultiFab::Copy(p, *t[n].src, 0, n, 1, s0.nGrowVect());
+        }
+        p.FillBoundary(0, static_cast<int>(t.size()), geom.periodicity());
+        return p;
     };
+    // A pack of ncomp components whose first t.size() hold the destinations: the fine ghost
+    // cells outside the domain are not interpolated and keep these values
+    auto pack_dst = [] (const Vector<Transfer>& t, int ncomp)
+    {
+        const MultiFab& d0 = *t[0].dst;
+        MultiFab p(d0.boxArray(), d0.DistributionMap(), ncomp, d0.nGrowVect());
+        for (int n = 0; n < static_cast<int>(t.size()); ++n) {
+            AMREX_ALWAYS_ASSERT(t[n].dst->boxArray() == d0.boxArray() &&
+                                t[n].dst->DistributionMap() == d0.DistributionMap() &&
+                                t[n].dst->nGrowVect() == d0.nGrowVect());
+            MultiFab::Copy(p, *t[n].dst, 0, n, 1, d0.nGrowVect());
+        }
+        return p;
+    };
+    auto unpack = [] (const Vector<Transfer>& t, const MultiFab& p)
+    {
+        for (int n = 0; n < static_cast<int>(t.size()); ++n) {
+            MultiFab::Copy(*t[n].dst, p, n, 0, 1, t[n].dst->nGrowVect());
+        }
+    };
+    const BCRec& bc = m_domain_bcs_type[BCVars::cons_bc];
 
     // The vegetation and soil types are categories: a fine cell takes its coarse cell's,
     // since a linear interpolation between two of them (17, water, and 5, say, along a
     // coastline) gives a third (12, cropland) once SLM truncates it to an integer
-    auto interp_for = [] (int var) -> Interpolater*
+    auto is_category = [] (int var)
     {
-        return (var == LsmVar_SLM::vegtype || var == LsmVar_SLM::soiltype)
-            ? static_cast<Interpolater*>(&pc_interp) : static_cast<Interpolater*>(&cell_cons_interp);
+        return var == LsmVar_SLM::vegtype || var == LsmVar_SLM::soiltype;
     };
 
+    // Categories, and the state fields interpolated by surface type
+    Vector<Transfer> cat, state;
+    int veg_comp = -1;
+    auto add_state = [&] (int var, const MultiFab* src)
+    {
+        AMREX_ALWAYS_ASSERT(src != nullptr);
+        if (is_category(var)) {
+            if (var == LsmVar_SLM::vegtype) { veg_comp = static_cast<int>(cat.size()); }
+            cat.push_back({lsm_fab_vars[var].get(), src});
+        } else {
+            state.push_back({lsm_fab_vars[var].get(), src});
+        }
+    };
     for (int ivar = 0; ivar < m_lsm_data_size; ++ivar) {
-        AMREX_ALWAYS_ASSERT(source_data[ivar] != nullptr);
-        const MultiFab src = with_filled_ghosts(*source_data[ivar], source_lsm_geom);
-        InterpFromCoarseLevel(*lsm_fab_vars[LsmDataMap[ivar]],
-                              lsm_fab_vars[LsmDataMap[ivar]]->nGrowVect(),
-                              IntVect(0,0,0), src, 0, 0, 1,
-                              source_lsm_geom, m_lsm_geom, rr2d,
-                              interp_for(LsmDataMap[ivar]), m_domain_bcs_type,
-                              BCVars::cons_bc);
+        add_state(LsmDataMap[ivar], source_data[ivar]);
+    }
+    for (int ivar = 0; ivar < static_cast<int>(unmapped_fields.size()); ++ivar) {
+        add_state(unmapped_fields[ivar], source_unmapped[ivar]);
+    }
+    AMREX_ALWAYS_ASSERT(veg_comp >= 0 && !state.empty());
+    const int ncat   = static_cast<int>(cat.size());
+    const int nstate = static_cast<int>(state.size());
+
+    MultiFab cat_src = pack_src(cat, ncat, source_lsm_geom);
+    {
+        MultiFab cat_dst = pack_dst(cat, ncat);
+        const Vector<BCRec> cat_bcs(ncat, bc);
+        InterpFromCoarseLevel(cat_dst, cat_dst.nGrowVect(), IntVect(0,0,0), cat_src, 0, 0, ncat,
+                              source_lsm_geom, m_lsm_geom, rr2d, &pc_interp, cat_bcs, 0);
+        unpack(cat, cat_dst);
     }
 
+    // Every other field is interpolated without mixing land and water (#4390): a land cell's
+    // slopes come from land neighbors only and a water cell's from water ones, as WRF's
+    // masked nest interpolation does, so a coastal land cell is not pulled toward the water
+    // value (SLM holds soilw = 1 and soilt = SST there). The surface type comes from the
+    // source level's vegetation type at the top soil level (slm_surface_type), for every soil
+    // level of a column (the state: one type component after the fields) and for the surface
+    // slab (the fluxes).
+    const int khi_src = source_lsm_geom.Domain().bigEnd(2);
+    MultiFab state_src = pack_src(state, nstate+1, source_lsm_geom);
+    AMREX_ALWAYS_ASSERT(state_src.boxArray() == cat_src.boxArray() &&
+                        state_src.nGrowVect() == cat_src.nGrowVect());
+    BoxList bl_2d = cat_src.boxArray().boxList();
+    for (auto& b : bl_2d) { b.setRange(2, 0, 1); }
+    MultiFab surface_type_2d(BoxArray(std::move(bl_2d)), cat_src.DistributionMap(), 1,
+                             IntVect(cat_src.nGrowVect()[0], cat_src.nGrowVect()[1], 0));
+    for (MFIter mfi(cat_src); mfi.isValid(); ++mfi) {
+        const auto veg     = cat_src.const_array(mfi, veg_comp);
+        const auto type_3d = state_src.array(mfi, nstate);
+        const auto type_2d = surface_type_2d.array(mfi);
+        ParallelFor(mfi.fabbox(), [=] AMREX_GPU_DEVICE (int i, int j, int k) noexcept
+        {
+            type_3d(i,j,k) = slm_surface_type(veg(i,j,khi_src));
+        });
+        ParallelFor(surface_type_2d[mfi].box(), [=] AMREX_GPU_DEVICE (int i, int j, int k) noexcept
+        {
+            type_2d(i,j,k) = slm_surface_type(veg(i,j,khi_src));
+        });
+    }
+    {
+        MultiFab state_dst = pack_dst(state, nstate+1);
+        interp_by_type_packed(state_dst, state_src, 1, source_lsm_geom, m_lsm_geom, rr2d, bc);
+        unpack(state, state_dst);
+    }
+
+    // A flux SLM has not computed yet holds lsm_undefined, and SurfaceLayer falls back to
+    // MOST there. Such a cell is a type of its own (slm_flux_type), so the sentinel comes
+    // through exactly and no valid cell takes a slope toward it; every flux therefore has its
+    // own type component.
+    Vector<Transfer> flux;
     for (int ivar = 0; ivar < m_lsm_flux_size; ++ivar) {
         AMREX_ALWAYS_ASSERT(source_flux[ivar] != nullptr);
-        const MultiFab src = with_filled_ghosts(*source_flux[ivar], source_geom);
-        InterpFromCoarseLevel(*lsm_fab_flux[LsmFluxMap[ivar]],
-                              lsm_fab_flux[LsmFluxMap[ivar]]->nGrowVect(),
-                              IntVect(0,0,0), src, 0, 0, 1,
-                              source_geom, m_geom, rr2d,
-                              &cell_cons_interp, m_domain_bcs_type,
-                              BCVars::cons_bc);
+        flux.push_back({lsm_fab_flux[LsmFluxMap[ivar]].get(), source_flux[ivar]});
+    }
+    const int nflux = m_lsm_flux_size;
+    MultiFab flux_src = pack_src(flux, 2*nflux, source_geom);
+    MultiFab surface_type_flux(flux_src.boxArray(), flux_src.DistributionMap(), 1,
+                               flux_src.nGrowVect());
+    surface_type_flux.setVal(std::numeric_limits<Real>::quiet_NaN());
+    surface_type_flux.ParallelCopy(surface_type_2d, 0, 0, 1, surface_type_2d.nGrowVect(),
+                                   surface_type_flux.nGrowVect(), source_geom.periodicity());
+    for (MFIter mfi(flux_src); mfi.isValid(); ++mfi) {
+        const auto p  = flux_src.array(mfi);
+        const auto st = surface_type_flux.const_array(mfi);
+        ParallelFor(mfi.fabbox(), nflux, [=] AMREX_GPU_DEVICE (int i, int j, int k, int n) noexcept
+        {
+            p(i,j,k,nflux+n) = slm_flux_type(st(i,j,k), p(i,j,k,n));
+        });
+    }
+    {
+        MultiFab flux_dst = pack_dst(flux, 2*nflux);
+        interp_by_type_packed(flux_dst, flux_src, nflux, source_geom, m_geom, rr2d, bc);
+        unpack(flux, flux_dst);
     }
 
-    for (int ivar = 0; ivar < static_cast<int>(unmapped_fields.size()); ++ivar) {
-        AMREX_ALWAYS_ASSERT(source_unmapped[ivar] != nullptr);
-        const MultiFab src = with_filled_ghosts(*source_unmapped[ivar], source_lsm_geom);
-        InterpFromCoarseLevel(*lsm_fab_vars[unmapped_fields[ivar]],
-                              lsm_fab_vars[unmapped_fields[ivar]]->nGrowVect(),
-                              IntVect(0,0,0), src, 0, 0, 1,
-                              source_lsm_geom, m_lsm_geom, rr2d,
-                              interp_for(unmapped_fields[ivar]), m_domain_bcs_type,
-                              BCVars::cons_bc);
+    // The 2D surface state SLM keeps outside lsm_fab_vars (canopy and puddle water, the canopy,
+    // canopy-air and ground temperatures, snow albedo and age), by surface type like the rest of
+    // the state (issue 5177).  initialize_processed_state below sets most of it again, so it is
+    // saved here and put back afterwards.
+    const auto surface = surface_state_fields();
+    const int nsurface = static_cast<int>(surface.size());
+    const bool transfer_surface = static_cast<int>(source_surface_state.size()) == nsurface &&
+        std::all_of(source_surface_state.begin(), source_surface_state.end(),
+                    [] (const MultiFab* p) { return p != nullptr; });
+    Vector<MultiFab> transferred_surface;
+    if (transfer_surface) {
+        Vector<Transfer> surf;
+        for (int n = 0; n < nsurface; ++n) {
+            surf.push_back({surface[n], source_surface_state[n]});
+        }
+        // The surface state has no ghost cells, but the interpolation reads one coarse cell
+        // around each (TypedConsLinear::CoarseBox), so the packed source gets one in x and y,
+        // filled from the neighboring grids; a ghost cell no grid covers stays NaN, with no type
+        const MultiFab& s0 = *source_surface_state[0];
+        MultiFab surf_src(s0.boxArray(), s0.DistributionMap(), nsurface+1, IntVect(1,1,0));
+        surf_src.setVal(std::numeric_limits<Real>::quiet_NaN());
+        for (int n = 0; n < nsurface; ++n) {
+            surf_src.ParallelCopy(*source_surface_state[n], 0, n, 1, IntVect(0),
+                                  surf_src.nGrowVect(), source_geom.periodicity());
+        }
+        surf_src.ParallelCopy(surface_type_2d, 0, nsurface, 1, surface_type_2d.nGrowVect(),
+                              surf_src.nGrowVect(), source_geom.periodicity());
+        {
+            MultiFab surf_dst = pack_dst(surf, nsurface+1);
+            interp_by_type_packed(surf_dst, surf_src, 1, source_geom, m_geom, rr2d, bc);
+            unpack(surf, surf_dst);
+        }
+        for (int n = 0; n < nsurface; ++n) {
+            transferred_surface.push_back(surface[n]->deepCopy());
+        }
     }
 
     // tref, qref and pref were interpolated from the source, so they are only as
@@ -1355,6 +1786,16 @@ SLM::Lsm_Interpolate_From_Source (const Geometry& source_geom,
         first_step = false;
         wrfinput_initialized = use_wrfinput;
         init_from_atmos_pending = !has_atmos_state;
+
+        // Once the source has stepped, its surface state is the evolved one, so keep it rather
+        // than the values init_slm_vars derived from the air and the soil.  Before that the
+        // source's is its own initial values, and init_from_atmos_pending sets it again anyway.
+        if (transfer_surface && has_atmos_state) {
+            for (int n = 0; n < nsurface; ++n) {
+                MultiFab::Copy(*surface[n], transferred_surface[n], 0, 0, 1,
+                               surface[n]->nGrowVect());
+            }
+        }
     }
 }
 
@@ -1365,17 +1806,21 @@ void
 SLM::initialize_zrefxy ()
 {
     const Real dz = m_geom.CellSize(2);
+    // The ground nodes under every box, including those that start above the ground; its
+    //    plane k = 0 is also the ground heights Compute_Zrel_AtCellCenter wants
+    const auto z_ground = use_terrain ? copy_ground_plane(*z_phys_nd, m_geom.Domain().smallEnd(2))
+                                      : std::unique_ptr<MultiFab>{};
     for (MFIter mfi(landtype, TileNoZ()); mfi.isValid(); ++mfi) {
         const Box& xybx = mfi.growntilebox(0);
         const Array4<const Real>& z_nd_arr = use_terrain
-            ? z_phys_nd->const_array(mfi) : Array4<Real>{};
+            ? z_ground->const_array(mfi) : Array4<Real>{};
         auto ztop_arr = ztop.array(mfi);
         auto zrefxy_arr = zrefxy.array(mfi);
         auto landmask_arr = landmask.const_array(mfi);
 
         ParallelFor(xybx, [=] AMREX_GPU_DEVICE(int i, int j, int) noexcept {
             if (landmask_arr(i, j, 0) == 1) {
-                const Real znd = z_nd_arr ? Compute_Zrel_AtCellCenter(i, j, 0, z_nd_arr)
+                const Real znd = z_nd_arr ? Compute_Zrel_AtCellCenter(i, j, 0, z_nd_arr, z_nd_arr)
                                            : myhalf * dz;
                 zrefxy_arr(i, j, 0) = ztop_arr(i, j, 0) + znd;
             }
@@ -1391,6 +1836,35 @@ SLM::initialize_processed_state (const bool preserve_checkpoint_fields)
 {
     const int d_khi_lsm = khi_lsm;
     const int islake = 21;
+
+    // The reference-level forcing lives in the k = 0 plane, a z ghost cell of the SLM grid that
+    // the transfer from the source (InterpFromCoarseLevel, ParallelCopy) does not fill, so it
+    // still holds the zeros of Init.  Copy_State_to_Lsm and set_precip_input mirror it into the
+    // khi plane, which is transferred, so take it back from there: init_slm_vars below starts
+    // the canopy from tref, qref and pref at k = 0, which would otherwise be 0 K on a level made
+    // or remade after the atmosphere was coupled (issue 5163).  Before the atmosphere has been
+    // coupled the khi plane is zero too, and init_from_atmos_pending sets the canopy again later.
+    // The vegetation fraction and its range are kept in both planes the same way (as read from
+    // the file, and by initialize_surface_outputs); at k = 0 they would otherwise keep the 1 and
+    // the 0 of Init, and initialize_surface_outputs below would copy that 1 into the khi plane
+    // over the transferred fraction (erf-model/ERF#5558).
+    // This is done first so that the fields saved below for preserve_checkpoint_fields have it.
+    for (const int var : {LsmVar_SLM::tref, LsmVar_SLM::qref, LsmVar_SLM::pref, LsmVar_SLM::dref,
+                          LsmVar_SLM::uref, LsmVar_SLM::vref, LsmVar_SLM::precipref,
+                          LsmVar_SLM::swdsvisxyref, LsmVar_SLM::swdsnirxyref,
+                          LsmVar_SLM::swdsvisdxyref, LsmVar_SLM::swdsnirdxyref,
+                          LsmVar_SLM::lwref, LsmVar_SLM::coszrsxy,
+                          LsmVar_SLM::veg_frac, LsmVar_SLM::veg_frac_min,
+                          LsmVar_SLM::veg_frac_max})
+    {
+        for (MFIter mfi(*lsm_fab_vars[var], TileNoZ()); mfi.isValid(); ++mfi) {
+            const Box box = mfi.tilebox().makeSlab(2, 0);
+            auto ref_arr = lsm_fab_vars[var]->array(mfi);
+            ParallelFor(box, [=] AMREX_GPU_DEVICE (int i, int j, int) noexcept {
+                ref_arr(i, j, 0) = ref_arr(i, j, d_khi_lsm);
+            });
+        }
+    }
 
     MultiFab saved_tsurf = lsm_fab_vars[LsmVar_SLM::tsurf]->deepCopy();
     MultiFab saved_soilt = lsm_fab_vars[LsmVar_SLM::soilt]->deepCopy();
@@ -1410,9 +1884,11 @@ SLM::initialize_processed_state (const bool preserve_checkpoint_fields)
         }
     }
 
+    check_vegetation_categories(*lsm_fab_vars[LsmVar_SLM::vegtype], d_khi_lsm, m_lev);
+
     for (MFIter mfi(landtype, TileNoZ()); mfi.isValid(); ++mfi) {
         const Box box = mfi.tilebox();
-        auto vegtype_arr = lsm_fab_vars[LsmVar_SLM::vegtype]->const_array(mfi);
+        auto vegtype_arr = lsm_fab_vars[LsmVar_SLM::vegtype]->array(mfi);
         auto lai_in_arr = lsm_fab_vars[LsmVar_SLM::lai]->const_array(mfi);
         auto tsurf_arr = lsm_fab_vars[LsmVar_SLM::tsurf]->const_array(mfi);
 
@@ -1425,12 +1901,15 @@ SLM::initialize_processed_state (const bool preserve_checkpoint_fields)
         auto vege_yes_arr = vege_YES.array(mfi);
 
         ParallelFor(box, [=] AMREX_GPU_DEVICE (int i, int j, int) noexcept {
-            const int input_landtype = static_cast<int>(vegtype_arr(i, j, d_khi_lsm));
+            // A source normalized by init_wrfinput_vars holds class 13 for a local climate zone
+            // already; one that is not is mapped as there, and the class written back, so that
+            // a reader of vegtype (radiation_noahmp indexes its tables with it) never meets a zone
+            const int input_landtype = slm_class_from_wrf(static_cast<int>(vegtype_arr(i, j, d_khi_lsm)));
+            vegtype_arr(i, j, d_khi_lsm) = input_landtype;
             const bool water = input_landtype <= 0 || input_landtype == 17 || input_landtype == islake;
-            const int normalized_landtype = (input_landtype > 16) ? 14 : input_landtype;
 
             landmask_arr(i, j, 0) = water ? 0 : 1;
-            landtype_arr(i, j, 0) = water ? 0 : normalized_landtype;
+            landtype_arr(i, j, 0) = water ? 0 : input_landtype;
             lai_arr(i, j, 0) = lai_in_arr(i, j, d_khi_lsm);
             sstxy_arr(i, j, 0) = tsurf_arr(i, j, d_khi_lsm);
             tskin_arr(i, j, 0) = tsurf_arr(i, j, d_khi_lsm);
@@ -1454,7 +1933,13 @@ SLM::initialize_processed_state (const bool preserve_checkpoint_fields)
         });
     }
 
-    init_slm_vars();
+    // The soil nudging targets were transferred with the rest of the state.  Keep them once the
+    // source level has set its own (its first Update_Lsm_Vars sets has_atmos_state and the
+    // targets together, and a checkpoint is written after it), so that this level nudges toward
+    // the run's targets rather than toward the soil state at the time it was made (issue 5178).
+    // Before that the transferred targets are not set yet, so take them from the soil state, as
+    // init_from_atmos_pending will again once this level has the atmospheric state.
+    init_slm_vars(!has_atmos_state);
 
     if (preserve_checkpoint_fields) {
         for (int ivar = 0; ivar < m_lsm_data_size; ++ivar) {
@@ -1485,10 +1970,6 @@ void SLM::init_landtype ()
 #ifndef AMREX_USE_GPU
         auto LAI_arr = LAI.const_array(mfi);
 #endif
-        auto albedovis_v_arr = albedovis_v.array(mfi);
-        auto albedonir_v_arr = albedonir_v.array(mfi);
-        auto albedovis_s_arr = albedovis_s.array(mfi);
-        auto albedonir_s_arr = albedonir_s.array(mfi);
         auto ztop_arr = ztop.array(mfi);
         auto disp_hgt_arr = disp_hgt.array(mfi);
         auto z0_sfc_arr = z0_sfc.array(mfi);
@@ -1496,7 +1977,6 @@ void SLM::init_landtype ()
         auto Rc_min_arr = Rc_min.array(mfi);
         auto Rgl_arr = Rgl.array(mfi);
         auto hs_rc_arr = hs_rc.array(mfi);
-        auto BAI_arr = BAI.array(mfi);
         auto IMPERV_arr = IMPERV.array(mfi);
         auto vegetype_arr = vegetype.array(mfi);
 
@@ -1508,209 +1988,140 @@ void SLM::init_landtype ()
                     // TODO: should this landmask be ERF's lmask_lev variable?
                     landmask_arr(i, j, 0) = 0;
                     vegetype_arr(i, j, 0) = 0;
-                    // set albedo for water so that it is populated for RRTMGP
-                    albedovis_v_arr(i, j, 0) = 0.06;
-                    albedonir_v_arr(i, j, 0) = 0.06;
-                    albedovis_s_arr(i, j, 0) = 0.06;
-                    albedonir_s_arr(i, j, 0) = 0.06;
                     break;
                 case 1: // evergreen needleleaf forest
-                    albedovis_v_arr(i, j, 0) = 0.094;
-                    albedonir_v_arr(i, j, 0) = 0.161;
-                    albedovis_s_arr(i, j, 0) = 0.208;
-                    albedonir_s_arr(i, j, 0) = 0.344;
-                    ztop_arr(i, j, 0) = 20.;
+                    ztop_arr(i, j, 0) = 20.0;
                     disp_hgt_arr(i, j, 0) = 0.65 * ztop_arr(i, j, 0);
                     z0_sfc_arr(i, j, 0) = 1.09;
-                    Khai_L_arr(i, j, 0) = fourth;
-                    Rc_min_arr(i, j, 0) = 250.;
-                    Rgl_arr(i, j, 0) = 120.;
-                    hs_rc_arr(i, j, 0) = 0.03;
-                    BAI_arr(i, j, 0) = 200.;
+                    Khai_L_arr(i, j, 0) = 0.01;
+                    Rc_min_arr(i, j, 0) = 125.0;
+                    Rgl_arr(i, j, 0) = 30.0;
+                    hs_rc_arr(i, j, 0) = 47.35;
                     IMPERV_arr(i, j, 0) = zero;
                     vegetype_arr(i, j, 0) = 1;
                     break;
                 case 2: // evergreen broadleaf forest
-                    albedovis_v_arr(i, j, 0) = 0.086;
-                    albedonir_v_arr(i, j, 0) = 0.146;
-                    albedovis_s_arr(i, j, 0) = 0.208;
-                    albedonir_s_arr(i, j, 0) = 0.344;
-                    ztop_arr(i, j, 0) = 20.;
+                    ztop_arr(i, j, 0) = 20.0;
                     disp_hgt_arr(i, j, 0) = 0.65 * ztop_arr(i, j, 0);
-                    z0_sfc_arr(i, j, 0) = one;
-                    Khai_L_arr(i, j, 0) = fourth;
-                    Rc_min_arr(i, j, 0) = 250.;
-                    Rgl_arr(i, j, 0) = 120.;
-                    hs_rc_arr(i, j, 0) = 0.03;
-                    BAI_arr(i, j, 0) = 200.;
+                    z0_sfc_arr(i, j, 0) = 1.1;
+                    Khai_L_arr(i, j, 0) = 0.01;
+                    Rc_min_arr(i, j, 0) = 150.0;
+                    Rgl_arr(i, j, 0) = 30.0;
+                    hs_rc_arr(i, j, 0) = 41.69;
                     IMPERV_arr(i, j, 0) = zero;
                     vegetype_arr(i, j, 0) = 1;
                     break;
-                case 3: // deciduous needleaf forest
-                    albedovis_v_arr(i, j, 0) = 0.102;
-                    albedonir_v_arr(i, j, 0) = 0.198;
-                    albedovis_s_arr(i, j, 0) = 0.208;
-                    albedonir_s_arr(i, j, 0) = 0.344;
-                    ztop_arr(i, j, 0) = 20.;
+                case 3: // deciduous needleleaf forest
+                    ztop_arr(i, j, 0) = 18.0;
                     disp_hgt_arr(i, j, 0) = 0.65 * ztop_arr(i, j, 0);
-                    z0_sfc_arr(i, j, 0) = 1.10;
-                    Khai_L_arr(i, j, 0) = fourth;
-                    Rc_min_arr(i, j, 0) = 250.;
-                    Rgl_arr(i, j, 0) = 120.;
-                    hs_rc_arr(i, j, 0) = 0.03;
-                    BAI_arr(i, j, 0) = 200.;
+                    z0_sfc_arr(i, j, 0) = 0.85;
+                    Khai_L_arr(i, j, 0) = 0.01;
+                    Rc_min_arr(i, j, 0) = 150.0;
+                    Rgl_arr(i, j, 0) = 30.0;
+                    hs_rc_arr(i, j, 0) = 47.35;
                     IMPERV_arr(i, j, 0) = zero;
                     vegetype_arr(i, j, 0) = 1;
                     break;
                 case 4: // deciduous broadleaf forest
-                    albedovis_v_arr(i, j, 0) = 0.056;
-                    albedonir_v_arr(i, j, 0) = 0.151;
-                    albedovis_s_arr(i, j, 0) = 0.208;
-                    albedonir_s_arr(i, j, 0) = 0.344;
-                    ztop_arr(i, j, 0) = 20.;
+                    ztop_arr(i, j, 0) = 16.0;
                     disp_hgt_arr(i, j, 0) = 0.65 * ztop_arr(i, j, 0);
                     z0_sfc_arr(i, j, 0) = 0.8;
-                    Khai_L_arr(i, j, 0) = fourth;
-                    Rc_min_arr(i, j, 0) = 250.;
-                    Rgl_arr(i, j, 0) = 120.;
-                    hs_rc_arr(i, j, 0) = 0.03;
-                    BAI_arr(i, j, 0) = 200.;
+                    Khai_L_arr(i, j, 0) = 0.25;
+                    Rc_min_arr(i, j, 0) = 100.0;
+                    Rgl_arr(i, j, 0) = 30.0;
+                    hs_rc_arr(i, j, 0) = 54.53;
                     IMPERV_arr(i, j, 0) = zero;
                     vegetype_arr(i, j, 0) = 1;
                     break;
                 case 5: // mixed forest
-                    albedovis_v_arr(i, j, 0) = 0.093;
-                    albedonir_v_arr(i, j, 0) = 0.179;
-                    albedovis_s_arr(i, j, 0) = 0.208;
-                    albedonir_s_arr(i, j, 0) = 0.344;
-                    ztop_arr(i, j, 0) = 20.;
+                    ztop_arr(i, j, 0) = 16.0;
                     disp_hgt_arr(i, j, 0) = 0.65 * ztop_arr(i, j, 0);
                     z0_sfc_arr(i, j, 0) = 0.8;
-                    Khai_L_arr(i, j, 0) = fourth;
-                    Rc_min_arr(i, j, 0) = 250.;
-                    Rgl_arr(i, j, 0) = 120.;
-                    hs_rc_arr(i, j, 0) = 0.03;
-                    BAI_arr(i, j, 0) = 200.;
+                    Khai_L_arr(i, j, 0) = 0.25;
+                    Rc_min_arr(i, j, 0) = 125.0;
+                    Rgl_arr(i, j, 0) = 30.0;
+                    hs_rc_arr(i, j, 0) = 51.93;
                     IMPERV_arr(i, j, 0) = zero;
                     vegetype_arr(i, j, 0) = 1;
                     break;
                 case 6: // closed shrublands
-                    albedovis_v_arr(i, j, 0) = 0.069;
-                    albedonir_v_arr(i, j, 0) = 0.121;
-                    albedovis_s_arr(i, j, 0) = 0.208;
-                    albedonir_s_arr(i, j, 0) = 0.344;
-                    ztop_arr(i, j, 0) = one;
+                    ztop_arr(i, j, 0) = 1.1;
                     disp_hgt_arr(i, j, 0) = 0.65 * ztop_arr(i, j, 0);
-                    z0_sfc_arr(i, j, 0) = 0.1;
-                    Khai_L_arr(i, j, 0) = fourth;
-                    Rc_min_arr(i, j, 0) = 220.;
-                    Rgl_arr(i, j, 0) = 100.;
-                    hs_rc_arr(i, j, 0) = 0.01;
-                    BAI_arr(i, j, 0) = 60.;
+                    z0_sfc_arr(i, j, 0) = 0.2;
+                    Khai_L_arr(i, j, 0) = 0.01;
+                    Rc_min_arr(i, j, 0) = 300.0;
+                    Rgl_arr(i, j, 0) = 100.0;
+                    hs_rc_arr(i, j, 0) = 42.0;
                     IMPERV_arr(i, j, 0) = zero;
                     vegetype_arr(i, j, 0) = 1;
                     break;
                 case 7: // open shrublands
-                    albedovis_v_arr(i, j, 0) = 0.079;
-                    albedonir_v_arr(i, j, 0) = 0.226;
-                    albedovis_s_arr(i, j, 0) = 0.208;
-                    albedonir_s_arr(i, j, 0) = 0.344;
-                    ztop_arr(i, j, 0) = one;
+                    ztop_arr(i, j, 0) = 1.1;
                     disp_hgt_arr(i, j, 0) = 0.65 * ztop_arr(i, j, 0);
-                    z0_sfc_arr(i, j, 0) = 0.1;
-                    Khai_L_arr(i, j, 0) = fourth;
-                    Rc_min_arr(i, j, 0) = 220.;
-                    Rgl_arr(i, j, 0) = 100.;
-                    hs_rc_arr(i, j, 0) = 0.01;
-                    BAI_arr(i, j, 0) = 60.;
+                    z0_sfc_arr(i, j, 0) = 0.06;
+                    Khai_L_arr(i, j, 0) = 0.01;
+                    Rc_min_arr(i, j, 0) = 170.0;
+                    Rgl_arr(i, j, 0) = 100.0;
+                    hs_rc_arr(i, j, 0) = 39.18;
                     IMPERV_arr(i, j, 0) = zero;
                     vegetype_arr(i, j, 0) = 1;
                     break;
                 case 8: // woody savannas
-                    albedovis_v_arr(i, j, 0) = 0.071;
-                    albedonir_v_arr(i, j, 0) = 0.085;
-                    albedovis_s_arr(i, j, 0) = 0.208;
-                    albedonir_s_arr(i, j, 0) = 0.344;
-                    ztop_arr(i, j, 0) = 5.;
+                    ztop_arr(i, j, 0) = 13.0;
                     disp_hgt_arr(i, j, 0) = 0.65 * ztop_arr(i, j, 0);
-                    z0_sfc_arr(i, j, 0) = 0.3;
-                    Khai_L_arr(i, j, 0) = fourth;
-                    Rc_min_arr(i, j, 0) = 180.;
-                    Rgl_arr(i, j, 0) = 100.;
-                    hs_rc_arr(i, j, 0) = 0.02;
-                    BAI_arr(i, j, 0) = 100.;
+                    z0_sfc_arr(i, j, 0) = 0.6;
+                    Khai_L_arr(i, j, 0) = 0.01;
+                    Rc_min_arr(i, j, 0) = 300.0;
+                    Rgl_arr(i, j, 0) = 100.0;
+                    hs_rc_arr(i, j, 0) = 42.0;
                     IMPERV_arr(i, j, 0) = zero;
                     vegetype_arr(i, j, 0) = 1;
                     break;
                 case 9: // savannas
-                    albedovis_v_arr(i, j, 0) = 0.061;
-                    albedonir_v_arr(i, j, 0) = 0.227;
-                    albedovis_s_arr(i, j, 0) = 0.208;
-                    albedonir_s_arr(i, j, 0) = 0.344;
-                    ztop_arr(i, j, 0) = 5.;
+                    ztop_arr(i, j, 0) = 10.0;
                     disp_hgt_arr(i, j, 0) = 0.65 * ztop_arr(i, j, 0);
-                    z0_sfc_arr(i, j, 0) = 0.3;
-                    Khai_L_arr(i, j, 0) = fourth;
-                    Rc_min_arr(i, j, 0) = 100.;
-                    Rgl_arr(i, j, 0) = 100.;
-                    hs_rc_arr(i, j, 0) = 0.01;
-                    BAI_arr(i, j, 0) = 100.;
+                    z0_sfc_arr(i, j, 0) = 0.5;
+                    Khai_L_arr(i, j, 0) = 0.01;
+                    Rc_min_arr(i, j, 0) = 70.0;
+                    Rgl_arr(i, j, 0) = 65.0;
+                    hs_rc_arr(i, j, 0) = 54.53;
                     IMPERV_arr(i, j, 0) = zero;
                     vegetype_arr(i, j, 0) = 1;
                     break;
                 case 10: // grasslands
-                    albedovis_v_arr(i, j, 0) = 0.09;
-                    albedonir_v_arr(i, j, 0) = 0.269;
-                    albedovis_s_arr(i, j, 0) = 0.208;
-                    albedonir_s_arr(i, j, 0) = 0.344;
-                    ztop_arr(i, j, 0) = myhalf;
+                    ztop_arr(i, j, 0) = 1.0;
                     disp_hgt_arr(i, j, 0) = 0.65 * ztop_arr(i, j, 0);
-                    z0_sfc_arr(i, j, 0) = 0.04;
+                    z0_sfc_arr(i, j, 0) = 0.12;
                     Khai_L_arr(i, j, 0) = -0.3;
-                    Rc_min_arr(i, j, 0) = 100.;
-                    Rgl_arr(i, j, 0) = 100.;
-                    hs_rc_arr(i, j, 0) = 0.01;
-                    BAI_arr(i, j, 0) = 20.;
+                    Rc_min_arr(i, j, 0) = 40.0;
+                    Rgl_arr(i, j, 0) = 100.0;
+                    hs_rc_arr(i, j, 0) = 36.35;
                     IMPERV_arr(i, j, 0) = zero;
                     vegetype_arr(i, j, 0) = 1;
                     break;
                 case 11: // permanent wetlands
-                    albedovis_v_arr(i, j, 0) = 0.081;
-                    albedonir_v_arr(i, j, 0) = 0.18;
-                    albedovis_s_arr(i, j, 0) = 0.208;
-                    albedonir_s_arr(i, j, 0) = 0.344;
-                    ztop_arr(i, j, 0) = myhalf;
+                    ztop_arr(i, j, 0) = 5.0;
                     disp_hgt_arr(i, j, 0) = 0.65 * ztop_arr(i, j, 0);
-                    z0_sfc_arr(i, j, 0) = 0.2;
-                    Khai_L_arr(i, j, 0) = -0.3;
-                    Rc_min_arr(i, j, 0) = 100.;
-                    Rgl_arr(i, j, 0) = 100.;
-                    hs_rc_arr(i, j, 0) = 0.01;
-                    BAI_arr(i, j, 0) = 20.0;
+                    z0_sfc_arr(i, j, 0) = 0.3;
+                    Khai_L_arr(i, j, 0) = -0.025;
+                    Rc_min_arr(i, j, 0) = 70.0;
+                    Rgl_arr(i, j, 0) = 65.0;
+                    hs_rc_arr(i, j, 0) = 55.97;
                     IMPERV_arr(i, j, 0) = zero;
-                    vegetype_arr(i, j, 0) =1;
+                    vegetype_arr(i, j, 0) = 1;
                     break;
                 case 12: // croplands
-                    albedovis_v_arr(i, j, 0) = 0.084;
-                    albedonir_v_arr(i, j, 0) = 0.193;
-                    albedovis_s_arr(i, j, 0) = 0.208;
-                    albedonir_s_arr(i, j, 0) = 0.344;
-                    ztop_arr(i, j, 0) = myhalf;
+                    ztop_arr(i, j, 0) = 2.0;
                     disp_hgt_arr(i, j, 0) = 0.65 * ztop_arr(i, j, 0);
-                    z0_sfc_arr(i, j, 0) = 0.03;
+                    z0_sfc_arr(i, j, 0) = 0.15;
                     Khai_L_arr(i, j, 0) = -0.3;
-                    Rc_min_arr(i, j, 0) = 100.;
-                    Rgl_arr(i, j, 0) = 100.;
-                    hs_rc_arr(i, j, 0) = 0.01;
-                    BAI_arr(i, j, 0) = 60.;
+                    Rc_min_arr(i, j, 0) = 40.0;
+                    Rgl_arr(i, j, 0) = 100.0;
+                    hs_rc_arr(i, j, 0) = 36.25;
                     IMPERV_arr(i, j, 0) = zero;
                     vegetype_arr(i, j, 0) = 1;
                     break;
                 case 13: // urban
-                    albedovis_v_arr(i, j, 0) = 0.102;
-                    albedonir_v_arr(i, j, 0) = 0.164;
-                    albedovis_s_arr(i, j, 0) = 0.15;
-                    albedonir_s_arr(i, j, 0) = fourth;
                     ztop_arr(i, j, 0) = 10.;
                     disp_hgt_arr(i, j, 0) = 0.65 * ztop_arr(i, j, 0);
                     z0_sfc_arr(i, j, 0) = one;
@@ -1718,31 +2129,21 @@ void SLM::init_landtype ()
                     Rc_min_arr(i, j, 0) = zero;
                     Rgl_arr(i, j, 0) = zero;
                     hs_rc_arr(i, j, 0) = zero;
-                    BAI_arr(i, j, 0) = zero;
                     IMPERV_arr(i, j, 0) = 0.75;
                     vegetype_arr(i, j, 0) = 0;
                     break;
-                case 14: // croplands/natural mozaics
-                    albedovis_v_arr(i, j, 0) = 0.071;
-                    albedonir_v_arr(i, j, 0) = 0.169;
-                    albedovis_s_arr(i, j, 0) = 0.208;
-                    albedonir_s_arr(i, j, 0) = 0.344;
-                    ztop_arr(i, j, 0) = myhalf;
+                case 14: // croplands/natural mosaics
+                    ztop_arr(i, j, 0) = 1.5;
                     disp_hgt_arr(i, j, 0) = 0.65 * ztop_arr(i, j, 0);
-                    z0_sfc_arr(i, j, 0) = 0.04;
+                    z0_sfc_arr(i, j, 0) = 0.14;
                     Khai_L_arr(i, j, 0) = -0.3;
-                    Rc_min_arr(i, j, 0) = 100.;
-                    Rgl_arr(i, j, 0) = 100.;
-                    hs_rc_arr(i, j, 0) = 0.01;
-                    BAI_arr(i, j, 0) = 20.;
+                    Rc_min_arr(i, j, 0) = 40.0;
+                    Rgl_arr(i, j, 0) = 100.0;
+                    hs_rc_arr(i, j, 0) = 36.25;
                     IMPERV_arr(i, j, 0) = zero;
                     vegetype_arr(i, j, 0) = 1;
                     break;
                 case 15: // snow/ice
-                    albedovis_v_arr(i, j, 0) = zero; // actually depends on moisture content
-                    albedonir_v_arr(i, j, 0) = zero;
-                    albedovis_s_arr(i, j, 0) = 0.91;
-                    albedonir_s_arr(i, j, 0) = 0.65;
                     ztop_arr(i, j, 0) = zero;
                     disp_hgt_arr(i, j, 0) = zero;
                     z0_sfc_arr(i, j, 0) = 0.001;
@@ -1750,15 +2151,10 @@ void SLM::init_landtype ()
                     Rc_min_arr(i, j, 0) = zero;
                     Rgl_arr(i, j, 0) = zero;
                     hs_rc_arr(i, j, 0) = zero;
-                    BAI_arr(i, j, 0) = zero;
                     IMPERV_arr(i, j, 0) = zero;
                     vegetype_arr(i, j, 0) = 0;
                     break;
                 case 16: // baresoil
-                    albedovis_v_arr(i, j, 0) = zero; // actually depends on moisture content
-                    albedonir_v_arr(i, j, 0) = zero;
-                    albedovis_s_arr(i, j, 0) = 0.208;
-                    albedonir_s_arr(i, j, 0) = 0.344;
                     ztop_arr(i, j, 0) = zero;
                     disp_hgt_arr(i, j, 0) = zero;
                     z0_sfc_arr(i, j, 0) = d_z0_soil;
@@ -1766,18 +2162,45 @@ void SLM::init_landtype ()
                     Rc_min_arr(i, j, 0) = zero;
                     Rgl_arr(i, j, 0) = zero;
                     hs_rc_arr(i, j, 0) = zero;
-                    BAI_arr(i, j, 0) = zero;
                     IMPERV_arr(i, j, 0) = zero;
                     vegetype_arr(i, j, 0) = 0;
                     break;
+                case 18: // wooded tundra
+                    ztop_arr(i, j, 0) = 4.0;
+                    disp_hgt_arr(i, j, 0) = 0.65 * ztop_arr(i, j, 0);
+                    z0_sfc_arr(i, j, 0) = 0.3;
+                    Khai_L_arr(i, j, 0) = 0.25;
+                    Rc_min_arr(i, j, 0) = 150.0;
+                    Rgl_arr(i, j, 0) = 100.0;
+                    hs_rc_arr(i, j, 0) = 42.0;
+                    IMPERV_arr(i, j, 0) = zero;
+                    vegetype_arr(i, j, 0) = 1;
+                    break;
+                case 19: // mixed tundra
+                    ztop_arr(i, j, 0) = 2.0;
+                    disp_hgt_arr(i, j, 0) = 0.65 * ztop_arr(i, j, 0);
+                    z0_sfc_arr(i, j, 0) = 0.2;
+                    Khai_L_arr(i, j, 0) = 0.25;
+                    Rc_min_arr(i, j, 0) = 150.0;
+                    Rgl_arr(i, j, 0) = 100.0;
+                    hs_rc_arr(i, j, 0) = 42.0;
+                    IMPERV_arr(i, j, 0) = zero;
+                    vegetype_arr(i, j, 0) = 1;
+                    break;
+                case 20: // barren tundra
+                    ztop_arr(i, j, 0) = 0.5;
+                    disp_hgt_arr(i, j, 0) = 0.65 * ztop_arr(i, j, 0);
+                    z0_sfc_arr(i, j, 0) = 0.03;
+                    Khai_L_arr(i, j, 0) = 0.25;
+                    Rc_min_arr(i, j, 0) = 200.0;
+                    Rgl_arr(i, j, 0) = 100.0;
+                    hs_rc_arr(i, j, 0) = 42.0;
+                    IMPERV_arr(i, j, 0) = zero;
+                    vegetype_arr(i, j, 0) = 1;
+                    break;
                 default:
-// TODO: check if AMReX::Abort can be called inside ParFor?
-#ifndef AMREX_USE_GPU
-                  amrex::Abort(
-                    "landtype invalid for i = " + std::to_string(i) +
-                    " j = " + std::to_string(j));
-#endif
-                  break;
+                    // landtype is validated to be in [0, 20] in slm_init
+                    break;
             }
 #ifndef AMREX_USE_GPU
             if (vegetype_arr(i, j, 0) == 1 && LAI_arr(i, j, 0) == zero)
@@ -1802,20 +2225,17 @@ void SLM::init_soil_tw ()
 
     const bool wrfinput = use_wrfinput;
 
-    amrex::Gpu::DeviceVector<Real> d_dz_lsm_vec(m_dz_lsm.size());
     amrex::Gpu::DeviceVector<Real> d_clay_vec(m_dz_lsm.size());
     amrex::Gpu::DeviceVector<Real> d_sand_vec(m_dz_lsm.size());
     amrex::Gpu::DeviceVector<Real> d_st0_vec(m_dz_lsm.size());
     amrex::Gpu::DeviceVector<Real> d_sw0_vec(m_dz_lsm.size());
     amrex::Gpu::DeviceVector<Real> d_relax_vec(m_dz_lsm.size());
 
-    amrex::Gpu::copy(Gpu::hostToDevice, m_dz_lsm.begin(), m_dz_lsm.end(), d_dz_lsm_vec.begin());
     amrex::Gpu::copy(Gpu::hostToDevice, clay0.begin(), clay0.end(), d_clay_vec.begin());
     amrex::Gpu::copy(Gpu::hostToDevice, sand0.begin(), sand0.end(), d_sand_vec.begin());
     amrex::Gpu::copy(Gpu::hostToDevice, st0.begin(), st0.end(), d_st0_vec.begin());
     amrex::Gpu::copy(Gpu::hostToDevice, sw0.begin(), sw0.end(), d_sw0_vec.begin());
     amrex::Gpu::copy(Gpu::hostToDevice, relax_hgt.begin(), relax_hgt.end(), d_relax_vec.begin());
-    Real *d_dz_lsm = d_dz_lsm_vec.data();
     Real *d_clay0 = d_clay_vec.data();
     Real *d_sand0 = d_sand_vec.data();
     Real *d_st0 = d_st0_vec.data();
@@ -1838,7 +2258,6 @@ void SLM::init_soil_tw ()
         auto sand_arr = lsm_fab_vars[LsmVar_SLM::sand]->array(mfi);
         auto clay_arr = lsm_fab_vars[LsmVar_SLM::clay]->array(mfi);
 
-        auto s_depth_arr = lsm_fab_vars[LsmVar_SLM::s_depth]->array(mfi);
         auto soil_relax_hgt_arr = lsm_fab_vars[LsmVar_SLM::soil_relax_hgt]->array(mfi);
 
         auto sstxy_arr = sstxy.array(mfi);
@@ -1852,7 +2271,6 @@ void SLM::init_soil_tw ()
             if (landmask_arr(i, j, 0) == 1)
             {
                 if (!wrfinput) {
-                    s_depth_arr(i, j, k) = d_dz_lsm[(k*-1)+d_khi_lsm];
                     clay_arr(i, j, k) = d_clay0[(k*-1)+d_khi_lsm];
                     sand_arr(i, j, k) = d_sand0[(k*-1)+d_khi_lsm];
                     soilt_arr(i, j, k) = d_st0[(k*-1)+d_khi_lsm];
@@ -1889,13 +2307,13 @@ void SLM::init_soil_tw ()
                             sand_arr(i,j,k) = 0.60;
                             clay_arr(i,j,k) = 0.30;
                             break;
-                        case 8: // clay loam
-                            sand_arr(i,j,k) = 0.32;
-                            clay_arr(i,j,k) = 0.34;
-                            break;
-                        case 9: // silty clay loam
+                        case 8: // silty clay loam
                             sand_arr(i,j,k) = 0.20;
                             clay_arr(i,j,k) = 0.40;
+                            break;
+                        case 9: // clay loam
+                            sand_arr(i,j,k) = 0.32;
+                            clay_arr(i,j,k) = 0.34;
                             break;
                         case 10: // sandy clay
                             sand_arr(i,j,k) = 0.52;
@@ -1927,9 +2345,20 @@ void SLM::init_soil_tw ()
                             sand_arr(i,j,k) = 0.001;
                             clay_arr(i,j,k) = 0.001;
                             break;
+                        case 17: // playa, same as clay in the Noah-MP table
+                            sand_arr(i,j,k) = 0.20;
+                            clay_arr(i,j,k) = 0.60;
+                            break;
+                        case 18: // lava, bedrock-like
+                            sand_arr(i,j,k) = 0.001;
+                            clay_arr(i,j,k) = 0.001;
+                            break;
+                        case 19: // white sand, same as sand in the Noah-MP table
+                            sand_arr(i,j,k) = 0.92;
+                            clay_arr(i,j,k) = 0.03;
+                            break;
                         default:
-                            sand_arr(i,j,k) = -1.0;
-                            clay_arr(i,j,k) = -1.0;
+                            // soil categories on land cells are validated to be in [1, 19] in slm_init
                             break;
                     }
 
@@ -2083,7 +2512,7 @@ void SLM::init_soil_vars ()
     }
 }
 
-void SLM::init_slm_vars ()
+void SLM::init_slm_vars (bool reset_soil_targets)
 {
     const int d_khi_lsm = khi_lsm;
 
@@ -2108,6 +2537,7 @@ void SLM::init_slm_vars ()
         auto pref_arr  = lsm_fab_vars[LsmVar_SLM::pref]->const_array(mfi);
 
         //auto landtype_arr = landtype.const_array(mfi);
+        const SatMethod sat_method = SolverChoice::saturation_method;
         ParallelFor( box, [=] AMREX_GPU_DEVICE (int i, int j, int)
         {
             if (landmask_arr(i, j, 0) == 1)
@@ -2117,11 +2547,11 @@ void SLM::init_slm_vars ()
                 // soil surface specific humidity
                 if (tsurf_arr(i, j, 0) > tfriz)
                 {
-                    erf_qsatw(tsurf_arr(i, j, 0), pref_arr(i, j, 0), q_ground);
+                    erf_qsatw(tsurf_arr(i, j, 0), pref_arr(i, j, 0), q_ground, sat_method);
                 }
                 else
                 {
-                    erf_qsati(tsurf_arr(i, j, 0), pref_arr(i, j, 0), q_ground);
+                    erf_qsati(tsurf_arr(i, j, 0), pref_arr(i, j, 0), q_ground, sat_method);
                 }
                 q_ground *= soilw_arr(i, j, d_khi_lsm);
                 q_gr_arr(i, j, 0) = q_ground;
@@ -2144,8 +2574,10 @@ void SLM::init_slm_vars ()
     }
 
     // initialize nudging profiles for soil based on the initial soilt and soilw
-    MultiFab::Copy(*lsm_fab_vars[LsmVar_SLM::soilt_obs], *lsm_fab_vars[LsmVar_SLM::soilt], 0, 0, 1, 0);
-    MultiFab::Copy(*lsm_fab_vars[LsmVar_SLM::soilw_obs], *lsm_fab_vars[LsmVar_SLM::soilw], 0, 0, 1, 0);
+    if (reset_soil_targets) {
+        MultiFab::Copy(*lsm_fab_vars[LsmVar_SLM::soilt_obs], *lsm_fab_vars[LsmVar_SLM::soilt], 0, 0, 1, 0);
+        MultiFab::Copy(*lsm_fab_vars[LsmVar_SLM::soilw_obs], *lsm_fab_vars[LsmVar_SLM::soilw], 0, 0, 1, 0);
+    }
 
     initialize_surface_outputs();
 }
@@ -2156,24 +2588,16 @@ void SLM::init_slm_vars ()
 void SLM::initialize_surface_outputs ()
 {
     const int d_khi_lsm = khi_lsm;
+    const amrex::Real default_albedo = 0.2;
 
     for (MFIter mfi(landtype, TileNoZ()); mfi.isValid(); ++mfi) {
         const auto& box = mfi.tilebox();
 
         auto landmask_arr = landmask.const_array(mfi);
-        auto LAI_arr = LAI.const_array(mfi);
-        auto phi_1_arr = phi_1.const_array(mfi);
-        auto phi_2_arr = phi_2.const_array(mfi);
-        auto albedovis_v_arr = albedovis_v.const_array(mfi);
-        auto albedonir_v_arr = albedonir_v.const_array(mfi);
-        auto albedovis_s_arr = albedovis_s.const_array(mfi);
-        auto albedonir_s_arr = albedonir_s.const_array(mfi);
         auto vegetype_arr = vegetype.const_array(mfi);
         auto IR_emis_vege_arr = IR_emis_vege.const_array(mfi);
         auto IR_emis_soil_arr = IR_emis_soil.const_array(mfi);
         auto veg_frac_arr = lsm_fab_vars[LsmVar_SLM::veg_frac]->array(mfi);
-        auto coszrsxy_arr = lsm_fab_vars[LsmVar_SLM::coszrsxy]->const_array(mfi);
-        auto soilw_arr = lsm_fab_vars[LsmVar_SLM::soilw]->const_array(mfi);
         auto t_canop_arr = t_canop.const_array(mfi);
         auto mw_arr = mw.const_array(mfi);
         auto t_cas_arr = t_cas.const_array(mfi);
@@ -2194,24 +2618,7 @@ void SLM::initialize_surface_outputs ()
 
         ParallelFor(box, [=] AMREX_GPU_DEVICE (int i, int j, int)
         {
-            const amrex::Real cosz = coszrsxy_arr(i, j, 0);
-            const amrex::Real direct_extinction = phi_1_arr(i, j, 0) / std::max(amrex::Real(0.01), cosz) + phi_2_arr(i, j, 0);
-            const amrex::Real diffuse_extinction = phi_1_arr(i, j, 0) + phi_2_arr(i, j, 0);
-            const amrex::Real explai = std::exp(-direct_extinction * LAI_arr(i, j, 0));
-            const amrex::Real explai0 = std::exp(-diffuse_extinction * LAI_arr(i, j, 0));
-            const amrex::Real wetfactor = one - myhalf * soilw_arr(i, j, d_khi_lsm);
-
             const amrex::Real veg_frac = std::min(std::max(veg_frac_arr(i, j, 0), amrex::Real(zero)), amrex::Real(one));
-            const amrex::Real soil_nir = albedonir_s_arr(i, j, 0) * wetfactor;
-            const amrex::Real soil_vis = albedovis_s_arr(i, j, 0) * wetfactor;
-            const amrex::Real canopy_nir = albedonir_v_arr(i, j, 0) * (1.0 - explai) + soil_nir * explai;
-            const amrex::Real canopy_vis = albedovis_v_arr(i, j, 0) * (1.0 - explai) + soil_vis * explai;
-            const amrex::Real canopy_nir_diff = albedonir_v_arr(i, j, 0) * (1.0 - explai0) + soil_nir * explai0;
-            const amrex::Real canopy_vis_diff = albedovis_v_arr(i, j, 0) * (1.0 - explai0) + soil_vis * explai0;
-            const amrex::Real alb_nir = veg_frac * canopy_nir + (1.0 - veg_frac) * soil_nir;
-            const amrex::Real alb_vis = veg_frac * canopy_vis + (1.0 - veg_frac) * soil_vis;
-            const amrex::Real alb_nir_diff = veg_frac * canopy_nir_diff + (1.0 - veg_frac) * soil_nir;
-            const amrex::Real alb_vis_diff = veg_frac * canopy_vis_diff + (1.0 - veg_frac) * soil_vis;
 
             t_skin_arr(i, j, 0) = tsurf_arr(i, j, 0);
             tsurf_arr(i, j, d_khi_lsm) = tsurf_arr(i, j, 0);
@@ -2230,10 +2637,10 @@ void SLM::initialize_surface_outputs ()
             }
 
             emis_sfc_arr(i, j, 0) = IR_emis_vege_arr(i, j, 0) * veg_frac + IR_emis_soil_arr(i, j, 0) * (1.0 - veg_frac);
-            alb_nir_sfc_arr(i, j, 0) = alb_nir;
-            alb_vis_sfc_arr(i, j, 0) = alb_vis;
-            alb_nir_sfc_diff_arr(i, j, 0) = alb_nir_diff;
-            alb_vis_sfc_diff_arr(i, j, 0) = alb_vis_diff;
+            alb_nir_sfc_arr(i, j, 0) = default_albedo;
+            alb_vis_sfc_arr(i, j, 0) = default_albedo;
+            alb_nir_sfc_diff_arr(i, j, 0) = default_albedo;
+            alb_vis_sfc_diff_arr(i, j, 0) = default_albedo;
 
             emis_sfc_arr(i, j, d_khi_lsm) = emis_sfc_arr(i, j, 0);
             alb_nir_sfc_arr(i, j, d_khi_lsm) = alb_nir_sfc_arr(i, j, 0);
@@ -2302,6 +2709,7 @@ void SLM::rebuild_restart_fields ()
         auto t_cas_arr = t_cas.const_array(mfi);
         auto q_cas_arr = q_cas.const_array(mfi);
 
+        const SatMethod sat_method = SolverChoice::saturation_method;
         ParallelFor(box, [=] AMREX_GPU_DEVICE (int i, int j, int) noexcept
         {
             if (landmask_arr(i, j, 0) != 1) {
@@ -2315,7 +2723,7 @@ void SLM::rebuild_restart_fields ()
             amrex::Real q_ground;
             amrex::Real dew_factor = one;
             if (t_ground_skin_arr(i, j, 0) >= tfriz) {
-                erf_qsatw(t_ground_skin_arr(i, j, 0), pref_arr(i, j, 0), q_ground);
+                erf_qsatw(t_ground_skin_arr(i, j, 0), pref_arr(i, j, 0), q_ground, sat_method);
                 if (mws_arr(i, j, 0) == zero) {
                     const amrex::Real humidity_factor = fh_calc(
                         t_ground_skin_arr(i, j, 0),
@@ -2326,7 +2734,7 @@ void SLM::rebuild_restart_fields ()
                     q_ground *= humidity_factor;
                 }
             } else {
-                erf_qsati(t_ground_skin_arr(i, j, 0), pref_arr(i, j, 0), q_ground);
+                erf_qsati(t_ground_skin_arr(i, j, 0), pref_arr(i, j, 0), q_ground, sat_method);
             }
 
             q_gr_arr(i, j, 0) = q_ground;
@@ -2429,7 +2837,12 @@ SLMParameterTable SLM::ReadParameterFile (const std::string &filename, amrex::Ve
     }
 
 
-    // Print out all the variables:
+    // Print out all the variables, the first time this file is read only: it is read
+    //    again for every level SLM is initialized on, and the table is about 500 lines
+    static std::set<std::string> printed_files;
+    if (!printed_files.insert(filename).second) {
+        return table;
+    }
     amrex::Print() << "---------------------------------------------------" << std::endl;
     amrex::Print() << " SLM Parameter File '" << filename << "':" << std::endl;
     amrex::Print() << "---------------------------------------------------" << std::endl;
@@ -2850,6 +3263,7 @@ void SLM::init_from_params ()
  */
 void SLM::UpdateLAI (const amrex::MFIter &mfi)
 {
+    const int d_khi_lsm = khi_lsm;
     if (interpolate_lai) {
         Box box = mfi.tilebox();
         box.makeSlab(2, 0);
@@ -2869,40 +3283,41 @@ void SLM::UpdateLAI (const amrex::MFIter &mfi)
         m_orbital_day  = timeinfo->tm_mday;
         m_orbital_sec  = timeinfo->tm_hour*3600 + timeinfo->tm_min*60 + timeinfo->tm_sec;
 
-        static constexpr double dpy[] = {0.0  ,  31.0,  59.0,  90.0, 120.0, 151.0,
-                                        181.0, 212.0, 243.0, 273.0, 304.0, 334.0};
         bool leap = (m_orbital_year % 4 == 0 && (!(m_orbital_year % 100 == 0) || (m_orbital_year % 400 == 0))) ? true : false;
-        // In a leap year, 29 February shifts the start of every month from March on by
-        // one day; the dates, the month boundaries and the year end must all agree on it.
-        const Real leap_day = (leap) ? one : zero;
-        auto month_start = [&] (const int m) { return dpy[m] + ((m >= 2) ? leap_day : zero); };
+        const Real num_days = leap ? Real(366.0) : Real(365.0);
+        // Noah-MP treats its twelve values as equally spaced mid-month climatology,
+        // rather than values at calendar-month boundaries.
+        const Real day_north = Real(timeinfo->tm_yday) + Real(m_orbital_sec) / Real(86400.0);
+        m_calday = day_north;
+        auto interpolation_points = [num_days] (const Real day, int& first, int& second,
+                                                Real& first_weight)
+        {
+            const Real month_current = Real(12.0) * day / num_days;
+            first = static_cast<int>(month_current + Real(0.5));
+            second = first + 1;
+            first_weight = Real(first) + Real(0.5) - month_current;
+            if (first < 1) { first = 12; }
+            if (second > 12) { second = 1; }
+            --first;
+            --second;
+        };
 
-        int curr_mon = m_orbital_mon - 1;
-        int next_mon = curr_mon + 1;
-        m_calday = month_start(curr_mon) + (m_orbital_day-1.0) + m_orbital_sec/86400.0;
+        int north_first, north_second, south_first, south_second;
+        Real north_first_weight, south_first_weight;
+        interpolation_points(day_north, north_first, north_second, north_first_weight);
+        Real day_south = day_north + Real(0.5) * num_days;
+        if (day_south >= num_days) { day_south -= num_days; }
+        interpolation_points(day_south, south_first, south_second, south_first_weight);
 
-        Real t0 = month_start(curr_mon);
-        Real t1;
-        if (next_mon > 11) {
-            // December interpolates toward the following January
-            next_mon = 0;
-            t1 = 365.0 + leap_day;
-        } else {
-            t1 = month_start(next_mon);
+        const bool has_latitude = m_latitude != nullptr;
+        amrex::Array4<const Real> latitude_arr{};
+        if (has_latitude) {
+            latitude_arr = m_latitude->const_array(mfi);
         }
-
-        const Real d_calday = m_calday;
-
-        // Setup device interpolation points
-        Real *d_lai_curr_ptr = d_lai_curr.data();
-        Real *d_lai_next_ptr = d_lai_next.data();
-        Real *d_sai_curr_ptr = d_sai_curr.data();
-        Real *d_sai_next_ptr = d_sai_next.data();
-        Gpu::copyAsync(Gpu::hostToDevice, lai_table[curr_mon].data(), lai_table[curr_mon].data()+num_landtypes, d_lai_curr_ptr);
-        Gpu::copyAsync(Gpu::hostToDevice, lai_table[next_mon].data(), lai_table[next_mon].data()+num_landtypes, d_lai_next_ptr);
-        Gpu::copyAsync(Gpu::hostToDevice, sai_table[curr_mon].data(), sai_table[curr_mon].data()+num_landtypes, d_sai_curr_ptr);
-        Gpu::copyAsync(Gpu::hostToDevice, sai_table[next_mon].data(), sai_table[next_mon].data()+num_landtypes, d_sai_next_ptr);
-        Gpu::streamSynchronize();
+        const Real* d_lai_table_ptr = d_lai_table.data();
+        const Real* d_sai_table_ptr = d_sai_table.data();
+        const int d_num_landtypes = num_landtypes;
+        const Real fallback_latitude = m_latitude_degrees;
 
         // Update LAI and SAI
         ParallelFor(box, [=] AMREX_GPU_DEVICE (int i, int j, int)
@@ -2918,16 +3333,20 @@ void SLM::UpdateLAI (const amrex::MFIter &mfi)
                     // vegetation
                     const int ltype = landtype_arr(i,j,0) - 1;
 
-                    const Real lai_x = d_lai_curr_ptr[ltype];
-                    const Real lai_y = d_lai_next_ptr[ltype];
-
-                    const Real sai_x = d_sai_curr_ptr[ltype];
-                    const Real sai_y = d_sai_next_ptr[ltype];
+                    const bool southern = has_latitude ? latitude_arr(i, j, 0) < zero
+                                                       : fallback_latitude < zero;
+                    const int first = southern ? south_first : north_first;
+                    const int second = southern ? south_second : north_second;
+                    const Real lai_x = d_lai_table_ptr[first * d_num_landtypes + ltype];
+                    const Real lai_y = d_lai_table_ptr[second * d_num_landtypes + ltype];
+                    const Real sai_x = d_sai_table_ptr[first * d_num_landtypes + ltype];
+                    const Real sai_y = d_sai_table_ptr[second * d_num_landtypes + ltype];
+                    const Real first_weight = southern ? south_first_weight : north_first_weight;
 
                     // Update the LAI and SAI using interpolated values from the monthly tables
                     // NOTE: LAI + SAI is computed later when needed
-                    LAI_arr(i,j,0) = linear_interp(t0, t1, d_calday, lai_x, lai_y);
-                    SAI_arr(i,j,0) = linear_interp(t0, t1, d_calday, sai_x, sai_y);
+                    LAI_arr(i,j,0) = first_weight * lai_x + (one - first_weight) * lai_y;
+                    SAI_arr(i,j,0) = first_weight * sai_x + (one - first_weight) * sai_y;
                 }
             }
         });
@@ -2957,6 +3376,7 @@ void SLM::UpdateLAI (const amrex::MFIter &mfi)
 
                 if (ltype + 1 == 13) { // urban cells
                     veg_frac_arr(i,j,0) = d_params(ltype,1);
+                    veg_frac_arr(i,j,d_khi_lsm) = veg_frac_arr(i,j,0); // the two planes stay equal
                 }
 
                 //    LAI min = col 8, lai max = col 9
@@ -2990,6 +3410,24 @@ void SLM::UpdateLAI (const amrex::MFIter &mfi)
 
         UpdateLAIParameters(mfi);
     }
+
+    // The 3-D lai field is the WRF-compatible input/output field written in
+    // plt_lsm_*.  Keep its two surface copies synchronized with SLM's local
+    // value so it agrees with LAI in plt_lsm_2D_* after either update method.
+    if (interpolate_lai || use_wrf_lai) {
+        Box box = mfi.tilebox();
+        box.makeSlab(2, 0);
+        auto lai_input_arr = lsm_fab_vars[LsmVar_SLM::lai]->array(mfi);
+        auto LAI_arr = LAI.const_array(mfi);
+        auto landmask_arr = landmask.const_array(mfi);
+        ParallelFor(box, [=] AMREX_GPU_DEVICE (int i, int j, int) noexcept
+        {
+            if (landmask_arr(i, j, 0) == 1) {
+                lai_input_arr(i, j, d_khi_lsm) = LAI_arr(i, j, 0);
+                lai_input_arr(i, j, 0) = LAI_arr(i, j, 0);
+            }
+        });
+    }
 }
 
 /**
@@ -3006,8 +3444,7 @@ void SLM::UpdateLAIParameters (const amrex::MFIter &mfi)
     auto precip_extinc_arr = precip_extinc.array(mfi);
     auto mw_mx_arr = mw_mx.array(mfi);
     auto LAI_arr = LAI.array(mfi);
-    auto BAI_arr = BAI.array(mfi);
-    auto ztop_arr = ztop.array(mfi);
+    auto SAI_arr = SAI.const_array(mfi);
     auto Khai_L_arr = Khai_L.array(mfi);
     auto landmask_arr = landmask.const_array(mfi);
     auto vegetype_arr = vegetype.const_array(mfi);
@@ -3024,8 +3461,7 @@ void SLM::UpdateLAIParameters (const amrex::MFIter &mfi)
             phi_2_arr(i, j, 0) = 0.877 * (one - two * phi_1_arr(i, j, 0));
             IR_emis_vege_arr(i, j, 0) = 0.97 * (one - std::exp(-(phi_1_arr(i, j, 0) + phi_2_arr(i, j, 0)) * LAI_arr(i, j, 0)));
             precip_extinc_arr(i, j, 0) = phi_1_arr(i, j, 0) + phi_2_arr(i, j, 0);
-            //mw_mx_arr(i, j, 0) = 0.1 * LAI_arr(i, j, 0);
-            mw_mx_arr(i, j, 0) = 0.1 * LAI_arr(i, j, 0) + ztop_arr(i, j, 0) * std::pow(four * PI * BAI_arr(i, j, 0) / amrex::Real(43560.0), myhalf);
+            mw_mx_arr(i, j, 0) = 0.1 * (LAI_arr(i, j, 0) + SAI_arr(i, j, 0));
         }
     });
 }
@@ -3039,11 +3475,27 @@ SLM::AdvanceSLM ()
     Real dt = m_dt;
     const int d_khi_lsm = khi_lsm;
 
+    // The canopy starts at the reference-level air temperature, so check it before the first step.
+    if (!m_initial_canopy_checked) {
+        check_canopy_above_freezing("at the start of the run");
+        m_initial_canopy_checked = true;
+    }
+
     net_rad.setVal(0.0, SLM_NetRad::net_sw1, 1, 0);
     net_rad.setVal(0.0, SLM_NetRad::net_sw2, 1, 0);
     net_rad.setVal(0.0, SLM_NetRad::net_rad1, 1, 0);
     net_rad.setVal(0.0, SLM_NetRad::net_rad2, 1, 0);
     mw_inc.setVal(zero);
+
+    // The first land cell this step cannot be stepped from
+    Gpu::DeviceScalar<SLMCellFailure> d_fail(SLMCellFailure{});
+    SLMCellFailure* fail = d_fail.dataPtr();
+
+    // A soil state that is not finite stops the run before any kernel of the step reads it,
+    // so the message names the field and the cell also in a build that traps floating-point
+    // exceptions, where the first comparison with the NaN would otherwise stop it unnamed.
+    check_soil_state_finite(fail);
+    abort_on_cell_failure(d_fail.dataValue());
 
     // Soil temperature and moisture nudging
     for ( MFIter mfi(*lsm_fab_vars[LsmVar_SLM::tsurf], TileNoZ()); mfi.isValid(); ++mfi) {
@@ -3138,6 +3590,7 @@ SLM::AdvanceSLM ()
         // NOAHMP radiation calculation
         radiation_noahmp(mfi);
 
+        const SatMethod sat_method = SolverChoice::saturation_method;
         ParallelFor( box, [=] AMREX_GPU_DEVICE (int i, int j, int)
         {
             if (landmask_arr(i, j, 0) != 1) {
@@ -3168,11 +3621,6 @@ SLM::AdvanceSLM ()
 
             // Update output variables
             slm_diag_arr(i, j, 0, SLM_Diag::precip) = precip;
-
-            // Original SLM formula:
-            // cp_vege_arr(i, j, 0) =
-            //     (LAI_arr(i, j, 0) * leaf_thickness * 0.001
-            //      + ztop_arr(i, j, 0) * BAI_arr(i, j, 0) / 43560.) * 900. * 2800.;
 
             // NoahMP dry canopy heat capacity: CBIOM * effective VAI * volumetric water heat capacity.
             const amrex::Real vai = std::min(amrex::Real(6.0), LAI_arr(i, j, 0) + SAI_arr(i, j, 0));
@@ -3210,7 +3658,7 @@ SLM::AdvanceSLM ()
                 // Specific humidity at top soil
                 if (soilt_arr(i, j, d_khi_lsm) > tfriz)
                 {
-                    erf_qsatw(soilt_arr(i, j, d_khi_lsm), pref_arr(i, j, 0), q_gr_arr(i, j, 0));
+                    erf_qsatw(soilt_arr(i, j, d_khi_lsm), pref_arr(i, j, 0), q_gr_arr(i, j, 0), sat_method);
                     sdew_arr(i, j, 0) = one;
                     if (mws_arr(i, j, 0) == zero)
                     {
@@ -3228,7 +3676,7 @@ SLM::AdvanceSLM ()
                 }
                 else
                 {
-                    erf_qsati(soilt_arr(i, j, d_khi_lsm), pref_arr(i, j, 0), q_gr_arr(i, j, 0));
+                    erf_qsati(soilt_arr(i, j, d_khi_lsm), pref_arr(i, j, 0), q_gr_arr(i, j, 0), sat_method);
                     sdew_arr(i, j, 0) = one;
                 }
                 q_sfc_arr(i, j, 0) = q_gr_arr(i, j, 0);
@@ -3236,7 +3684,7 @@ SLM::AdvanceSLM ()
         });
 
         // Calculate turbulent transfer coeff between reference level and surface
-        transfer_coeff(mfi);
+        transfer_coeff(mfi, fail);
 
         // Calculate aerodynamic resistances + stomatal resistance
         resistances(mfi);
@@ -3248,7 +3696,7 @@ SLM::AdvanceSLM ()
         //from gSAM-SLM
         fluxes_canopy(mfi); // compute both sHF and LHF of canopy
 
-        solve_ground_skin_temperature(mfi);
+        solve_ground_skin_temperature(mfi, fail);
 
         // Calculate soil moisture increment
         soil_water(mfi);
@@ -3301,11 +3749,11 @@ SLM::AdvanceSLM ()
             amrex::Real qsat_canop;
             if (t_canop_arr(i, j, 0) >= tfriz)
             {
-                erf_qsatw(t_canop_arr(i, j, 0), pref_arr(i, j, 0), qsat_canop);
+                erf_qsatw(t_canop_arr(i, j, 0), pref_arr(i, j, 0), qsat_canop, sat_method);
             }
             else
             {
-                erf_qsati(t_canop_arr(i, j, 0), pref_arr(i, j, 0), qsat_canop);
+                erf_qsati(t_canop_arr(i, j, 0), pref_arr(i, j, 0), qsat_canop, sat_method);
             }
 
             q_gr_loc = q_gr_arr(i, j, 0);
@@ -3336,6 +3784,8 @@ SLM::AdvanceSLM ()
         });
     }
 
+    abort_on_cell_failure(d_fail.dataValue());
+
     lsm_fab_vars[LsmVar_SLM::tsurf]->FillBoundary(m_geom.periodicity());
     lsm_fab_vars[LsmVar_SLM::ustar]->FillBoundary(m_geom.periodicity());
     lsm_fab_vars[LsmVar_SLM::tstar]->FillBoundary(m_geom.periodicity());
@@ -3349,10 +3799,83 @@ SLM::AdvanceSLM ()
     lsm_fab_flux[LsmFlux_SLM::tau13]->FillBoundary(m_geom.periodicity());
     lsm_fab_flux[LsmFlux_SLM::tau23]->FillBoundary(m_geom.periodicity());
     lsm_fab_flux[LsmFlux_SLM::olen]->FillBoundary(m_geom.periodicity());
+
+    check_canopy_above_freezing("after an SLM step");
+}
+
+void SLM::abort_on_cell_failure (const SLMCellFailure& fail) const
+{
+    // Only the rank that recorded a cell stops, which stops the whole run (amrex::Abort calls
+    // MPI_Abort); a collective test would cost a reduction on every step.
+    if (fail.code == SLMCellFailure::none) { return; }
+    std::ostringstream msg;
+    msg << std::setprecision(8) << "SLM: ";
+    std::ostringstream where;
+    where << "level " << m_lev << ", cell (i, j";
+    if (fail.code == SLMCellFailure::soil_state_not_finite) { where << ", k"; }
+    where << ") = (" << fail.i << ", " << fail.j;
+    if (fail.code == SLMCellFailure::soil_state_not_finite) { where << ", " << fail.k; }
+    where << ") on rank " << ParallelDescriptor::MyProc();
+    if (fail.code == SLMCellFailure::soil_state_not_finite) {
+        msg << "the soil state is not finite at " << where.str() << " (soil temperature "
+            << fail.value0 << " K, soil wetness " << fail.value1 << ") at the start of a step.";
+    } else if (fail.code == SLMCellFailure::ground_balance_not_finite) {
+        msg << "the ground energy balance is not finite at " << where.str()
+            << " (ground skin temperature " << fail.value0 << " K, top soil temperature "
+            << fail.value1 << " K). The soil state was finite at the start of the step, so look"
+            << " at the air above the column (reference-level temperature, humidity and"
+            << " pressure) and at the radiation it receives.";
+    } else {
+        msg << "the reference height " << fail.value0 << " m is not above the displacement"
+            << " height " << fail.value1 << " m at " << where.str() << ". With a wrfinput file"
+            << " the reference height is slm.zref, which must lie above the canopy.";
+    }
+    amrex::Abort(msg.str());
+}
+
+void SLM::check_soil_state_finite (SLMCellFailure* fail) const
+{
+    for (MFIter mfi(*lsm_fab_vars[LsmVar_SLM::soilt], TileNoZ()); mfi.isValid(); ++mfi) {
+        auto landmask_arr = landmask.const_array(mfi);
+        auto soilt_arr = lsm_fab_vars[LsmVar_SLM::soilt]->const_array(mfi);
+        auto soilw_arr = lsm_fab_vars[LsmVar_SLM::soilw]->const_array(mfi);
+        ParallelFor(mfi.tilebox(), [=] AMREX_GPU_DEVICE (int i, int j, int k) noexcept
+        {
+            if (landmask_arr(i, j, 0) != 1) { return; }
+            const amrex::Real t = soilt_arr(i, j, k);
+            const amrex::Real w = soilw_arr(i, j, k);
+            if (!(amrex::Math::isfinite(t) && amrex::Math::isfinite(w))) {
+                slm_record_failure(fail, SLMCellFailure::soil_state_not_finite, i, j, t, w, k);
+            }
+        });
+    }
+}
+
+void SLM::check_canopy_above_freezing (const char* when) const
+{
+    // The minimum canopy temperature over the vegetated land cells, in one reduction per call
+    // rather than a test in every canopy subcycle.
+    auto const& t_canop_ma   = t_canop.const_arrays();
+    auto const& landmask_ma  = landmask.const_arrays();
+    auto const& vegetype_ma  = vegetype.const_arrays();
+    Real t_canop_min = ParReduce(TypeList<ReduceOpMin>{}, TypeList<Real>{}, t_canop, IntVect(0),
+        [=] AMREX_GPU_DEVICE (int box_no, int i, int j, int k) noexcept -> GpuTuple<Real>
+        {
+            const bool vegetated = landmask_ma[box_no](i, j, k) == 1 && vegetype_ma[box_no](i, j, k) == 1;
+            return { vegetated ? t_canop_ma[box_no](i, j, k) : std::numeric_limits<Real>::max() };
+        });
+    ParallelDescriptor::ReduceRealMin(t_canop_min);
+
+    if (t_canop_min <= tfriz) {
+        amrex::Abort("SLM: the canopy temperature of a vegetated land cell is "
+                     + std::to_string(t_canop_min) + " K " + when
+                     + ", at or below freezing (273.15 K). SLM does not treat a frozen canopy;"
+                     + " see the limitations in the SLM documentation (erf-model/ERF#4467).");
+    }
 }
 
 
-void SLM::transfer_coeff (const amrex::MFIter &mfi)
+void SLM::transfer_coeff (const amrex::MFIter &mfi, SLMCellFailure* fail)
 {
     const int d_khi_lsm = khi_lsm;
     const Real dt = m_dt;
@@ -3445,7 +3968,13 @@ void SLM::transfer_coeff (const amrex::MFIter &mfi)
         amrex::Real thp = tref_arr(i, j, 0) * std::pow(amrex::Real(1000.0) / pref_arr(i, j, 0), R_d / Cp_d);
 
         amrex::Real vel;
-        // Add additional velocity depending on the stratification
+        // Add additional velocity depending on the stratification.
+        // The two branches are intentionally identical (see issue #4487): following
+        // SLM in gSAM (the global version of SAM), vel does not depend on the
+        // stratification.  The original SAM SLM added a stratification-dependent
+        // velocity scale (U_c = 0.1 m/s if stable, U_c = 1 m/s if unstable); gSAM
+        // instead uses vel = max(0.5, |U|).  The if-else is kept so that a
+        // stratification-dependent term can be added back here if needed.
         if ((thp - tsp) >= zero)
         {
             vel = std::max(amrex::Real(myhalf), std::sqrt(amrex::Math::powi<2>(ur_arr(i, j, 0)) + amrex::Math::powi<2>(vr_arr(i, j, 0))));
@@ -3457,7 +3986,10 @@ void SLM::transfer_coeff (const amrex::MFIter &mfi)
         const Real d_zref = zref_arr(i,j,0);
 
         amrex::Real r = 9.81 / tsp * (thp * (1.0 + epsv * qr_arr(i, j, 0)) - tsp * (1.0 + epsv * q_sfc_arr(i, j, 0))) * (d_zref - disp_hgt_arr(i, j, 0)) / (vel*vel);
-        r = std::max(amrex::Real(-10.0), std::min(r, amrex::Real(myhalf))); // cap r for stability of iterations
+        // Cap the bulk Richardson number for stability of the iterations.  The upper
+        // cap of 0.5 follows SLM in gSAM; the original SAM SLM used 0.19 (0.2 in older
+        // versions).  See issue #4487.
+        r = std::max(amrex::Real(-10.0), std::min(r, amrex::Real(myhalf)));
         // initial guess
         amrex::Real xsi, fm, fh, xsi1;
         amrex::Real xsim0, xsih0;
@@ -3467,9 +3999,16 @@ void SLM::transfer_coeff (const amrex::MFIter &mfi)
         amrex::Real z0_adjusted = z0_sfc_arr(i, j, 0) * std::pow(one + vel/amrex::Real(10.0), amrex::Real(-0.6));
         amrex::Real zt0 = 0.135 * z0_adjusted; // roughness length for scalars: ln(z0/zt0)=2 (from Garatte BL textbook, p.93)
 
+        // (h - disp) must be positive, otherwise z0dym,z0dyh become nan. A device assert does
+        // nothing in a GPU release build, so the cell is recorded and AdvanceSLM stops the run.
+        if (!(d_zref - disp_hgt_arr(i, j, 0) > zero)) {
+            slm_record_failure(fail, SLMCellFailure::reference_below_displacement, i, j,
+                               d_zref, disp_hgt_arr(i, j, 0));
+            // The cell's coefficients keep the previous step's values, so the later kernels of
+            // the step see no NaN from here; AdvanceSLM stops the run after the tile loop.
+            return;
+        }
         amrex::Real z0h = z0_adjusted / (d_zref - disp_hgt_arr(i, j, 0));
-        // make sure (h - disp) is not negative, otherwise z0dym,z0dyh become nan
-        AMREX_ALWAYS_ASSERT(d_zref - disp_hgt_arr(i, j, 0) > zero);
         amrex::Real zTh = zt0 / (d_zref - disp_hgt_arr(i, j, 0));
 
         amrex::Real zodym = std::log(one / z0h);
@@ -3632,6 +4171,7 @@ void SLM::resistances (const amrex::MFIter &mfi)
     }
     const amrex::Real d_cwpvt_default = one;  // default value if not from table
 
+    const SatMethod sat_method = SolverChoice::saturation_method;
     ParallelFor( box, [=] AMREX_GPU_DEVICE (int i, int j, int)
     {
         if (landmask_arr(i, j, 0) != 1) {
@@ -3801,7 +4341,7 @@ void SLM::resistances (const amrex::MFIter &mfi)
             // Noah uses VPD in mixing ratio units (kg/kg), not vapor pressure (hPa)
             // Reference: Noah LSM CANRES subroutine, Chen et al. (1996, 2001)
             amrex::Real qsatw;
-            erf_qsatw(t_cas_arr(i, j, 0), pref_arr(i, j, 0), qsatw);
+            erf_qsatw(t_cas_arr(i, j, 0), pref_arr(i, j, 0), qsatw, sat_method);
             amrex::Real VPD_mixratio = qsatw - q_cas_arr(i, j, 0); // VPD in mixing ratio [kg/kg]
             rc_fac_vpd = one / (one + hs_rc_arr(i, j, 0) * VPD_mixratio);
             rc_fac_vpd = std::max(rc_fac_vpd, amrex::Real(0.01));
@@ -3810,7 +4350,7 @@ void SLM::resistances (const amrex::MFIter &mfi)
             // Above is modified following changes in gSAM-SLM
             amrex::Real e_cas, es_cas;
             e_cas = q_cas_arr(i, j, 0) * pref_arr(i, j ,0)/(0.622+0.388*q_cas_arr(i, j, 0)); //vapor pressure in hPa (mb)
-            es_cas = erf_esatw(t_cas_arr(i, j, 0));
+            es_cas = erf_esatw(t_cas_arr(i, j, 0), sat_method);
             // NoahMP Jarvis form: hyperbolic response to VPD
             rc_fac_vpd = one / (one + hs_rc_arr(i, j, 0) * (es_cas - e_cas));
             *///
@@ -3918,6 +4458,7 @@ void SLM::fluxes_canopy (const amrex::MFIter &mfi)
 
     auto prsfc_arr  = lsm_fab_vars[LsmVar_SLM::prsfc]->array(mfi);
 
+    const SatMethod sat_method = SolverChoice::saturation_method;
     ParallelFor( box, [=] AMREX_GPU_DEVICE (int i, int j, int)
     {
         if (landmask_arr(i, j, 0) != 1) {
@@ -3942,11 +4483,10 @@ void SLM::fluxes_canopy (const amrex::MFIter &mfi)
                 shf_canop_arr(i, j, 0) = (t_canop_arr(i, j, 0) - t_sfc_arr(i, j, 0)) * rhow * cp * two * LAI_arr(i, j, 0) / r_b_arr(i, j, 0);
                 shf0 += shf_canop_arr(i, j, 0);
 
-                // Evaporation from canopy
-                // only treat the case where t_canop_arr > tfriz;
-                AMREX_ALWAYS_ASSERT(t_canop_arr(i, j, 0) > tfriz);
+                // Evaporation from canopy. SLM treats only a canopy above freezing:
+                // check_canopy_above_freezing stops the run otherwise.
 
-                erf_qsatw(t_canop_arr(i, j, 0), pref_arr(i, j, 0), qsat_canop);
+                erf_qsatw(t_canop_arr(i, j, 0), pref_arr(i, j, 0), qsat_canop, sat_method);
 
                 // direct evaporation from the water held on canopy
                 // evaporation/dew only possible if canopy temperature is above freezing
@@ -4023,7 +4563,7 @@ void SLM::fluxes_canopy (const amrex::MFIter &mfi)
     });
 }
 
-void SLM::solve_ground_skin_temperature (const amrex::MFIter &mfi)
+void SLM::solve_ground_skin_temperature (const amrex::MFIter &mfi, SLMCellFailure* fail)
 {
     const int d_khi_lsm = khi_lsm;
     const Real dt = m_dt;
@@ -4096,6 +4636,7 @@ void SLM::solve_ground_skin_temperature (const amrex::MFIter &mfi)
     const amrex::Real d_rsurf_exp = rsurf_exp;
 
 
+    const SatMethod sat_method = SolverChoice::saturation_method;
     ParallelFor( box, [=] AMREX_GPU_DEVICE (int i, int j, int)
     {
         if (landmask_arr(i, j, 0) != 1) {
@@ -4121,7 +4662,7 @@ void SLM::solve_ground_skin_temperature (const amrex::MFIter &mfi)
         /* Legacy SLM soil diffusion and resistance formulation:
         amrex::Real q_ground_guess;
         if (t_ground_skin_arr(i, j, 0) >= tfriz) {
-            erf_qsatw(t_ground_skin_arr(i, j, 0), pref_arr(i, j, 0), q_ground_guess);
+            erf_qsatw(t_ground_skin_arr(i, j, 0), pref_arr(i, j, 0), q_ground_guess, sat_method);
             if (mws_arr(i, j, 0) == zero) {
                 q_ground_guess *= fh_calc(t_ground_skin_arr(i, j, 0),
                                           m_pot_sat_arr(i, j, d_khi_lsm),
@@ -4129,7 +4670,7 @@ void SLM::solve_ground_skin_temperature (const amrex::MFIter &mfi)
                                           Bconst_arr(i, j, d_khi_lsm));
             }
         } else {
-            erf_qsati(t_ground_skin_arr(i, j, 0), pref_arr(i, j, 0), q_ground_guess);
+            erf_qsati(t_ground_skin_arr(i, j, 0), pref_arr(i, j, 0), q_ground_guess, sat_method);
         }
         amrex::Real soil_diff;
         if (soilw_arr(i, j, d_khi_lsm) >= w_s_FC_arr(i,j,d_khi_lsm) ||
@@ -4204,7 +4745,7 @@ void SLM::solve_ground_skin_temperature (const amrex::MFIter &mfi)
             amrex::Real q_ground;
             amrex::Real dew_factor = one;
             if (tg >= tfriz) {
-                erf_qsatw(tg, pref_arr(i, j, 0), q_ground);
+                erf_qsatw(tg, pref_arr(i, j, 0), q_ground, sat_method);
                 if (mws_arr(i, j, 0) == zero) {
                     const amrex::Real humidity_factor = fh_calc(tg,
                         m_pot_sat_arr(i, j, d_khi_lsm), soilw_arr(i, j, d_khi_lsm),
@@ -4213,7 +4754,7 @@ void SLM::solve_ground_skin_temperature (const amrex::MFIter &mfi)
                     q_ground *= humidity_factor;
                 }
             } else {
-                erf_qsati(tg, pref_arr(i, j, 0), q_ground);
+                erf_qsati(tg, pref_arr(i, j, 0), q_ground, sat_method);
             }
             const amrex::Real sensible = vegetated
                 ? (tg - t_cas_arr(i, j, 0)) * rhow * cp / r_d_arr(i, j, 0)
@@ -4236,7 +4777,17 @@ void SLM::solve_ground_skin_temperature (const amrex::MFIter &mfi)
             const amrex::Real f = residual(tg);
             const amrex::Real fprime = (residual(tg + derivative_step)
                                       - residual(tg - derivative_step)) / (two * derivative_step);
-            AMREX_ALWAYS_ASSERT(std::isfinite(f) && std::isfinite(fprime));
+            // A non-finite balance (a NaN soil state, for one) must stop the run: the limit on
+            // delta below would turn a NaN step into +correction_limit (erf-model/ERF#5554), and
+            // a device assert does nothing in a GPU release build. Leave this cell as it was and
+            // record it; AdvanceSLM stops the run after the step's kernels.
+            if (!(amrex::Math::isfinite(f) && amrex::Math::isfinite(fprime))) {
+                slm_record_failure(fail, SLMCellFailure::ground_balance_not_finite, i, j,
+                                   t_ground_skin_arr(i, j, 0), tsoil);
+                // The skin temperature and the fluxes keep the previous step's values; the run
+                // stops after the tile loop (AdvanceSLM), so the step's results are not used.
+                return;
+            }
             if (std::abs(fprime) < 1.0e-12) break;
             const amrex::Real delta = std::max(-correction_limit,
                 std::min(correction_limit, -f / fprime));
@@ -4249,7 +4800,7 @@ void SLM::solve_ground_skin_temperature (const amrex::MFIter &mfi)
         amrex::Real q_ground;
         amrex::Real dew_factor = one;
         if (tg >= tfriz) {
-            erf_qsatw(tg, pref_arr(i, j, 0), q_ground);
+            erf_qsatw(tg, pref_arr(i, j, 0), q_ground, sat_method);
             if (mws_arr(i, j, 0) == zero) {
                 const amrex::Real humidity_factor = fh_calc(tg,
                     m_pot_sat_arr(i, j, d_khi_lsm), soilw_arr(i, j, d_khi_lsm),
@@ -4258,7 +4809,7 @@ void SLM::solve_ground_skin_temperature (const amrex::MFIter &mfi)
                 q_ground *= humidity_factor;
             }
         } else {
-            erf_qsati(tg, pref_arr(i, j, 0), q_ground);
+            erf_qsati(tg, pref_arr(i, j, 0), q_ground, sat_method);
         }
         const amrex::Real sensible = vegetated
             ? (tg - t_cas_arr(i, j, 0)) * rhow * cp / r_d_arr(i, j, 0)
@@ -4402,25 +4953,21 @@ void SLM::soil_water (const amrex::MFIter &mfi)
                     const amrex::Real sd_lo = dsw_vars(i, j, lsm_k - 1, SLM_DSW::sdepth_mm);
                     const amrex::Real sd    = dsw_vars(i, j, lsm_k    , SLM_DSW::sdepth_mm);
                     const amrex::Real dz = sd + sd_lo;
+                    // A negative wetness to a fractional power is NaN (erf-model/ERF#5555); the
+                    // bottom layer is not kept non-negative by the solve below
+                    const amrex::Real w    = std::max(amrex::Real(zero), soilw_arr(i, j, lsm_k));
+                    const amrex::Real w_lo = std::max(amrex::Real(zero), soilw_arr(i, j, lsm_k - 1));
 
                     dsw_vars(i, j, lsm_k, SLM_DSW::sh_eff_cond) =
-                      (sd * std::pow(
-                              soilw_arr(i, j, lsm_k),
-                              Bconst_arr(i, j, lsm_k) + two) +
-                       sd_lo * std::pow(
-                                 soilw_arr(i, j, lsm_k - 1),
-                                 Bconst_arr(i, j, lsm_k) + two)) /
+                      (sd * std::pow(w, Bconst_arr(i, j, lsm_k) + two) +
+                       sd_lo * std::pow(w_lo, Bconst_arr(i, j, lsm_k) + two)) /
                       dz * ks_arr(i, j, lsm_k) * Bconst_arr(i, j, lsm_k) *
                       std::abs(m_pot_sat_arr(i, j, lsm_k)) /
                       poro_soil_arr(i, j, lsm_k);
 
                     dsw_vars(i, j, lsm_k, SLM_DSW::sh_eff_vel) =
-                      (sd * std::pow(
-                              soilw_arr(i, j, lsm_k),
-                              two * Bconst_arr(i, j, lsm_k) + two) +
-                       sd_lo * std::pow(
-                                 soilw_arr(i, j, lsm_k - 1),
-                                 two * Bconst_arr(i, j, lsm_k) + two)) /
+                      (sd * std::pow(w, two * Bconst_arr(i, j, lsm_k) + two) +
+                       sd_lo * std::pow(w_lo, two * Bconst_arr(i, j, lsm_k) + two)) /
                       dz * ks_arr(i, j, lsm_k) / poro_soil_arr(i, j, lsm_k);
                 } else {
                     // no water movement between two layers, one of which is frozen
@@ -4514,8 +5061,13 @@ void SLM::soil_water (const amrex::MFIter &mfi)
             dsw_vars(i, j, d_klo_lsm, SLM_DSW::alpha) = zero;
             dsw_vars(i, j, d_klo_lsm, SLM_DSW::beta) = (dd - aa * dsw_vars(i, j, d_klo_lsm + 1, SLM_DSW::beta)) / (bb - aa * dsw_vars(i, j, d_klo_lsm + 1, SLM_DSW::alpha));
 
-            // (n+1) time step soil wetness:
-            soilw_arr(i, j, d_klo_lsm) = dsw_vars(i, j, d_klo_lsm, SLM_DSW::beta);
+            // (n+1) time step soil wetness. Like the layers above it, the bottom layer is kept
+            // non-negative (erf-model/ERF#5555); the water that adds is taken out of the
+            // drainage diagnostic, which may then be negative.
+            const amrex::Real w_bottom = dsw_vars(i, j, d_klo_lsm, SLM_DSW::beta);
+            soilw_arr(i, j, d_klo_lsm) = std::max(amrex::Real(zero), w_bottom);
+            slm_diag_arr(i, j, 0, SLM_Diag::drain_flux) -= std::max(amrex::Real(zero), -w_bottom)
+                * poro_soil_arr(i, j, d_klo_lsm) * dsw_vars(i, j, d_klo_lsm, SLM_DSW::sdepth_mm) / dt;
             for (int k = d_nz_lsm - 2; k >= 0; k--) {
                 const int lsm_k = d_khi_lsm - k;
                 soilw_arr(i, j, lsm_k) = std::max(amrex::Real(zero), dsw_vars(i, j, lsm_k, SLM_DSW::beta) - dsw_vars(i, j, lsm_k, SLM_DSW::alpha) * soilw_arr(i, j, lsm_k - 1));
@@ -5072,10 +5624,10 @@ void SLM::Copy_Lsm_to_State (MultiFab& cons_in)
     cons_in.FillBoundary(m_geom.periodicity());
 }
 
-void SLM::writeSLM_Data (const PlotFileType plotfile_type, const amrex::Real cur_time, const std::string plot_prefix, const int level_step, const int /*lev*/, const int /*finest_lev*/, amrex::MultiFab &fab, amrex::Geometry &geom, amrex::Vector<std::string> &varnames)
+void SLM::writeSLM_Data (const PlotFileType plotfile_type, const amrex::Real cur_time, const std::string plot_prefix, const int level_step, const int lev, const int /*finest_lev*/, amrex::MultiFab &fab, amrex::Geometry &geom, amrex::Vector<std::string> &varnames)
 {
 #ifndef ERF_USE_NETCDF
-    amrex::ignore_unused(cur_time, plot_prefix, level_step);
+    amrex::ignore_unused(cur_time, plot_prefix, level_step, lev);
 #endif
     geom.define(amrex::makeSlab(m_lsm_geom.Domain(), 2, 0), m_lsm_geom.ProbDomain(), m_lsm_geom.Coord(), m_lsm_geom.isPeriodic());
 
@@ -5111,10 +5663,6 @@ void SLM::writeSLM_Data (const PlotFileType plotfile_type, const amrex::Real cur
 
     mf_data.push_back(&wet_canop);
 
-    mf_data.push_back(&albedovis_v);
-    mf_data.push_back(&albedovis_s);
-    mf_data.push_back(&albedonir_v);
-    mf_data.push_back(&albedonir_s);
     mf_data.push_back(&IR_emis_vege);
     mf_data.push_back(&IR_emis_soil);
     mf_data.push_back(&zrefxy);
@@ -5191,10 +5739,6 @@ void SLM::writeSLM_Data (const PlotFileType plotfile_type, const amrex::Real cur
 
     varnames.push_back("wet_canop");
 
-    varnames.push_back("albedovis_veg");
-    varnames.push_back("albedovis_soil");
-    varnames.push_back("albedonir_veg");
-    varnames.push_back("albedonir_soil");
     varnames.push_back("IR_emis_veg");
     varnames.push_back("IR_emis_soil");
     varnames.push_back("zrefxy");
@@ -5223,7 +5767,7 @@ void SLM::writeSLM_Data (const PlotFileType plotfile_type, const amrex::Real cur
 #endif
 #ifdef ERF_USE_NETCDF
     } else if (plotfile_type == PlotFileType::Netcdf) {
-        writeSLM_NetCDF(fab, varnames, cur_time, plot_prefix, level_step);
+        writeSLM_NetCDF(fab, varnames, cur_time, plot_prefix, level_step, lev);
 #endif
     } else {
         Abort("Dont know this plot_filetype");
@@ -5479,7 +6023,7 @@ void SLM::twostream_noahmp (int ib, int ic, int /*vegtyp*/, amrex::Real cosz, am
     amrex::Real thetap;   //angle conversion from SZA
     amrex::Real fa;       //foliage volume density (m-1)
     amrex::Real newvai;   //effective LSAI (-)
-    // Set below for opt_rad = 1, 2 or 3 (the only values); initialised so that no
+    // Set below for opt_rad = 1, 2 or 3 (the only values); initialized so that no
     // path reads them unset.
     amrex::Real kopen = one; //gap fraction for diffue light (-)
     amrex::Real gap   = one; //total gap fraction for beam ( <=1-shafac )

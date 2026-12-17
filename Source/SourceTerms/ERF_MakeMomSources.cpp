@@ -18,6 +18,7 @@ using namespace amrex;
 /**
  * Function for computing the slow RHS for the evolution equations for the density, potential temperature and momentum.
  *
+ * @param[in] level level of resolution
  * @param[in] time current time
  * @param[in] dt current slow or fast timestep size
  * @param[in]  S_data current solution
@@ -37,7 +38,8 @@ using namespace amrex;
  * @param[in] d_sinesq_stag_at_lev  sin( (pi/2) (z-z_t)/(damping depth)) at z-faces
  */
 
-void make_mom_sources (double time_d,
+void make_mom_sources (int level,
+                       double time_d,
                        double dt,
                        const Vector<MultiFab>& S_data,
                        const MultiFab* z_phys_nd,
@@ -72,13 +74,15 @@ void make_mom_sources (double time_d,
                        const LargeScaleForcingData& lsf_data,
                        std::unique_ptr<amrex::MultiFab>& lsf_tendencies,
                        const eb_& ebfact,
-                       bool is_slow_step)
+                       bool is_slow_step,
+                       double if_level_creation_time)
 {
     BL_PROFILE_REGION("erf_make_mom_sources()");
 
     Real time = static_cast<Real>(time_d);
 
     Box domain(geom.Domain());
+    const bool periodic_z = solverChoice.dycore_periodic_z(geom.isPeriodic(2), level);
     const GpuArray<Real, AMREX_SPACEDIM> dxInv = geom.InvCellSizeArray();
 
     // Initialize sources to zero each time we may use them
@@ -89,11 +93,13 @@ void make_mom_sources (double time_d,
     MultiFab r_hse (base_state, make_alias, BaseState::r0_comp , 1);
 
     // flags to apply certain source terms in substep call only
-    bool use_Rayleigh_fast_uv = ( (solverChoice.dampingChoice.rayleigh_damping_type == RayleighDampingType::FastExplicit) ||
-                                  (solverChoice.dampingChoice.rayleigh_damping_type == RayleighDampingType::FastImplicit) );
-    bool use_Rayleigh_fast_w  = (solverChoice.dampingChoice.rayleigh_damping_type == RayleighDampingType::FastExplicit);
-    bool use_canopy_fast = solverChoice.forest_substep;
-    bool use_ImmersedForcing_fast = solverChoice.immersed_forcing_substep;
+    //    (none of them on a level that takes no acoustic substeps)
+    bool use_Rayleigh_fast_uv = solverChoice.rayleigh_fast_uvT(level);
+    bool use_Rayleigh_fast_w  = solverChoice.rayleigh_fast_w(level);
+    bool use_Rayleigh_impl_w  = solverChoice.rayleigh_implicit_w(level) ||
+                                solverChoice.rayleigh_slow_implicit_w(level);
+    bool use_canopy_fast = solverChoice.forest_fast(level);
+    bool use_ImmersedForcing_fast = solverChoice.immersed_forcing_fast(level);
 
     // *****************************************************************************
     // Define source term for all three components of momenta from
@@ -316,15 +322,68 @@ void make_mom_sources (double time_d,
         }
     }
 
+    // The time interpolation of the nudging target (step 5 below) depends only on the
+    // time, so it is done once here rather than once per tile
+    const bool l_nudge_uv = solverChoice.nudging_from_input_sounding && is_slow_step &&
+                            (solverChoice.large_scale_forcing || solverChoice.nudging_u);
+    const bool l_lsf = solverChoice.large_scale_forcing;
+    const Real u_z1 = solverChoice.nudging_u_z1;
+    const Real u_z2 = solverChoice.nudging_u_z2;
+    Real uv_coeff_n = 1.0;
+    Real uv_coeff_np1 = 0.0;
+    // tau is set only when nudging is on: tau_nudging may be zero otherwise
+    Real tau = Real(0.0);
+    const Real *u_nudge_n = nullptr, *u_nudge_np1 = nullptr,
+               *v_nudge_n = nullptr, *v_nudge_np1 = nullptr;
+    if (l_nudge_uv && !l_lsf)
+    {
+        tau = Real(1.0) / input_sounding_data.tau_nudging;
+        int itime_n    = 0;
+        int itime_np1  = 0;
+        int n_sounding_times = input_sounding_data.input_sounding_time.size();
+
+        for (int nt = 1; nt < n_sounding_times; nt++) {
+            if (time > input_sounding_data.input_sounding_time[nt]) itime_n = nt;
+        }
+        if (itime_n == n_sounding_times-1) {
+            itime_np1 = itime_n;
+        } else {
+            itime_np1 = itime_n+1;
+            uv_coeff_np1 = (time                                           - input_sounding_data.input_sounding_time[itime_n]) /
+                        (input_sounding_data.input_sounding_time[itime_np1] - input_sounding_data.input_sounding_time[itime_n]);
+            uv_coeff_n   = Real(1.0) - uv_coeff_np1;
+        }
+        u_nudge_n = input_sounding_data.U_inp_sound_d[itime_n].dataPtr() + 1;
+        u_nudge_np1 = input_sounding_data.U_inp_sound_d[itime_np1].dataPtr() + 1;
+        v_nudge_n  = input_sounding_data.V_inp_sound_d[itime_n].dataPtr() + 1;
+        v_nudge_np1 = input_sounding_data.V_inp_sound_d[itime_np1].dataPtr() + 1;
+    } else if (l_nudge_uv) {
+        int itime_curr = 0;
+        int itime_next = 0;
+        uv_coeff_n = 1.0;
+        uv_coeff_np1 = 0.0;
+        tau = 1.0 / lsf_data.tau_lsf; // only applies to u,v LSF nudging
+
+        lsf_data.get_forcing_time_coeffs(time, itime_curr, itime_next, uv_coeff_n, uv_coeff_np1);
+        u_nudge_n   = lsf_data.u_int_lsf_d[itime_curr].dataPtr();
+        u_nudge_np1 = lsf_data.u_int_lsf_d[itime_next].dataPtr();
+        v_nudge_n   = lsf_data.v_int_lsf_d[itime_curr].dataPtr();
+        v_nudge_np1 = lsf_data.v_int_lsf_d[itime_next].dataPtr();
+    }
+
     // *****************************************************************************
     // Add all the other forcings
     // *****************************************************************************
-    for ( MFIter mfi(S_data[IntVars::cons]); mfi.isValid(); ++mfi)
+#ifdef _OPENMP
+#pragma omp parallel if (amrex::Gpu::notInLaunchRegion())
+#endif
+    for ( MFIter mfi(S_data[IntVars::cons],TilingIfNotGPU()); mfi.isValid(); ++mfi)
     {
         Box tbx = mfi.nodaltilebox(0);
         Box tby = mfi.nodaltilebox(1);
         Box tbz = mfi.nodaltilebox(2);
-        if (tbz.bigEnd(2) == domain.bigEnd(2)+1) tbz.growHi(2,-1);
+        // The top face is the bottom face's periodic image when the dycore treats z as periodic
+        if (!periodic_z && tbz.bigEnd(2) == domain.bigEnd(2)+1) tbz.growHi(2,-1);
 
         const Array4<const Real>& cell_data = S_data[IntVars::cons].array(mfi);
         const Array4<const Real>&     rho_u = S_data[IntVars::xmom].array(mfi);
@@ -365,35 +424,7 @@ void make_mom_sources (double time_d,
         // 1. Add Coriolis forcing (this assumes east is +x, north is +y)
         // *****************************************************************************
         if (use_coriolis && is_slow_step) {
-            if(solverChoice.init_type == InitType::HindCast) {
-                const Array4<const Real>& latlon_arr = (*forecast_state_at_lev)[4].array(mfi);
-                ParallelFor(tbx, tby, tbz,
-                [=] AMREX_GPU_DEVICE (int i, int j, int k)
-                {
-                    Real rho_on_u_face = myhalf * ( cell_data(i,j,k,Rho_comp) + cell_data(i-1,j,k,Rho_comp) );
-                    Real v_loc = fourth * (v(i,j+1,k) + v(i,j,k) + v(i-1,j+1,k) + v(i-1,j,k));
-                    Real w_loc = fourth * (w(i,j,k+1) + w(i,j,k) + w(i-1,j,k+1) + w(i-1,j,k));
-                    Real latitude = latlon_arr(i,j,k,0);
-                    Real sphi_loc = std::sin(latitude*PI/Real(180.0));
-                    Real cphi_loc = std::cos(latitude*PI/Real(180.0));
-                    xmom_src_arr(i, j, k) += coriolis_factor * rho_on_u_face * (v_loc * sphi_loc - w_loc * cphi_loc);
-                },
-                [=] AMREX_GPU_DEVICE (int i, int j, int k) {
-                    Real rho_on_v_face = myhalf * ( cell_data(i,j,k,Rho_comp) + cell_data(i,j-1,k,Rho_comp) );
-                    Real u_loc = fourth * (u(i+1,j,k) + u(i,j,k) + u(i+1,j-1,k) + u(i,j-1,k));
-                    Real latitude = latlon_arr(i,j,k,0);
-                    Real sphi_loc = std::sin(latitude*PI/Real(180.0));
-                    ymom_src_arr(i, j, k) += -coriolis_factor * rho_on_v_face * u_loc * sphi_loc;
-                },
-                [=] AMREX_GPU_DEVICE (int i, int j, int k) {
-                    Real rho_on_w_face = myhalf * ( cell_data(i,j,k,Rho_comp) + cell_data(i,j,k-1,Rho_comp) );
-                    Real u_loc = fourth * (u(i+1,j,k) + u(i,j,k) + u(i+1,j,k-1) + u(i,j,k-1));
-                    Real latitude = latlon_arr(i,j,k,0);
-                    Real cphi_loc = std::cos(latitude*PI/Real(180.0));
-                    zmom_src_arr(i, j, k) += coriolis_factor * rho_on_w_face * u_loc * cphi_loc;
-                });
-            }
-            else if (var_coriolis && (sinPhi_mf) && (cosPhi_mf)) {
+            if (var_coriolis && (sinPhi_mf) && (cosPhi_mf)) {
                 ParallelFor(tbx, tby, tbz,
                 [=] AMREX_GPU_DEVICE (int i, int j, int k)
                 {
@@ -506,7 +537,10 @@ void make_mom_sources (double time_d,
             }
         } // fast or slow step
 
-        if ( (is_slow_step && !use_Rayleigh_fast_w) || (!is_slow_step && use_Rayleigh_fast_w)) {
+        // With FastImplicit the w damping is done implicitly in the substeps instead, and with
+        // SlowImplicit in the slow update (no_substep_fun)
+        if ( (is_slow_step && !use_Rayleigh_fast_w && !use_Rayleigh_impl_w) ||
+             (!is_slow_step && use_Rayleigh_fast_w) ) {
             if (rayleigh_damp_W) {
                     ParallelFor(tbz, [=] AMREX_GPU_DEVICE (int i, int j, int k)
                 {
@@ -545,24 +579,18 @@ void make_mom_sources (double time_d,
         // *****************************************************************************
         if (geo_wind_profile && is_slow_step) {
             // sin(latitude) on each face, taken the way the Coriolis forcing above takes it:
-            //    from the hindcast latitude, from the spatially varying factor, or constant
-            const bool geo_hindcast_lat = (solverChoice.init_type == InitType::HindCast) &&
-                                          (forecast_state_at_lev != nullptr);
-            const bool geo_var_sinphi   = !geo_hindcast_lat && var_coriolis && (sinPhi_mf != nullptr);
-            const Array4<const Real> geo_latlon_arr = (geo_hindcast_lat) ?
-                (*forecast_state_at_lev)[4].const_array(mfi) : Array4<const Real>{};
+            //    from the spatially varying factor, or constant
+            const bool geo_var_sinphi = var_coriolis && (sinPhi_mf != nullptr);
             ParallelFor(tbx, tby,
             [=] AMREX_GPU_DEVICE (int i, int j, int k)
             {
-                Real sphi_loc = (geo_hindcast_lat) ? std::sin(geo_latlon_arr(i,j,k,0)*PI/Real(180.0)) :
-                                (geo_var_sinphi)   ? myhalf * (sphi_arr(i,j,0) + sphi_arr(i-1,j,0)) : sinphi;
+                Real sphi_loc = (geo_var_sinphi) ? myhalf * (sphi_arr(i,j,0) + sphi_arr(i-1,j,0)) : sinphi;
                 Real rho_on_u_face = myhalf * ( cell_data(i,j,k,Rho_comp) + cell_data(i-1,j,k,Rho_comp) );
                 xmom_src_arr(i, j, k) -= coriolis_factor * rho_on_u_face * dptr_v_geos[k] * sphi_loc;
             },
             [=] AMREX_GPU_DEVICE (int i, int j, int k)
             {
-                Real sphi_loc = (geo_hindcast_lat) ? std::sin(geo_latlon_arr(i,j,k,0)*PI/Real(180.0)) :
-                                (geo_var_sinphi)   ? myhalf * (sphi_arr(i,j,0) + sphi_arr(i,j-1,0)) : sinphi;
+                Real sphi_loc = (geo_var_sinphi) ? myhalf * (sphi_arr(i,j,0) + sphi_arr(i,j-1,0)) : sinphi;
                 Real rho_on_v_face = myhalf * ( cell_data(i,j,k,Rho_comp) + cell_data(i,j-1,k,Rho_comp) );
                 ymom_src_arr(i, j, k) += coriolis_factor * rho_on_v_face * dptr_u_geos[k] * sphi_loc;
             });
@@ -682,51 +710,8 @@ void make_mom_sources (double time_d,
         //    large_scale_forcing, per the NOTE in Inputs.rst. Likewise, nudging_u_z1/z2 only
         //    restrict the sounding-based branch.
         // *************************************************************************************
-        if (solverChoice.nudging_from_input_sounding && is_slow_step &&
-            (solverChoice.large_scale_forcing || solverChoice.nudging_u))
+        if (l_nudge_uv)
         {
-            const bool l_lsf = solverChoice.large_scale_forcing;
-            const Real u_z1 = solverChoice.nudging_u_z1;
-            const Real u_z2 = solverChoice.nudging_u_z2;
-            Real uv_coeff_n = 1.0;
-            Real uv_coeff_np1 = 0.0;
-            Real tau = Real(1.0) / input_sounding_data.tau_nudging;
-            const Real *u_nudge_n, *u_nudge_np1, *v_nudge_n, *v_nudge_np1;
-            if (!l_lsf)
-            {
-                int itime_n    = 0;
-                int itime_np1  = 0;
-                int n_sounding_times = input_sounding_data.input_sounding_time.size();
-
-                for (int nt = 1; nt < n_sounding_times; nt++) {
-                    if (time > input_sounding_data.input_sounding_time[nt]) itime_n = nt;
-                }
-                if (itime_n == n_sounding_times-1) {
-                    itime_np1 = itime_n;
-                } else {
-                    itime_np1 = itime_n+1;
-                    uv_coeff_np1 = (time                                           - input_sounding_data.input_sounding_time[itime_n]) /
-                                (input_sounding_data.input_sounding_time[itime_np1] - input_sounding_data.input_sounding_time[itime_n]);
-                    uv_coeff_n   = Real(1.0) - uv_coeff_np1;
-                }
-                u_nudge_n = input_sounding_data.U_inp_sound_d[itime_n].dataPtr() + 1;
-                u_nudge_np1 = input_sounding_data.U_inp_sound_d[itime_np1].dataPtr() + 1;
-                v_nudge_n  = input_sounding_data.V_inp_sound_d[itime_n].dataPtr() + 1;
-                v_nudge_np1 = input_sounding_data.V_inp_sound_d[itime_np1].dataPtr() + 1;
-            } else {
-                int itime_curr = 0;
-                int itime_next = 0;
-                uv_coeff_n = 1.0;
-                uv_coeff_np1 = 0.0;
-                tau = 1.0 / lsf_data.tau_lsf; // only applies to u,v LSF nudging
-
-                lsf_data.get_forcing_time_coeffs(time, itime_curr, itime_next, uv_coeff_n, uv_coeff_np1);
-                u_nudge_n   = lsf_data.u_int_lsf_d[itime_curr].dataPtr();
-                u_nudge_np1 = lsf_data.u_int_lsf_d[itime_next].dataPtr();
-                v_nudge_n   = lsf_data.v_int_lsf_d[itime_curr].dataPtr();
-                v_nudge_np1 = lsf_data.v_int_lsf_d[itime_next].dataPtr();
-            }
-
             ParallelFor(tbx, [=] AMREX_GPU_DEVICE (int i, int j, int k) noexcept
             {
                 Real z = z_cc_arr(i,j,k);
@@ -751,10 +736,10 @@ void make_mom_sources (double time_d,
         // *****************************************************************************
 #if 0
         if (l_use_ndiff) {
-            const Array4<const Real>& mf_ux   = mapfac[MapFac::ux]->const_array(mfi);
-            const Array4<const Real>& mf_uy   = mapfac[MapFac::uy]->const_array(mfi);
-            const Array4<const Real>& mf_vx   = mapfac[MapFac::vx]->const_array(mfi);
-            const Array4<const Real>& mf_vy   = mapfac[MapFac::vy]->const_array(mfi);
+            const Array4<const Real>& mf_ux   = mapfac[MapFacType::u_x]->const_array(mfi);
+            const Array4<const Real>& mf_uy   = mapfac[MapFacType::u_y]->const_array(mfi);
+            const Array4<const Real>& mf_vx   = mapfac[MapFacType::v_x]->const_array(mfi);
+            const Array4<const Real>& mf_vy   = mapfac[MapFacType::v_y]->const_array(mfi);
             NumericalDiffusion_Xmom(tbx, dt, solverChoice.num_diff_coeff,
                                     u, cell_data, xmom_src_arr, mf_ux, mf_uy);
             NumericalDiffusion_Ymom(tby, dt, solverChoice.num_diff_coeff,
@@ -779,7 +764,7 @@ void make_mom_sources (double time_d,
                                         r0, z_nd_arr, z_cc_arr);
             }
 
-            if(solverChoice.init_type == InitType::HindCast and solverChoice.hindcast_lateral_forcing){
+            if (solverChoice.custom_binary_lateral_forcing) {
 
                 const Array4<const Real>& rho_u_forecast_state  = (*forecast_state_at_lev)[IntVars::xmom].array(mfi);
                 const Array4<const Real>& rho_v_forecast_state  = (*forecast_state_at_lev)[IntVars::ymom].array(mfi);
@@ -844,33 +829,49 @@ void make_mom_sources (double time_d,
         // *****************************************************************************
         // 9a. Add immersed source terms for terrain
         // *****************************************************************************
+        // erf.if_implicit_projection: on a level that projects the drag of the solid is inside the
+        // projection; a FullyCompressible level keeps it in the source term
+        const bool l_if_drag_in_projection = solverChoice.if_drag_in_projection(level);
         if (solverChoice.terrain_type == TerrainType::ImmersedForcing &&
            ((is_slow_step && !use_ImmersedForcing_fast) || (!is_slow_step && use_ImmersedForcing_fast))) {
 
-            ImmersedForcingTerrain_Xmom(tbx, u, v, w, cell_data, t_blank_arr, t_blank_xface_arr,
-                                        z_cc_arr, xmom_src_arr, geom, solverChoice, dt);
-            ImmersedForcingTerrain_Ymom(tby, u, v, w, cell_data, t_blank_arr, t_blank_yface_arr,
-                                        z_cc_arr, ymom_src_arr, geom, solverChoice, dt);
+            if (solverChoice.if_fraction_stress) {
+                ImmersedForcingTerrain_Xmom_FractionStress(tbx, u, v, w, cell_data, t_blank_arr, t_blank_xface_arr,
+                                                           xmom_src_arr, geom, solverChoice, dt, time, l_if_drag_in_projection);
+                ImmersedForcingTerrain_Ymom_FractionStress(tby, u, v, w, cell_data, t_blank_arr, t_blank_yface_arr,
+                                                           ymom_src_arr, geom, solverChoice, dt, time, l_if_drag_in_projection);
+            } else {
+                ImmersedForcingTerrain_Xmom(tbx, u, v, w, cell_data, t_blank_arr, t_blank_xface_arr,
+                                            z_cc_arr, xmom_src_arr, geom, solverChoice, dt, l_if_drag_in_projection);
+                ImmersedForcingTerrain_Ymom(tby, u, v, w, cell_data, t_blank_arr, t_blank_yface_arr,
+                                            z_cc_arr, ymom_src_arr, geom, solverChoice, dt, l_if_drag_in_projection);
+            }
             ImmersedForcingTerrain_Zmom(tbz, u, v, w, cell_data, t_blank_arr, t_blank_zface_arr,
-                                        z_cc_arr, zmom_src_arr, geom, solverChoice, dt);
+                                        z_cc_arr, zmom_src_arr, geom, solverChoice, dt, l_if_drag_in_projection);
         }
 
         // *****************************************************************************
         // 9b. Add immersed source terms for buildings
         // *****************************************************************************
-        // geometric properties
-        const Real* dx_arr = geom.CellSize();
-        const Real delta_xy = std::sqrt(dx_arr[0] * dx_arr[1]);
-        if ((solverChoice.buildings_type == BuildingsType::ImmersedForcing) &&
-           ((is_slow_step && !use_ImmersedForcing_fast) || (!is_slow_step && use_ImmersedForcing_fast)) &&
-            (delta_xy <= 50.0)) { // only apply immersed forcing when grid spacing is less than 50m
-
-            ImmersedForcingBuildings_Xmom(tbx, u, v, w, cell_data, t_blank_arr, t_blank_xface_arr,
-                                          z_cc_arr, xmom_src_arr, geom, solverChoice, dt);
-            ImmersedForcingBuildings_Ymom(tby, u, v, w, cell_data, t_blank_arr, t_blank_yface_arr,
-                                          z_cc_arr, ymom_src_arr, geom, solverChoice, dt);
-            ImmersedForcingBuildings_Zmom(tbz, u, v, w, cell_data, t_blank_arr, t_blank_zface_arr,
-                                          z_cc_arr, zmom_src_arr, geom, solverChoice, dt);
+        if (solverChoice.use_building_immersed_forcing(level, geom) &&
+           ((is_slow_step && !use_ImmersedForcing_fast) || (!is_slow_step && use_ImmersedForcing_fast))) {
+            const Real age = amrex::max(Real(0), time - static_cast<Real>(if_level_creation_time));
+            const Real delay = solverChoice.if_momentum_ramp_delay;
+            const Real duration = solverChoice.if_momentum_ramp_duration;
+            const Real factor = (age <= delay && (delay > zero || duration > zero)) ? zero
+                              : (duration > zero ? amrex::min(one, (age - delay) / duration) : one);
+            const Real effective_cd = factor * solverChoice.if_Cd_momentum;
+            if (effective_cd > zero) {
+                ImmersedForcingBuildings_Xmom(tbx, u, v, w, cell_data, t_blank_arr, t_blank_xface_arr,
+                                              z_cc_arr, xmom_src_arr, geom, solverChoice, dt,
+                                              is_slow_step, l_if_drag_in_projection, effective_cd);
+                ImmersedForcingBuildings_Ymom(tby, u, v, w, cell_data, t_blank_arr, t_blank_yface_arr,
+                                              z_cc_arr, ymom_src_arr, geom, solverChoice, dt,
+                                              is_slow_step, l_if_drag_in_projection, effective_cd);
+                ImmersedForcingBuildings_Zmom(tbz, u, v, w, cell_data, t_blank_arr, t_blank_zface_arr,
+                                              z_cc_arr, zmom_src_arr, geom, solverChoice, dt,
+                                              is_slow_step, l_if_drag_in_projection, effective_cd);
+            }
         }
 
         // *****************************************************************************
@@ -879,7 +880,7 @@ void make_mom_sources (double time_d,
         if (is_slow_step && (enforce_massflux_x || enforce_massflux_y)) {
             // The mass fluxes are integrated over the cross-section, so their difference is
             //    divided by its area to give a tendency of rho*u (rho*v) at each point.
-            //    The divisor is never zero: an optimised build may divide before it tests
+            //    The divisor is never zero: an optimized build may divide before it tests
             //    the area, and 0/0 would then trip amrex.fpe_trap_invalid even when the
             //    result is discarded. For a positive area the divisor is the area itself.
             Real tau_inv = one / solverChoice.const_massflux_tau;

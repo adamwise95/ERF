@@ -53,6 +53,9 @@ void SuperDropletPC::readInputs (const double a_dt)
     // selected in ERFPCOptions; re-reading them here would duplicate that.
     m_prescribed_advection = false;
     m_prescribed_w = 0.0;
+    m_wall_normal_interp = SDWallNormalInterp::linear;
+    m_wall_tangential_interp = SDWallTangentialInterp::ext_dir;
+    m_advection_integrator = SDAdvectionIntegrator::forward_euler;
     m_distribution_grid_size = 100;
 #ifdef ERF_USE_ML_UPHYS_DIAGNOSTICS
     m_bindist_rmin = 1e-6;
@@ -115,6 +118,69 @@ void SuperDropletPC::readInputs (const double a_dt)
     pp.queryAdd("nucleate_particles", m_nucleate_particles);
     pp.queryAdd("prescribed_advection", m_prescribed_advection);
     pp.queryAdd("prescribed_w", m_prescribed_w);
+    {
+        std::string norm_interp_str = "linear";
+        pp.queryAdd("wall_normal_interp", norm_interp_str);
+        if (!SDAdvection::parseWallNormalInterp(norm_interp_str, m_wall_normal_interp)) {
+            amrex::Abort("Error in SuperDropletPC::readInputs() - invalid choice for wall_normal_interp ('" +
+                         norm_interp_str + "'); expected linear, lagrange_3node_noslip, lagrange_3node_onesided, or divfree_consistent");
+        }
+
+        const bool tang_explicit = pp.contains("wall_tangential_interp");
+        std::string tang_interp_str =
+            (m_wall_normal_interp == SDWallNormalInterp::divfree_consistent) ? "divfree_noslip" : "ext_dir";
+        pp.queryAdd("wall_tangential_interp", tang_interp_str);
+        if (!SDAdvection::parseWallTangentialInterp(tang_interp_str, m_wall_tangential_interp)) {
+            amrex::Abort("Error in SuperDropletPC::readInputs() - invalid choice for wall_tangential_interp ('" +
+                         tang_interp_str + "'); expected ext_dir, foextrap, reflect_odd, or divfree_noslip");
+        }
+
+        std::string compat_err;
+        if (!SDAdvection::resolveAndValidateWallInterp(
+                m_wall_normal_interp, m_wall_tangential_interp, tang_explicit, compat_err))
+        {
+            amrex::Abort("Error in SuperDropletPC::readInputs() - " + compat_err);
+        }
+
+        if (m_wall_tangential_interp == SDWallTangentialInterp::foextrap) {
+            constexpr const char* face_names[6] = {"xlo", "xhi", "ylo", "yhi", "zlo", "zhi"};
+            constexpr int face_normal_dir[6]    = {0, 0, 1, 1, 2, 2};
+            for (int f = 0; f < 6; ++f) {
+                std::string pp_face_prefix = std::string("erf.") + face_names[f];
+                ParmParse pp_face(pp_face_prefix);
+                std::string bc_type_in;
+                if (pp_face.query("type", bc_type_in) <= 0) {
+                    pp_face_prefix = face_names[f];
+                    pp_face = ParmParse(pp_face_prefix);
+                    pp_face.query("type", bc_type_in);
+                }
+                if (amrex::toLower(bc_type_in) == "noslipwall") {
+                    Vector<Real> v_wall(AMREX_SPACEDIM, Real(0.0));
+                    if (pp_face.queryarr("velocity", v_wall, 0, AMREX_SPACEDIM)) {
+                        const int ndir = face_normal_dir[f];
+                        const bool has_tang_vel =
+                            ((ndir != 0) && (v_wall[0] != Real(0.0))) ||
+                            ((ndir != 1) && (v_wall[1] != Real(0.0))) ||
+                            ((ndir != 2) && (v_wall[2] != Real(0.0)));
+                        if (has_tang_vel) {
+                            amrex::Abort("Error in SuperDropletPC::readInputs() - "
+                                         "wall_tangential_interp = foextrap ignores the wall velocity "
+                                         "and cannot be used with a moving NoSlipWall (" +
+                                         pp_face_prefix + ".velocity has nonzero tangential component); "
+                                         "use reflect_odd, divfree_noslip, or ext_dir instead.");
+                        }
+                    }
+                }
+            }
+        }
+
+        std::string adv_int_str = "forward_euler";
+        pp.queryAdd("advection_integrator", adv_int_str);
+        if (!SDAdvection::parseAdvectionIntegrator(adv_int_str, m_advection_integrator)) {
+            amrex::Abort("Error in SuperDropletPC::readInputs() - invalid choice for advection_integrator ('" +
+                         adv_int_str + "'); expected forward_euler (or euler) or rk2 (or midpoint)");
+        }
+    }
     pp.queryAdd("split_merge_amr", m_split_merge_amr);
     pp.queryAdd("newton_solver_rtol", m_newton_rtol);
     pp.queryAdd("newton_solver_atol", m_newton_atol);
@@ -177,6 +243,8 @@ void SuperDropletPC::readInputs (const double a_dt)
         m_coalescence_kernel = SDCoalescenceKernelType::Longs;
     } else if (coal_kernel_name == "Halls") {
         m_coalescence_kernel = SDCoalescenceKernelType::Halls;
+    } else if (coal_kernel_name == "geometric") {
+        m_coalescence_kernel = SDCoalescenceKernelType::geometric;
     } else {
         amrex::Abort("Error in SuperDropletPC::readInputs() - invalid kernel choice!");
     }
@@ -326,6 +394,12 @@ void SuperDropletPC::InitializeParticles (const int a_lev, const double a_t, con
                                                   << " x [" << m_recyc_zmin << ", " << m_recyc_zmax << "]\n"
                 << "  Advect with flow: " << (m_advect_w_flow ? "true" : "false") << "\n"
                 << "  Advect with gravity: " << (m_advect_w_gravity ? "true" : "false") << "\n"
+                << "  Advection integrator: "
+                << SDAdvection::advectionIntegratorName(m_advection_integrator) << "\n"
+                << "  Wall-normal velocity interp: "
+                << SDAdvection::wallNormalInterpName(m_wall_normal_interp) << "\n"
+                << "  Wall-tangential velocity interp: "
+                << SDAdvection::wallTangentialInterpName(m_wall_tangential_interp) << "\n"
                 << "  Prescribed advection: " << (m_prescribed_advection ? "true" : "false") << "\n"
                 << "  Prescribed updraft [m/s]: " << m_prescribed_w << "\n"
                 << "  Random initial placement: " << (m_place_randomly_in_cells ? "true" : "false") << "\n"
@@ -341,6 +415,8 @@ void SuperDropletPC::InitializeParticles (const int a_lev, const double a_t, con
             Print() << "Longs" << "\n";
         } else if (m_coalescence_kernel == SDCoalescenceKernelType::Halls) {
             Print() << "Halls" << "\n";
+        } else if (m_coalescence_kernel == SDCoalescenceKernelType::geometric) {
+            Print() << "geometric" << "\n";
         }
         Print() << "  Kernel relative velocity: "
                 << getEnumNameString(m_kernel_relative_velocity) << "\n";
@@ -376,7 +452,9 @@ void SuperDropletPC::InitializeParticles (const int a_lev, const double a_t, con
         if (a_lev == 0) {
             m_initializations[i]->printParameters(m_species_mat, m_aerosol_mat);
         }
-        addParticles( a_lev, a_ptr, *(m_initializations[i]) );
+        // Initial populations occupy the composite hierarchy once. Injection
+        // instead creates its whole physical source on level 0 before ownership.
+        addParticles( a_lev, a_ptr, *(m_initializations[i]), true );
         Print() << "  Particle container size (level " << a_lev << "): "
                 << NumberOfParticlesAtLevel(a_lev) << "\n";
     }
@@ -395,6 +473,7 @@ void SuperDropletPC::InitializeParticles (const int a_lev, const double a_t, con
 /*! Inject particles */
 void SuperDropletPC::InjectParticles (const double a_t, const MFPtr& a_ptr, const double a_dt)
 {
+    bool injected = false;
     for (int i = 0; i < m_num_injections; i++) {
         const bool active = (m_injections[i]->m_inj_rate > 0)
                          && (a_t >= m_injections[i]->m_tstart)
@@ -404,86 +483,29 @@ void SuperDropletPC::InjectParticles (const double a_t, const MFPtr& a_ptr, cons
             Print() << "SuperDropletPC(" << m_name << "): "
                     << " injecting particles (" << i << ").\n";
             addParticles( 0, a_ptr, *(m_injections[i]) );
+            injected = true;
             Print() << "    Particle container size: " << NumSuperDroplets() << "\n";
         }
     }
-}
-
-/*! Set super-droplets multiplicity and radius in the domain from a given condensate mass density:
-    Given the condensate mass density, we compute the mass of condensate per super-droplet from
-    the mass per cell and the number of super-droplets per cell. We vary the multiplicity by a
-    random amount for each super-droplet. The mass per physical particle is then computed from the
-    mass per super-droplet and the multiplicity. The equivalent radius is then computed from the
-    particle mass and the density of condensate. */
-void SuperDropletPC::SetAttributes (MultiFab& a_rhoc /*!< mass density of condensate */)
-{
-    BL_PROFILE("SuperDropletPC::SetAttributes");
-
-    const auto plo = Geom(0).ProbLoArray();
-    const auto dx_h = Geom(0).CellSize();
-    const Real cell_volume = dx_h[0]*dx_h[1]*dx_h[2];
-    const auto dxi = Geom(0).InvCellSizeArray();
-    const auto domain = Geom(0).Domain();
-
-    const int num_sd_per_cell = m_num_sd_per_cell;
-    const int num_sp  = m_num_species;
-    const int num_ae = m_num_aerosols;
-
-    // condensate density
-    const Real rho_w = m_species_mat[m_idx_w]->m_density;
-    const int idx_w = m_idx_w;
-
-    forEachParticleTile(0,
-        [&](ParIterType& /*pti*/, int grid, ParticleType* p_pbox,
-            const SDProcess::ParticlePointers& ptrs, int np)
-    {
-        auto condensate_mass_density = a_rhoc[grid].array();
-
-        ParallelForRNG(np, [=] AMREX_GPU_DEVICE (int i, const RandomEngine& rnd_engine)
-        {
-            ParticleType& p = p_pbox[i];
-            if (p.id() <= 0) { return; }
-            auto iv = getParticleCell(p, plo, dxi, domain);
-
-            const Real mass_condensate_cell = condensate_mass_density(iv[0],iv[1],iv[2],0) * cell_volume;
-            const Real mass_condensate_sd = mass_condensate_cell / num_sd_per_cell;
-
-            Real mult_rnd = static_cast<Real>(-ptrs.mult_ptr[i]/3 + 2*ptrs.mult_ptr[i]/3*Random(rnd_engine));
-            ptrs.mult_ptr[i] += mult_rnd;
-
-            ParticleReal species_mass_total = zero;
-            for (int ctr = 0; ctr < num_sp; ctr++) {
-                if (ctr != idx_w) {
-                    species_mass_total += ptrs.sp_mass_ptrs[ctr][i];
-                }
-            }
-
-            ParticleReal aerosol_mass_total = zero;
-            for (int ctr = 0; ctr < num_ae; ctr++) {
-                aerosol_mass_total += ptrs.ae_mass_ptrs[ctr][i];
-            }
-
-            const Real mass_particle = static_cast<Real>(mass_condensate_sd / ptrs.mult_ptr[i] + aerosol_mass_total + species_mass_total);
-            ptrs.mass_ptr[i] = mass_particle;
-
-            Real radius_cubed = mass_particle / (four_thirds_pi*rho_w);
-            Real radius = (radius_cubed == zero ? zero : std::cbrt(radius_cubed));
-            ptrs.radius_ptr[i] = radius;
-        });
-    }); // end forEachParticleTile
+    if (injected) {
+        // Phase change and composite deposition require finest-level ownership,
+        // even when particle advection (and its redistribution) is disabled.
+        Redistribute();
+        SplitMergeAtLevelBoundary();
+    }
 }
 
 /*! Scale the multiplicities with density of air */
-void SuperDropletPC::DensityScaling (const MultiFab& a_rho /*!< density of air */)
+void SuperDropletPC::DensityScaling (const MultiFab& a_rho, int a_lev)
 {
     BL_PROFILE("SuperDropletPC::DensityScaling");
     if (!m_density_scaling) { return; }
 
-    const auto plo = Geom(0).ProbLoArray();
-    const auto dxi = Geom(0).InvCellSizeArray();
-    const auto domain = Geom(0).Domain();
+    const auto plo = Geom(a_lev).ProbLoArray();
+    const auto dxi = Geom(a_lev).InvCellSizeArray();
+    const auto domain = Geom(a_lev).Domain();
 
-    forEachParticleTile(0,
+    forEachParticleTile(a_lev,
         [&](ParIterType& /*pti*/, int grid, ParticleType* p_pbox,
             const SDProcess::ParticlePointers& ptrs, int np)
     {

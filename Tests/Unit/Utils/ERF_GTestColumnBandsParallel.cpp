@@ -67,7 +67,7 @@ void set_precedence_values (amrex::MultiFab& mf, const amrex::Box& left, const a
 
 // Subtract from mf what fill_below_band should have left, and store the difference in err.
 // Below the upper box: a cell inside a box below takes that box's value even where it is also
-// a ghost cell of its neighbour; a ghost cell of a box below takes the ghost value; a cell with
+// a ghost cell of its neighbor; a ghost cell of a box below takes the ghost value; a cell with
 // no box below keeps the upper box's value; the upper box's own cells and the boxes below are
 // untouched.
 void subtract_precedence_expected (const amrex::MultiFab& mf, amrex::MultiFab& err,
@@ -174,7 +174,7 @@ struct Column
     std::unique_ptr<amrex::MultiFab> z_cc;
 };
 
-// Cell-centre heights, and a density that stands in for the one interpolated from a coarser
+// Cell-center heights, and a density that stands in for the one interpolated from a coarser
 // level: out of balance and varying in every direction, so where an integration starts matters
 Column make_column (const amrex::BoxArray& ba)
 {
@@ -205,7 +205,8 @@ void init_dens_hse (Column& c)
     Problem prob(geom.ProbLo(), geom.ProbHi());
     std::unique_ptr<amrex::MultiFab> z_nd; // unused on this path
     const amrex::Vector<amrex::Real> stretched_dz{}; // empty: no grid stretching on this path
-    prob.erf_init_dens_hse_dry(c.rho, z_nd, c.z_cc, geom, stretched_dz, false, false);
+    // With gravity, so that the column is stratified and the decompositions have something to agree on
+    prob.erf_init_dens_hse_dry(c.rho, z_nd, c.z_cc, geom, stretched_dz, false, false, CONST_GRAV);
 }
 
 // Largest |other - ref| over the valid and lateral ghost cells of other; ref is one box whose
