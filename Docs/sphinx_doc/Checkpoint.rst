@@ -270,7 +270,7 @@ a checkpoint reproduces the equivalent uninterrupted run:
 
 -  the running sum and normalizer behind the time-averaged velocity fields
    (``erf.time_avg_vel``, plotted as ``u_t_avg``, ``v_t_avg``, ``w_t_avg`` and
-   ``umag_t_avg``), so the averaging window continues to extend back to the
+   ``umag_t_avg``, with their ``*_t_stddev`` diagnostics), so the averaging window continues to extend back to the
    start of the original run;
 
 -  the exponentially filtered surface-layer averages used when

@@ -1491,6 +1491,36 @@ ERF::FillPlot3DVars (int lev,
         if (containerHasElement(plot_var_names, "umag_t_avg")) copy_time_average(3);
         if (containerHasElement(plot_var_names, "tke_t_avg")) copy_time_average(4);
 
+        auto copy_time_stddev = [&](const int mean_comp, const int moment2_comp) {
+            if (norm > Real(0.0)) {
+#ifdef _OPENMP
+#pragma omp parallel if (amrex::Gpu::notInLaunchRegion())
+#endif
+                for ( MFIter mfi(mf_dst,TilingIfNotGPU()); mfi.isValid(); ++mfi)
+                {
+                    const Box& bx = mfi.tilebox();
+                    const Array4<Real>& derdat = mf_dst.array(mfi);
+                    const Array4<Real>& data   = vel_t_avg[lev]->array(mfi);
+                    ParallelFor(bx, [=] AMREX_GPU_DEVICE(int i, int j, int k) noexcept
+                    {
+                        const Real mean = data(i,j,k,mean_comp) / norm;
+                        // Roundoff can make a constant signal's variance slightly negative.
+                        const Real variance = amrex::max(Real(0.0),
+                            data(i,j,k,moment2_comp) / norm - mean * mean);
+                        derdat(i,j,k,mf_comp) = std::sqrt(variance);
+                    });
+                }
+            } else {
+                mf_dst.setVal(Real(0.0), mf_comp, 1, 0);
+            }
+            ++mf_comp;
+        };
+
+        if (containerHasElement(plot_var_names, "u_t_stddev")) copy_time_stddev(0, 25);
+        if (containerHasElement(plot_var_names, "v_t_stddev")) copy_time_stddev(1, 26);
+        if (containerHasElement(plot_var_names, "w_t_stddev")) copy_time_stddev(2, 27);
+        if (containerHasElement(plot_var_names, "umag_t_stddev")) copy_time_stddev(3, 28);
+
         if (containerHasElement(plot_var_names, "tke")) {
 #ifdef _OPENMP
 #pragma omp parallel if (amrex::Gpu::notInLaunchRegion())

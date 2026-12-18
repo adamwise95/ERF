@@ -1670,6 +1670,11 @@ List of Parameters
 +-------------------------------------+----------------------------------------------------------+--------------------+------------------+
 | **erf.time_avg_vel**                | accumulate and output time-averaged velocity fields      | Boolean            | false            |
 +-------------------------------------+----------------------------------------------------------+--------------------+------------------+
+
+When ``erf.time_avg_vel = true``, the 3-D plot variables ``u_t_stddev``,
+``v_t_stddev``, ``w_t_stddev``, and ``umag_t_stddev`` give the time-weighted
+standard deviations of the cell-centered velocity components and of wind-speed
+magnitude, respectively.  They are zero until the first velocity accumulation.
 | **erf.test_mapfactor**              | set the map scale factors to 0.5 instead of 1 for        | Boolean            | false            |
 |                                     | testing; see :ref:`sec:MapFactors`                       |                    |                  |
 +-------------------------------------+----------------------------------------------------------+--------------------+------------------+

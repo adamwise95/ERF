@@ -2781,6 +2781,7 @@ private:
                                                     "mapfac", "lat_m", "lon_m",
                                                     // Time averaged velocity
                                                     "u_t_avg", "v_t_avg", "w_t_avg", "umag_t_avg", "tke_t_avg", "tke", "scalar_t_avg",
+                                                    "u_t_stddev", "v_t_stddev", "w_t_stddev", "umag_t_stddev",
                                                     "up_t_avg", "vp_t_avg", "wp_t_avg", "up", "vp", "wp",
                                                     // Turbulent stress tensor components
                                                     "tau11_t_avg", "tau22_t_avg", "tau33_t_avg", "tau12_t_avg", "tau13_t_avg", "tau23_t_avg",

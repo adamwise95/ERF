@@ -396,7 +396,9 @@ ERF::init_stuff (int lev, const BoxArray& ba, const DistributionMapping& dm,
     //       fill them from the old grids and the coarse level, so a regrid keeps the averages.
     vel_t_avg[lev] = nullptr;
     if (solverChoice.time_avg_vel) {
-        vel_t_avg[lev] = std::make_unique<MultiFab>(ba, dm, 25, 0); // Each vel comp and the mag, TKE, scalar, velocity fluctuations, and turbulent stresses
+        // Means, second moments for velocity standard deviations, TKE, scalar,
+        // velocity fluctuations, and turbulent stresses.
+        vel_t_avg[lev] = std::make_unique<MultiFab>(ba, dm, 29, 0);
         vel_t_avg[lev]->setVal(zero);
         t_avg_cnt[lev] = zero;
     }

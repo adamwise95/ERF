@@ -280,6 +280,8 @@ plot3d_fixed_variable_available (const std::string& name,
 
     if (name == "u_t_avg" || name == "v_t_avg" || name == "w_t_avg" ||
         name == "umag_t_avg" || name == "tke_t_avg" || name == "tke" ||
+        name == "u_t_stddev" || name == "v_t_stddev" ||
+        name == "w_t_stddev" || name == "umag_t_stddev" ||
         name == "scalar_t_avg" || name == "up_t_avg" || name == "vp_t_avg" ||
         name == "wp_t_avg" || name == "up" || name == "vp" || name == "wp" ||
         name == "tau11_t_avg" || name == "tau22_t_avg" || name == "tau33_t_avg" ||

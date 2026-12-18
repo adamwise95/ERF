@@ -112,6 +112,12 @@ Time_Avg_Vel_atCC (double dt_d,
             vel_t_avg_arr(i,j,k,22)  = tau12_cc;
             vel_t_avg_arr(i,j,k,23)  = tau13_cc;
             vel_t_avg_arr(i,j,k,24)  = tau23_cc;
+            // Retain second moments rather than accumulating deviations about a
+            // moving mean: output then forms the exact dt-weighted variance.
+            vel_t_avg_arr(i,j,k,25) += u_cc    * u_cc    * dt;
+            vel_t_avg_arr(i,j,k,26) += v_cc    * v_cc    * dt;
+            vel_t_avg_arr(i,j,k,27) += w_cc    * w_cc    * dt;
+            vel_t_avg_arr(i,j,k,28) += umag_cc * umag_cc * dt;
         });
     }
 }

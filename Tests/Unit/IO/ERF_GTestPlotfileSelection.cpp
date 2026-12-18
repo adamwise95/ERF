@@ -497,6 +497,7 @@ TEST(Plotfile3DSelection, OptionalStorageGroupsAreExplicit)
 {
     auto caps = make_capabilities(MoistureType::None);
     EXPECT_FALSE(erf_plotfile::plot3d_fixed_variable_available("u_t_avg", caps));
+    EXPECT_FALSE(erf_plotfile::plot3d_fixed_variable_available("umag_t_stddev", caps));
     EXPECT_FALSE(erf_plotfile::plot3d_fixed_variable_available("u_mean", caps));
     EXPECT_FALSE(erf_plotfile::plot3d_fixed_variable_available("wtheta_fluct", caps));
     EXPECT_FALSE(erf_plotfile::plot3d_fixed_variable_available("tke_resolved", caps));
@@ -512,6 +513,7 @@ TEST(Plotfile3DSelection, OptionalStorageGroupsAreExplicit)
     caps.dissipation_storage = true;
     caps.wall_distance_storage = true;
     EXPECT_TRUE(erf_plotfile::plot3d_fixed_variable_available("u_t_avg", caps));
+    EXPECT_TRUE(erf_plotfile::plot3d_fixed_variable_available("umag_t_stddev", caps));
     EXPECT_TRUE(erf_plotfile::plot3d_fixed_variable_available("u_mean", caps));
     EXPECT_TRUE(erf_plotfile::plot3d_fixed_variable_available("wtheta_fluct", caps));
     EXPECT_TRUE(erf_plotfile::plot3d_fixed_variable_available("tke_resolved", caps));
