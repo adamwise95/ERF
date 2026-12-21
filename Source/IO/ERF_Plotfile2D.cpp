@@ -480,8 +480,11 @@ ERF::FillPlot2DVars (int lev,
     } // q_surf
 
     if (containerHasElement(plot_var_names, "z0")) {
+        const MultiFab* z0 = surf_layer ? surf_layer->get_z0(lev) :
+            ((solverChoice.terrain_type == TerrainType::ImmersedForcing && if_roughness[lev])
+                ? if_roughness[lev].get() : nullptr);
         plotfile2d::fill_component_from_klevel_or_value(
-            mf_dst, mf_comp, surf_layer ? surf_layer->get_z0(lev) : nullptr,
+            mf_dst, mf_comp, z0,
             0, -999);
         mf_comp++;
     } // z0

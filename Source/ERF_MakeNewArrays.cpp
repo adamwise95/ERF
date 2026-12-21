@@ -7,6 +7,8 @@
 */
 
 #include <memory>
+#include <fstream>
+#include <cmath>
 #include "ERF_Constants.H"
 
 #include "AMReX_buildInfo.H"
@@ -22,6 +24,54 @@
 using namespace amrex;
 
 namespace erf_detail_MakeNewArrays {
+
+// Read a complete horizontal (x,y,z0) map for one immersed-forcing level.  IF uses the
+// same cell-column convention as EB roughness, but stores the value through each vertical
+// cell so all staggered source kernels can access their local column without a layout map.
+Vector<Real>
+read_if_roughness (const std::string& fname, const Geometry& geom, int lev)
+{
+    const Box& dom = geom.Domain();
+    const int nx = dom.length(0), ny = dom.length(1);
+    Vector<Real> values(Long(nx) * Long(ny));
+    Vector<int> found(Long(nx) * Long(ny), 0);
+    const auto dx = geom.CellSizeArray();
+    const auto plo = geom.ProbLoArray();
+    const auto phi = geom.ProbHiArray();
+    constexpr Real tol = Real(1.e-4);
+    if (ParallelDescriptor::IOProcessor()) {
+        std::ifstream file(fname);
+        if (!file.is_open()) {
+            Abort("Could not open immersed-forcing roughness file \"" + fname + "\"");
+        }
+        Real x, y, z0;
+        while (file >> x >> y >> z0) {
+            if (!std::isfinite(x) || !std::isfinite(y) || !std::isfinite(z0) || z0 <= zero) {
+                Abort("Immersed-forcing roughness file \"" + fname + "\" has a non-finite or non-positive z0");
+            }
+            if (x < plo[0]-tol || x > phi[0]+tol || y < plo[1]-tol || y > phi[1]+tol) { continue; }
+            const int i = static_cast<int>(std::round((x-plo[0])/dx[0]));
+            const int j = static_cast<int>(std::round((y-plo[1])/dx[1]));
+            if (i < 0 || i >= nx || j < 0 || j >= ny ||
+                std::abs(x-(plo[0]+i*dx[0])) >= tol || std::abs(y-(plo[1]+j*dx[1])) >= tol) {
+                continue;
+            }
+            const Long n = Long(i) + Long(j)*nx;
+            if (found[n]++) {
+                Abort("Immersed-forcing roughness file \"" + fname + "\" has a duplicate grid point at level " + std::to_string(lev));
+            }
+            values[n] = z0;
+        }
+        if (file.bad()) { Abort("Could not read immersed-forcing roughness file \"" + fname + "\""); }
+        for (Long n = 0; n < static_cast<Long>(values.size()); ++n) {
+            if (!found[n]) {
+                Abort("Immersed-forcing roughness file \"" + fname + "\" does not cover every column at level " + std::to_string(lev));
+            }
+        }
+    }
+    ParallelDescriptor::Bcast(values.data(), static_cast<int>(values.size()), ParallelDescriptor::IOProcessorNumber());
+    return values;
+}
 
 // MomentumToVelocity leaves faces between two covered cells untouched.
 // ComputeStrain_EB can read those neighbors in its centered differences, so
@@ -214,6 +264,35 @@ ERF::init_stuff (int lev, const BoxArray& ba, const DistributionMapping& dm,
     if (solverChoice.terrain_type == TerrainType::ImmersedForcing ||
         solverChoice.buildings_type == BuildingsType::ImmersedForcing)
     {
+        if_roughness[lev] = std::make_unique<MultiFab>(ba, dm, 1, 1);
+        if_roughness[lev]->setVal(solverChoice.if_z0);
+        if (solverChoice.terrain_type == TerrainType::ImmersedForcing) {
+            ParmParse pp("erf");
+            const int nfiles = pp.countval("if_roughness_file_name");
+            if (nfiles != 0) {
+                if (nfiles != max_level + 1) {
+                    Abort("erf.if_roughness_file_name needs one file for every AMR level");
+                }
+                std::string fname;
+                pp.get("if_roughness_file_name", fname, lev);
+                const Vector<Real> z0 = read_if_roughness(fname, geom[lev], lev);
+                Gpu::DeviceVector<Real> dz0(z0.size());
+                Gpu::copy(Gpu::hostToDevice, z0.begin(), z0.end(), dz0.begin());
+                const Real* z0p = dz0.data();
+                const Box& dom = geom[lev].Domain();
+                const int ilo = dom.smallEnd(0), ihi = dom.bigEnd(0);
+                const int jlo = dom.smallEnd(1), jhi = dom.bigEnd(1);
+                const int nx = dom.length(0);
+                for (MFIter mfi(*if_roughness[lev]); mfi.isValid(); ++mfi) {
+                    const auto out = if_roughness[lev]->array(mfi);
+                    ParallelFor(mfi.fabbox(), [=] AMREX_GPU_DEVICE (int i, int j, int k) noexcept {
+                        const int ii = amrex::Clamp(i, ilo, ihi) - ilo;
+                        const int jj = amrex::Clamp(j, jlo, jhi) - jlo;
+                        out(i,j,k) = z0p[ii + jj*nx];
+                    });
+                }
+            }
+        }
         terrain_blanking[lev] = std::make_unique<MultiFab>(ba,dm,1,ngrow);
         terrain_blanking[lev]->setVal(one);
 

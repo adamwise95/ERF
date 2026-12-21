@@ -406,6 +406,7 @@ void make_mom_sources (int level,
                                                                Array4<const Real>{};
         const Array4<const Real>& t_blank_xface_arr = (terrain_blank_xface) ? terrain_blank_xface->const_array(mfi) :
                                                                Array4<const Real>{};
+        const Array4<const Real> if_z0_arr = if_roughness[level] ? if_roughness[level]->const_array(mfi) : Array4<const Real>{};
         const Array4<const Real>& t_blank_yface_arr = (terrain_blank_yface) ? terrain_blank_yface->const_array(mfi) :
                                                                Array4<const Real>{};
         const Array4<const Real>& t_blank_zface_arr = (terrain_blank_zface) ? terrain_blank_zface->const_array(mfi) :
@@ -836,14 +837,14 @@ void make_mom_sources (int level,
            ((is_slow_step && !use_ImmersedForcing_fast) || (!is_slow_step && use_ImmersedForcing_fast))) {
 
             if (solverChoice.if_fraction_stress) {
-                ImmersedForcingTerrain_Xmom_FractionStress(tbx, u, v, w, cell_data, t_blank_arr, t_blank_xface_arr,
+                ImmersedForcingTerrain_Xmom_FractionStress(tbx, u, v, w, cell_data, t_blank_arr, t_blank_xface_arr, if_z0_arr,
                                                            xmom_src_arr, geom, solverChoice, dt, time, l_if_drag_in_projection);
-                ImmersedForcingTerrain_Ymom_FractionStress(tby, u, v, w, cell_data, t_blank_arr, t_blank_yface_arr,
+                ImmersedForcingTerrain_Ymom_FractionStress(tby, u, v, w, cell_data, t_blank_arr, t_blank_yface_arr, if_z0_arr,
                                                            ymom_src_arr, geom, solverChoice, dt, time, l_if_drag_in_projection);
             } else {
-                ImmersedForcingTerrain_Xmom(tbx, u, v, w, cell_data, t_blank_arr, t_blank_xface_arr,
+                ImmersedForcingTerrain_Xmom(tbx, u, v, w, cell_data, t_blank_arr, t_blank_xface_arr, if_z0_arr,
                                             z_cc_arr, xmom_src_arr, geom, solverChoice, dt, l_if_drag_in_projection);
-                ImmersedForcingTerrain_Ymom(tby, u, v, w, cell_data, t_blank_arr, t_blank_yface_arr,
+                ImmersedForcingTerrain_Ymom(tby, u, v, w, cell_data, t_blank_arr, t_blank_yface_arr, if_z0_arr,
                                             z_cc_arr, ymom_src_arr, geom, solverChoice, dt, l_if_drag_in_projection);
             }
             ImmersedForcingTerrain_Zmom(tbz, u, v, w, cell_data, t_blank_arr, t_blank_zface_arr,

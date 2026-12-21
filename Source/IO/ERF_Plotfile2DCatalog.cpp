@@ -37,7 +37,7 @@ const amrex::Vector<DiagnosticDescriptor>& catalog_storage ()
         {DiagnosticID::Pblh,           "pblh",         "Planetary boundary layer height from the active PBL diagnostic provider", "m",         DiagnosticCategory::SurfaceLayer,    MissingPolicy::FillMinus999WhenUnavailable},
         {DiagnosticID::TSurf,          "t_surf",       "Surface potential temperature from the surface layer", "K",         DiagnosticCategory::SurfaceLayer,    MissingPolicy::FillMinus999WhenUnavailable},
         {DiagnosticID::QSurf,          "q_surf",       "Surface humidity from the surface layer",         "kg/kg",     DiagnosticCategory::SurfaceLayer,    MissingPolicy::FillMinus999WhenUnavailable},
-        {DiagnosticID::Z0,             "z0",           "Roughness height from the surface layer",         "m",         DiagnosticCategory::SurfaceLayer,    MissingPolicy::FillMinus999WhenUnavailable},
+        {DiagnosticID::Z0,             "z0",           "Roughness height from the surface layer or immersed forcing", "m", DiagnosticCategory::SurfaceLayer, MissingPolicy::FillMinus999WhenUnavailable},
         {DiagnosticID::U10m,           "u_10m",        "Grid-relative x wind 10 m above the local surface, from the surface-layer profile", "m/s", DiagnosticCategory::SurfaceLayer, MissingPolicy::FillMinus999WhenUnavailable},
         {DiagnosticID::V10m,           "v_10m",        "Grid-relative y wind 10 m above the local surface, from the surface-layer profile", "m/s", DiagnosticCategory::SurfaceLayer, MissingPolicy::FillMinus999WhenUnavailable},
         {DiagnosticID::UEast10m,       "u_east_10m",   "Eastward wind 10 m above the local surface, from the surface-layer profile", "m/s", DiagnosticCategory::SurfaceLayer, MissingPolicy::FillMinus999WhenUnavailable},

@@ -4775,6 +4775,12 @@ The inputs and rules that apply to buildings only (the 50 m resolution cutoff, t
 | **erf.if_z0**                     | roughness length [m] used by the immersed forcing wall   | Real > 0           | 0.1              |
 |                                   | model                                                    |                    |                  |
 +-----------------------------------+----------------------------------------------------------+--------------------+------------------+
+| **erf.if_roughness_file_name**    | one ``(x, y, z0)`` file for every AMR level, giving the  | List of strings    | None             |
+|                                   | local wall roughness of terrain immersed forcing. Values |                    |                  |
+|                                   | must cover every horizontal cell coordinate; the map     |                    |                  |
+|                                   | replaces ``if_z0`` column by column and is written as    |                    |                  |
+|                                   | ``z0`` in a 2-D plotfile.                               |                    |                  |
++-----------------------------------+----------------------------------------------------------+--------------------+------------------+
 | **erf.if_surf_temp_flux**         | surface temperature flux [K m/s] imposed at immersed     | Real               | 1.e-8            |
 |                                   | surfaces; only one of ``if_surf_temp_flux``,             |                    |                  |
 |                                   | ``if_init_surf_temp`` and ``if_Olen`` may be set         |                    |                  |

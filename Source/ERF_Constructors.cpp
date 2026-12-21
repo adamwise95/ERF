@@ -779,6 +779,7 @@ ERF::ERF_shared ()
     z_t_rk.resize(nlevs_max);
 
     terrain_blanking.resize(nlevs_max);
+    if_roughness.resize(nlevs_max);
     terrain_blanking_xface.resize(nlevs_max);
     terrain_blanking_yface.resize(nlevs_max);
     terrain_blanking_zface.resize(nlevs_max);

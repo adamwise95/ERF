@@ -1565,6 +1565,9 @@ struct SolverChoice {
         pp.queryAdd("if_Cd_scalar", if_Cd_scalar);
         pp.queryAdd("if_implicit_drag", if_implicit_drag); // flag for implicit vs. explicit drag formulation
         pp.queryAdd("if_z0", if_z0);
+        if (pp.contains("if_roughness_file_name") && terrain_type != TerrainType::ImmersedForcing) {
+            amrex::Abort("erf.if_roughness_file_name is supported only with erf.terrain_type = ImmersedForcing");
+        }
         pp.queryAdd("if_surf_temp_flux", if_surf_temp_flux);
         pp.queryAdd("if_init_surf_temp", if_init_surf_temp);
 

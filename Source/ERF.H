@@ -3380,6 +3380,10 @@ private:
     // the 2-D mass-point layout and are also exposed as plotfile diagnostics.
     amrex::Vector<std::unique_ptr<amrex::MultiFab>> immersed_building_heights;
 
+    // Per-cell copy of the per-column immersed-terrain roughness.  It is constant in z so
+    // momentum and scalar kernels on the EB-like IF layout can read their local wall z0.
+    amrex::Vector<std::unique_ptr<amrex::MultiFab>> if_roughness;
+
     // Keep EB geometry construction, factories, and face-mask allocation in agreement.
     // An explicit if_fc_factories selection applies to all immersed-forcing geometry.
     // Otherwise retain the legacy building-specific defaults: fitted buildings use

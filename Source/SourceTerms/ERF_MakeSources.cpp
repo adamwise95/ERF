@@ -268,6 +268,7 @@ void make_sources (int level,
 
         const Array4<const Real>& t_blank_arr = (terrain_blank) ? terrain_blank->const_array(mfi) :
                                                                Array4<const Real>{};
+        const Array4<const Real> if_z0_arr = if_roughness[level] ? if_roughness[level]->const_array(mfi) : Array4<const Real>{};
 
 
 
@@ -509,13 +510,13 @@ void make_sources (int level,
                 const Array4<Real> wall_qfx = (ib_wall_qfx) ? ib_wall_qfx->array(mfi) : Array4<Real>{};
                 const auto& tc_lev = solverChoice.turbChoice[level];
                 const bool wall_tke = solverChoice.if_wall_tke && (tc_lev.rans_type == RANSType::kEqn);
-                ImmersedForcingTerrain_Scalar_FractionStress(bx, u, v, cell_data, t_blank_arr, cell_src, wall_hfx, wall_kt,
+                ImmersedForcingTerrain_Scalar_FractionStress(bx, u, v, cell_data, t_blank_arr, if_z0_arr, cell_src, wall_hfx, wall_kt,
                                                              geom, solverChoice, dptr_r_plane_if, dptr_t_plane_if,
                                                              static_cast<Real>(dt), static_cast<Real>(time),
                                                              wall_tke, tc_lev.Cmu0, wall_qfx,
                                                              tc_lev.rans_moist_buoyancy);
             } else {
-                ImmersedForcingTerrain_Scalar(bx, u, v, cell_data, t_blank_arr, z_cc_arr,
+                ImmersedForcingTerrain_Scalar(bx, u, v, cell_data, t_blank_arr, if_z0_arr, z_cc_arr,
                                              cell_src, geom, solverChoice, dptr_r_plane_if, dptr_t_plane_if, time);
             }
         }

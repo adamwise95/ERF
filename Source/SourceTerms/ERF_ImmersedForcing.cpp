@@ -87,6 +87,7 @@ void ImmersedForcingTerrain_Xmom (const Box& tbx,
                                   const Array4<const Real>& cell_data,
                                   const Array4<const Real>& t_blank_arr,
                                   const Array4<const Real>& t_blank_xface_arr,
+                                  const Array4<const Real>& z0_arr,
                                   const Array4<const Real>& z_cc_arr,
                                   const Array4<      Real>& xmom_src_arr,
                                   const Geometry& geom,
@@ -114,7 +115,6 @@ void ImmersedForcingTerrain_Xmom (const Box& tbx,
     const similarity_funs sfuns = solverChoice.most_sfuns;
     const Real ggg        = CONST_GRAV;
     const Real kappa      = KAPPA;
-    const Real z0                 = solverChoice.if_z0;
     const Real tflux_in           = solverChoice.if_surf_temp_flux;
     const Real Olen_in            = solverChoice.if_Olen_in;
     const Real stab_wind_floor    = solverChoice.if_stability_wind_floor;
@@ -129,6 +129,7 @@ void ImmersedForcingTerrain_Xmom (const Box& tbx,
 
     ParallelFor(tbx, [=] AMREX_GPU_DEVICE(int i, int j, int k) noexcept
     {
+        const Real z0 = z0_arr(i,j,k);
         const Real ux = u(i, j, k);
         const Real uy = fourth * ( v(i, j  , k  ) + v(i-1, j  , k  )
                                  + v(i, j+1, k  ) + v(i-1, j+1, k  ) );
@@ -213,6 +214,7 @@ void ImmersedForcingTerrain_Ymom (const Box& tby,
                                   const Array4<const Real>& cell_data,
                                   const Array4<const Real>& t_blank_arr,
                                   const Array4<const Real>& t_blank_yface_arr,
+                                  const Array4<const Real>& z0_arr,
                                   const Array4<const Real>& z_cc_arr,
                                   const Array4<      Real>& ymom_src_arr,
                                   const Geometry& geom,
@@ -240,7 +242,6 @@ void ImmersedForcingTerrain_Ymom (const Box& tby,
     const similarity_funs sfuns = solverChoice.most_sfuns;
     const Real ggg        = CONST_GRAV;
     const Real kappa      = KAPPA;
-    const Real z0                 = solverChoice.if_z0;
     const Real tflux_in           = solverChoice.if_surf_temp_flux;
     const Real Olen_in            = solverChoice.if_Olen_in;
     const Real stab_wind_floor    = solverChoice.if_stability_wind_floor;
@@ -255,6 +256,7 @@ void ImmersedForcingTerrain_Ymom (const Box& tby,
 
     ParallelFor(tby, [=] AMREX_GPU_DEVICE(int i, int j, int k) noexcept
     {
+        const Real z0 = z0_arr(i,j,k);
         const Real ux = fourth * ( u(i  , j  , k  ) + u(i  , j-1, k  )
                                + u(i+1, j  , k  ) + u(i+1, j-1, k  ) );
         const Real uy = v(i, j, k);
@@ -426,6 +428,7 @@ void ImmersedForcingTerrain_HorizMom_FractionStress (const Box& tb,
                                                     const Array4<const Real>& cell_data,
                                                     const Array4<const Real>& t_blank_arr,
                                                     const Array4<const Real>& t_blank_face_arr,
+                                                    const Array4<const Real>& z0_arr,
                                                     const Array4<      Real>& mom_src_arr,
                                                     const Geometry& geom,
                                                     const SolverChoice& solverChoice,
@@ -440,7 +443,6 @@ void ImmersedForcingTerrain_HorizMom_FractionStress (const Box& tb,
     const Real len_y = len_arr[1];
     const Real dz   = dx_arr[2];   // fraction_stress runs on a constant-dz mesh
     const Real alpha_m = solverChoice.if_Cd_momentum;
-    const Real z0      = solverChoice.if_z0;
     const bool l_implicit_drag = solverChoice.if_implicit_drag;
     // erf.if_implicit_projection: the drag of the solid is applied inside the projection
     // (anelastic and pseudo-incompressible levels)
@@ -458,6 +460,7 @@ void ImmersedForcingTerrain_HorizMom_FractionStress (const Box& tb,
 
     ParallelFor(tb, [=] AMREX_GPU_DEVICE(int i, int j, int k) noexcept
     {
+        const Real z0 = z0_arr(i,j,k);
         // solid fraction on this face column, as the terrain kernels read it, with the column
         // ends clamped to the domain as make_ib_wall_face_masks does
         const Real b_km1 = if_face_beta(t_blank_arr, t_blank_face_arr, i, j, k-1, io, jo, klo, khi, small);
@@ -497,6 +500,7 @@ void ImmersedForcingTerrain_Xmom_FractionStress (const Box& tbx,
                                                  const Array4<const Real>& cell_data,
                                                  const Array4<const Real>& t_blank_arr,
                                                  const Array4<const Real>& t_blank_xface_arr,
+                                                 const Array4<const Real>& z0_arr,
                                                  const Array4<      Real>& xmom_src_arr,
                                                  const Geometry& geom,
                                                  const SolverChoice& solverChoice,
@@ -504,7 +508,7 @@ void ImmersedForcingTerrain_Xmom_FractionStress (const Box& tbx,
                                                  const Real time,
                                                  const bool l_drag_in_projection)
 {
-    ImmersedForcingTerrain_HorizMom_FractionStress<0>(tbx, u, v, w, cell_data, t_blank_arr, t_blank_xface_arr,
+    ImmersedForcingTerrain_HorizMom_FractionStress<0>(tbx, u, v, w, cell_data, t_blank_arr, t_blank_xface_arr, z0_arr,
                                                       xmom_src_arr, geom, solverChoice, fac, time, l_drag_in_projection);
 }
 
@@ -515,6 +519,7 @@ void ImmersedForcingTerrain_Ymom_FractionStress (const Box& tby,
                                                  const Array4<const Real>& cell_data,
                                                  const Array4<const Real>& t_blank_arr,
                                                  const Array4<const Real>& t_blank_yface_arr,
+                                                 const Array4<const Real>& z0_arr,
                                                  const Array4<      Real>& ymom_src_arr,
                                                  const Geometry& geom,
                                                  const SolverChoice& solverChoice,
@@ -522,7 +527,7 @@ void ImmersedForcingTerrain_Ymom_FractionStress (const Box& tby,
                                                  const Real time,
                                                  const bool l_drag_in_projection)
 {
-    ImmersedForcingTerrain_HorizMom_FractionStress<1>(tby, u, v, w, cell_data, t_blank_arr, t_blank_yface_arr,
+    ImmersedForcingTerrain_HorizMom_FractionStress<1>(tby, u, v, w, cell_data, t_blank_arr, t_blank_yface_arr, z0_arr,
                                                       ymom_src_arr, geom, solverChoice, fac, time, l_drag_in_projection);
 }
 
@@ -544,6 +549,7 @@ void ImmersedForcingTerrain_Scalar_FractionStress (const Box& bx,
                                                    const Array4<const Real>& v,
                                                    const Array4<const Real>& cell_data,
                                                    const Array4<const Real>& t_blank_arr,
+                                                   const Array4<const Real>& z0_arr,
                                                    const Array4<      Real>& cell_src,
                                                    const Array4<      Real>& wall_hfx,
                                                    const Array4<      Real>& wall_ktarget,
@@ -568,7 +574,6 @@ void ImmersedForcingTerrain_Scalar_FractionStress (const Box& bx,
     // larger factors relax toward it here as a source
     const bool tke_pin = (tke_time_factor <= one);
     const Real drag_coefficient = solverChoice.if_Cd_scalar / std::pow(len_arr[0]*len_arr[1]*dz, one/three);
-    const Real z0    = solverChoice.if_z0;
     const Real small = solverChoice.if_small_volfrac;
     const ib_wall::WallCond cond = make_wall_cond(solverChoice, time);
     const int klo = geom.Domain().smallEnd(2);
@@ -580,6 +585,7 @@ void ImmersedForcingTerrain_Scalar_FractionStress (const Box& bx,
 
     ParallelFor(bx, [=] AMREX_GPU_DEVICE(int i, int j, int k) noexcept
     {
+        const Real z0 = z0_arr(i,j,k);
         const Real b_k = if_cell_beta(t_blank_arr, i, j, k, klo, khi, small);
         if (wall_hfx) { wall_hfx(i, j, k) = zero; }
         if (wall_qfx) { wall_qfx(i, j, k) = zero; }
@@ -1321,6 +1327,7 @@ void ImmersedForcingTerrain_Scalar (const Box& bx,
                                     const Array4<const Real>& v,
                                     const Array4<const Real>& cell_data,
                                     const Array4<const Real>& t_blank_arr,
+                                    const Array4<const Real>& z0_arr,
                                     const Array4<const Real>& z_cc_arr,
                                     const Array4<      Real>& cell_src,
                                     const Geometry& geom,
@@ -1347,7 +1354,6 @@ void ImmersedForcingTerrain_Scalar (const Box& bx,
     const similarity_funs sfuns = solverChoice.most_sfuns;
     const Real ggg                = CONST_GRAV;
     const Real kappa              = KAPPA;
-    const Real z0                 = solverChoice.if_z0;
     const Real tflux              = solverChoice.if_surf_temp_flux;
     const Real init_surf_temp     = solverChoice.if_init_surf_temp;
 
@@ -1363,6 +1369,7 @@ void ImmersedForcingTerrain_Scalar (const Box& bx,
     ParallelFor(bx, [=]
                 AMREX_GPU_DEVICE(int i, int j, int k) noexcept
     {
+        const Real z0 = z0_arr(i,j,k);
         const Real dx_z = (z_cc_arr) ? (z_cc_arr(i,j,k) - z_cc_arr(i,j,k-1)) : dx_arr[2];
         const Real drag_coefficient = alpha_h / std::pow(len_x*len_y*dx_z, one/three);
 
