@@ -4716,6 +4716,11 @@ The inputs and rules that apply to buildings only (the 50 m resolution cutoff, t
 +-----------------------------------+----------------------------------------------------------+--------------------+------------------+
 | Parameter                         | Definition                                               | Acceptable Values  | Default          |
 +===================================+==========================================================+====================+==================+
+| **erf.if_fc_factories**           | explicitly use native face-centered EB factories for     | Boolean            | existing case-   |
+|                                   | immersed forcing. ``false`` uses the cell-centered       |                    | specific behavior|
+|                                   | blanking path. When unset, terrain keeps its native FC   |                    | when unset      |
+|                                   | default and the legacy building defaults remain in force. |                    |                  |
++-----------------------------------+----------------------------------------------------------+--------------------+------------------+
 | **erf.immersed_forcing_substep**  | apply the immersed forcing source terms during the       | Boolean            | true if          |
 |                                   | acoustic substeps only; ignored on a level that takes no |                    | compressible,    |
 |                                   | acoustic substeps, which applies them in the slow update |                    | false if any     |

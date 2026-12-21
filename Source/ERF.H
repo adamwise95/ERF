@@ -3381,9 +3381,13 @@ private:
     amrex::Vector<std::unique_ptr<amrex::MultiFab>> immersed_building_heights;
 
     // Keep EB geometry construction, factories, and face-mask allocation in agreement.
-    // Immersed buildings on a static fitted mesh default to cell-centered blanking;
-    // building-only cases retain their native face-centered default. Both are selectable.
+    // An explicit if_fc_factories selection applies to all immersed-forcing geometry.
+    // Otherwise retain the legacy building-specific defaults: fitted buildings use
+    // cell-centered blanking, while building-only and terrain cases use native FC.
     [[nodiscard]] bool use_native_fc_factories () const noexcept {
+        if (solverChoice.if_fc_factories_set) {
+            return USE_FC_FACTORY && solverChoice.if_fc_factories;
+        }
         return USE_FC_FACTORY &&
             !(solverChoice.buildings_type == BuildingsType::ImmersedForcing &&
               (solverChoice.terrain_type == TerrainType::StaticFittedMesh ||

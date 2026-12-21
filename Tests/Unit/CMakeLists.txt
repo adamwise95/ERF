@@ -811,6 +811,30 @@ if(TARGET erf_exec AND ERF_DIM STREQUAL "3")
       TIMEOUT 120)
   endforeach()
 
+  # Terrain immersed forcing keeps its historical native-FC default, but the
+  # all-IF option must be able to select the cell-centered blanking path.
+  foreach(_factory_case IN ITEMS terrain_default terrain_cell)
+    if(_factory_case STREQUAL "terrain_default")
+      set(_expected_factory "native face-centered")
+      set(_factory_override)
+    else()
+      set(_expected_factory "cell-centered")
+      set(_factory_override erf.if_fc_factories=false)
+    endif()
+    add_test(NAME ImmersedTerrainFactories_${_factory_case}
+      COMMAND ${CMAKE_COMMAND}
+        -DERF_EXECUTABLE=$<TARGET_FILE:erf_exec>
+        -DINPUT_FILE=${PROJECT_SOURCE_DIR}/Tests/test_files/ImmersedForcing/inputs_terrain_fc_factories
+        "-DEXPECTED_FACTORY=${_expected_factory}"
+        -DFACTORY_OVERRIDES=${_factory_override}
+        -DTEST_ROOT=${CMAKE_CURRENT_BINARY_DIR}
+        -P ${CMAKE_CURRENT_SOURCE_DIR}/SourceTerms/RunImmersedBuildingFactories.cmake)
+    set_tests_properties(ImmersedTerrainFactories_${_factory_case} PROPERTIES
+      LABELS "integration;immersed-forcing"
+      RUN_SERIAL TRUE
+      TIMEOUT 120)
+  endforeach()
+
   if(NOT AMReX_HDF5)
     # At 50 m the masks are active; at 60 m the masks are zero and winds stay unchanged.
     add_executable(erf_immersed_cutoff_check

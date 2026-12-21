@@ -199,6 +199,11 @@ ERF::initializeEB ()
     ParmParse pp_eb2("eb2");
     pp_eb2.queryAdd("geometry", geometry);
 #if !USE_FC_FACTORY
+    if (solverChoice.if_fc_factories_set && solverChoice.if_fc_factories &&
+        (solverChoice.terrain_type == TerrainType::ImmersedForcing ||
+         solverChoice.buildings_type == BuildingsType::ImmersedForcing)) {
+        Abort("erf.if_fc_factories=true requires USE_FC_FACTORY=1");
+    }
     if (solverChoice.buildings_fc_factories_set &&
         solverChoice.buildings_fc_factories &&
         solverChoice.buildings_type == BuildingsType::ImmersedForcing &&

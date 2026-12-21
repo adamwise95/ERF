@@ -1069,6 +1069,13 @@ struct SolverChoice {
         buildings_fc_factories_set =
             pp.queryAdd("buildings_fc_factories", buildings_fc_factories) != 0;
 
+        // An explicit immersed-forcing-wide choice takes precedence over the legacy
+        // building-only control above.  Leaving this unset preserves the established
+        // terrain and WRFInput/fitted-building defaults.
+        if_fc_factories = true;
+        if_fc_factories_set =
+            pp.queryAdd("if_fc_factories", if_fc_factories) != 0;
+
         //
         // Read the init_type here to make sure we correctly set the mesh and terrain types
         //
@@ -3279,6 +3286,14 @@ struct SolverChoice {
     inline static
     bool buildings_fc_factories_set = false;
 
+    // Optional native face-centered EB factory selection for any immersed-forcing case.
+    // When unset, use the historical terrain/building-specific selection.
+    inline static
+    bool if_fc_factories = true;
+
+    inline static
+    bool if_fc_factories_set = false;
+
     amrex::Vector<int> building_if_lev_active;
 
     inline static
@@ -4087,6 +4102,8 @@ struct SolverChoice {
  * @brief Building representation.
  * @var SolverChoice::buildings_fc_factories
  * @brief Use native face-centered EB factories for immersed buildings with no terrain or a static fitted mesh.
+ * @var SolverChoice::if_fc_factories
+ * @brief Explicitly select native face-centered EB factories for all immersed-forcing geometries.
  * @var SolverChoice::building_if_lev_active
  * @brief Per-level switches for immersed-building blanking, forcing and surface energy balance.
  * @var SolverChoice::use_real_bcs
