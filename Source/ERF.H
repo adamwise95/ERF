@@ -3333,7 +3333,8 @@ private:
     // routines produce their components
     amrex::Vector<std::string> station_vars_3d;
     amrex::Vector<std::string> station_vars_2d;
-    // The immersed-forcing terrain surface under each level's grids, for the stations
+    // The immersed-terrain surface under each level's grids, for stations and 2-D terrain_height
+    // output.  EB terrain uses the same reconstructed surface.
     amrex::Vector<std::unique_ptr<amrex::MultiFab>> station_ib_ground;
 
     // Nudging towards observations at stations; built only when

@@ -56,6 +56,11 @@ configuration and runtime details that cannot be inferred from metadata alone.
      - ``m``
      - ``AlwaysAvailable``
      - Surface elevation
+   * - ``terrain_height``
+     - ``Geometry``
+     - ``m``
+     - ``AlwaysAvailable``
+     - Terrain elevation used by the mesh or immersed boundary
    * - ``building_heights``
      - ``Geometry``
      - ``m``
@@ -125,7 +130,7 @@ configuration and runtime details that cannot be inferred from metadata alone.
      - ``SurfaceLayer``
      - ``m``
      - ``FillMinus999WhenUnavailable``
-     - Roughness height from the surface layer
+     - Roughness height from the surface layer or immersed forcing
    * - ``u_10m``
      - ``SurfaceLayer``
      - ``m/s``
@@ -728,16 +733,19 @@ The selection contract and the value written after selection are separate:
    * - Name or family
      - Selectable when
      - Runtime value
-   * - ``z_surf``, ``landmask``, ``mapfac``
+   * - ``z_surf``, ``terrain_height``, ``landmask``, ``mapfac``
      - Selectable: fixed geometry or state writer path.
-     - Value: ERF writes the corresponding geometry or state value.
+     - Value: ``z_surf`` is the mesh-bottom elevation; ``terrain_height`` is the
+       physical terrain surface, including terrain represented by EB or immersed
+       forcing. ERF writes the corresponding geometry or state value for the others.
    * - ``lat_m``, ``lon_m``
      - Selectable: fixed request names.
      - Value: ERF writes the coordinate data, or zero when the coordinate source is absent.
    * - ``u_star``, ``w_star``, ``t_star``, ``q_star``, ``Olen``, ``t_surf``, ``q_surf``, ``z0``
      - Selectable: ERF accepts these fixed request names; the runtime
        SurfaceLayer source may still be absent.
-     - Value: SurfaceLayer scalar values; ``-999`` when the source pointer is absent.
+     - Value: SurfaceLayer scalar values; ``z0`` instead reports the immersed-forcing
+       roughness where that forcing is active; ``-999`` when its source is absent.
    * - ``u_10m``, ``v_10m``, ``u_east_10m``, ``v_north_10m``
      - Selectable: fixed request names; the runtime SurfaceLayer source may still be absent.
      - Value: the wind 10 m above the local surface, as WRF's ``U10``/``V10``. Its speed is

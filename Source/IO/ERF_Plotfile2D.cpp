@@ -334,6 +334,27 @@ ERF::FillPlot2DVars (int lev,
         mf_comp++;
     }
 
+    if (containerHasElement(plot_var_names, "terrain_height")) {
+        // z_surf is the bottom of the computational mesh.  That is the terrain on a
+        // terrain-fitted mesh, but not when the terrain is EB or immersed forcing on a
+        // flat mesh.  station_ground reconstructs the latter from precisely the terrain
+        // surface used to build the immersed geometry (and returns z_phys_nd otherwise).
+        const MultiFab* terrain_ground = at_ground(&station_ground(lev));
+#ifdef _OPENMP
+#pragma omp parallel if (amrex::Gpu::notInLaunchRegion())
+#endif
+        for (MFIter mfi(mf_dst, TilingIfNotGPU()); mfi.isValid(); ++mfi)
+        {
+            const Box& bx = mfi.tilebox();
+            const Array4<Real>& derdat = mf_dst.array(mfi);
+            const Array4<const Real>& terrain_arr = terrain_ground->const_array(mfi);
+            ParallelFor(bx, [=] AMREX_GPU_DEVICE(int i, int j, int k) noexcept {
+                derdat(i, j, k, mf_comp) = Compute_Z_AtWFace(i, j, 0, terrain_arr);
+            });
+        }
+        mf_comp++;
+    }
+
     if (containerHasElement(plot_var_names, "building_heights")) {
         const MultiFab* heights = lev < static_cast<int>(immersed_building_heights.size()) ?
                                   immersed_building_heights[lev].get() : nullptr;

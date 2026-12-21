@@ -279,7 +279,7 @@ Example:
    erf.plotfile2d_type = amrex
    erf.plot2d_file_1   = plt2d_
    erf.plot2d_int_1    = 10
-   erf.plot2d_vars_1   = z_surf mapfac lat_m lon_m u_star surf_pres integrated_qv
+   erf.plot2d_vars_1   = terrain_height mapfac lat_m lon_m u_star surf_pres integrated_qv
 
 ERF writes fixed diagnostics in canonical catalog order, not request order. It
 warns and skips unknown or configuration-ineligible names. See

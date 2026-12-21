@@ -24,6 +24,7 @@ const amrex::Vector<DiagnosticDescriptor>& catalog_storage ()
 {
     static const amrex::Vector<DiagnosticDescriptor> catalog{
         {DiagnosticID::ZSurf,         "z_surf",       "Surface elevation",                               "m",         DiagnosticCategory::Geometry,       MissingPolicy::AlwaysAvailable},
+        {DiagnosticID::TerrainHeight, "terrain_height", "Terrain elevation used by the mesh or immersed boundary", "m", DiagnosticCategory::Geometry, MissingPolicy::AlwaysAvailable},
         {DiagnosticID::BuildingHeights, "building_heights", "Resolved immersed-building height above local ground", "m", DiagnosticCategory::Geometry, MissingPolicy::FillMinus999WhenUnavailable},
         {DiagnosticID::LandMask,       "landmask",     "Land-sea mask",                                   "1",         DiagnosticCategory::Geometry,       MissingPolicy::AlwaysAvailable},
         {DiagnosticID::MapFac,         "mapfac",       "Map factor at mass points",                       "1",         DiagnosticCategory::Geometry,       MissingPolicy::AlwaysAvailable},

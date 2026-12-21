@@ -14,6 +14,7 @@ namespace plotfile2d
 enum class DiagnosticID
 {
     ZSurf,
+    TerrainHeight,
     BuildingHeights,
     LandMask,
     MapFac,

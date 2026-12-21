@@ -254,7 +254,7 @@ TEST(Plotfile2D, EmptyRequestsReturnEmptyLists)
 TEST(Plotfile2D, CatalogNamesMatchCanonicalOrder)
 {
     const amrex::Vector<std::string> expected{
-        "z_surf", "building_heights", "landmask", "mapfac", "lat_m", "lon_m",
+        "z_surf", "terrain_height", "building_heights", "landmask", "mapfac", "lat_m", "lon_m",
         "u_star", "w_star", "t_star", "q_star", "Olen", "pblh",
         "t_surf", "q_surf", "z0", "u_10m", "v_10m", "u_east_10m", "v_north_10m",
         "OLR", "topographic_shadow", "building_shadow", "terrain_direct_factor", "building_direct_factor", "surface_direct_factor", "terrain_incidence",
